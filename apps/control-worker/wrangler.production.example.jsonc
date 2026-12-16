@@ -1,0 +1,190 @@
+{
+    "$schema": "node_modules/wrangler/config-schema.json",
+    "name": "carrack-control",
+    "main": "build/worker/runtime.mjs",
+    "account_id": "replace-with-cloudflare-account-id",
+    "compatibility_date": "2026-07-23",
+    "containers": [
+        {
+            "class_name": "CatalogScanApacContainer",
+            "image": "../../Dockerfile.catalog-scan",
+            "instance_type": "lite",
+            "max_instances": 8,
+            "constraints": { "regions": ["APAC"] }
+        },
+        {
+            "class_name": "CatalogScanEnamContainer",
+            "image": "../../Dockerfile.catalog-scan",
+            "instance_type": "standard-1",
+            "max_instances": 8,
+            "constraints": { "regions": ["ENAM"] }
+        },
+        {
+            "class_name": "CatalogTransferPlanApacContainer",
+            "image": "../../Dockerfile.catalog-transfer-plan",
+            "instance_type": "lite",
+            "max_instances": 4,
+            "constraints": { "regions": ["APAC"] }
+        },
+        {
+            "class_name": "CatalogTransferPlanEnamContainer",
+            "image": "../../Dockerfile.catalog-transfer-plan",
+            "instance_type": "lite",
+            "max_instances": 4,
+            "constraints": { "regions": ["ENAM"] }
+        }
+    ],
+    "build": {
+        "command": "repo_root=$(git rev-parse --show-toplevel) && cd \"$repo_root\" && pnpm web:build && cd apps/control-worker && worker-build --release && sed 's|../build/index.js|../index.js|g' src/runtime.mjs > build/worker/runtime.mjs && cp src/catalog-container.mjs src/catalog-transfer-plan-container.mjs build/worker/"
+    },
+    "observability": {
+        "enabled": true,
+        "logs": {
+            "enabled": true,
+            "invocation_logs": false,
+            "head_sampling_rate": 1
+        }
+    },
+    "analytics_engine_datasets": [
+        {
+            "binding": "CONTROL_ANALYTICS",
+            "dataset": "carrack_control_operations"
+        }
+    ],
+    "d1_databases": [
+        {
+            "binding": "CONTROL_DB",
+            "database_name": "carrack-control",
+            "database_id": "replace-with-d1-database-id",
+            "migrations_dir": "migrations"
+        }
+    ],
+    "r2_buckets": [
+        {
+            "binding": "CATALOG_R2_APAC",
+            "bucket_name": "carrack-example-staging-apac"
+        },
+        {
+            "binding": "CATALOG_R2_ENAM",
+            "bucket_name": "carrack-example-staging-enam"
+        },
+        {
+            "binding": "LEGACY_SUI_MAINNET_CHECKPOINTS",
+            "bucket_name": "carrack-example-legacy-checkpoints"
+        },
+        {
+            "binding": "SEGMENT_STREAM_R2_APAC",
+            "bucket_name": "carrack-example-realtime-apac"
+        },
+        {
+            "binding": "V2_STAGING_R2",
+            "bucket_name": "carrack-example-v2-staging"
+        },
+        {
+            "binding": "V2_CIPHERTEXT_R2",
+            "bucket_name": "carrack-example-v2-ciphertext"
+        }
+    ],
+    "services": [
+        {"binding": "V2_CRYPTO", "service": "carrack-crypto-worker"},
+        {"binding": "V2_BYTE_MOVER", "service": "carrack-byte-mover-worker"}
+    ],
+    "triggers": { "crons": ["*/5 * * * *", "* * * * *"] },
+    "assets": {
+        "directory": "../control-web/dist/client",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": ["/api/*", "/internal/*", "/healthz"]
+    },
+    "durable_objects": {
+        "bindings": [
+            {
+                "name": "CATALOG_SCAN_CONTAINER_APAC",
+                "class_name": "CatalogScanApacContainer"
+            },
+            {
+                "name": "CATALOG_SCAN_CONTAINER_ENAM",
+                "class_name": "CatalogScanEnamContainer"
+            },
+            {
+                "name": "CATALOG_TRANSFER_PLAN_CONTAINER_APAC",
+                "class_name": "CatalogTransferPlanApacContainer"
+            },
+            {
+                "name": "CATALOG_TRANSFER_PLAN_CONTAINER_ENAM",
+                "class_name": "CatalogTransferPlanEnamContainer"
+            },
+            {
+                "name": "AGENT_SOCKET",
+                "class_name": "AgentSocket"
+            },
+            {
+                "name": "BROWSER_STATE_STREAM",
+                "class_name": "BrowserStateStream"
+            }
+        ]
+    },
+    "migrations": [
+        {
+            "tag": "catalog-scan-container-v1",
+            "new_sqlite_classes": ["CatalogScanApacContainer", "CatalogScanEnamContainer"]
+        },
+        {
+            "tag": "agent-socket-v1",
+            "new_sqlite_classes": ["AgentSocket"]
+        },
+        {
+            "tag": "catalog-transfer-plan-container-v1",
+            "new_sqlite_classes": [
+                "CatalogTransferPlanApacContainer",
+                "CatalogTransferPlanEnamContainer"
+            ]
+        },
+        {
+            "tag": "browser-state-stream-v1",
+            "new_sqlite_classes": ["BrowserStateStream"]
+        }
+    ],
+    "send_email": [
+        {
+            "name": "CARRACK_ALERT_EMAIL",
+            "destination_address": "alerts@example.com"
+        }
+    ],
+    "vars": {
+        "CARRACK_ENVIRONMENT": "production",
+        "CARRACK_CATALOG_R2_APAC_BUCKET_NAME": "carrack-example-staging-apac",
+        "CARRACK_CATALOG_R2_ENAM_BUCKET_NAME": "carrack-example-staging-enam",
+        "CARRACK_SEGMENT_STREAM_R2_APAC_BUCKET_NAME": "carrack-example-realtime-apac",
+        "CARRACK_LEGACY_R2_RETIREMENT_TARGETS_JSON": "[]",
+        "CARRACK_V2_SHADOW_ADMISSION_ENABLED": "false",
+        "CARRACK_V2_SHADOW_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_REPAIR_ENABLED": "false",
+        "CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_TUNING_ENABLED": "false",
+        "CARRACK_V2_SHADOW_METER_SCOPES": "[]",
+        "CARRACK_V2_SHADOW_HEADROOM_ACCOUNT_SCOPE_SHA256": "",
+        "CARRACK_CONTAINER_LAUNCH_ENABLED": "true",
+        "CARRACK_CATALOG_TRANSFER_PLANNING_ENABLED": "true",
+        "CARRACK_CONTROL_CALLBACK_ORIGIN": "https://carrack-control.example.com",
+        "CARRACK_R2_ACCOUNT_ID": "replace-with-cloudflare-account-id",
+        "CARRACK_R2_ENDPOINT": "https://replace-with-cloudflare-account-id.r2.cloudflarestorage.com",
+        "CARRACK_R2_REGION": "auto",
+        "CARRACK_V2_CANARY_DATASET_ID": "canary-v2-google-001",
+        "CARRACK_CF_CRYPTO_GRANT_V2_ENABLED": "false",
+        "CARRACK_V2_CANARY_TRACKED_GRANTS_ENABLED": "true",
+        "CARRACK_CF_BYTE_MOVER_GRANT_V2_ENABLED": "false",
+        "CARRACK_V2_STREAMING_PROFILE_PART_BYTES": "268435456",
+        "CARRACK_V2_MAX_R2_STREAM_VERIFY_BYTES": "1073741824",
+        "CARRACK_V2_TEMP_RETIREMENT_DATASETS": "[]",
+        "CARRACK_V2_TEMP_RETIREMENT_EPOCH": "2",
+        "CARRACK_V2_GC_EXTERNAL_ENABLED": "false",
+        "CARRACK_V2_STAGING_R2_BUCKET_NAME": "carrack-example-v2-staging",
+        "CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME": "carrack-example-v2-ciphertext",
+        "CARRACK_V2_STAGING_R2_POOL_ID": "apac-tokyo",
+        "CARRACK_V2_STAGING_R2_APAC_TOKYO_BUCKET": "carrack-example-v2-staging",
+        "CARRACK_ALERT_EMAIL_TO": "alerts@example.com",
+        "CARRACK_ALERT_EMAIL_FROM": "Carrack <alerts@example.com>",
+        "CARRACK_PUBLIC_ORIGIN": "https://carrack-control.example.com",
+        "CARRACK_ALERT_DISPLAY_OFFSET_MINUTES": "0"
+    }
+}

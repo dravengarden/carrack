@@ -1,0 +1,7 @@
+{
+  "schema": "carrack-pumpfun-bigquery-export-plan/v1",
+  "date_start": "2026-06-01",
+  "date_end": "2026-06-08",
+  "destination_uri": "gs://replace-with-owned-bucket/pumpfun/date=2026-06/part-*.parquet",
+  "include_pump_amm": false
+}

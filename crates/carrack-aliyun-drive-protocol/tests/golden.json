@@ -1,0 +1,63 @@
+{
+  "native_new": {
+    "file_id": "file-1",
+    "upload_id": "upload-1",
+    "rapid_upload": false,
+    "part_info_list": [
+      {
+        "part_number": 1
+      },
+      {
+        "part_number": 2
+      }
+    ]
+  },
+  "existing": {
+    "file_id": "existing-1",
+    "exist": true,
+    "rapid_upload": null,
+    "part_info_list": null,
+    "type": "file"
+  },
+  "worker_new": {
+    "drive_id": "ali-drive-e2e",
+    "file_id": "file-1",
+    "upload_id": "upload-1",
+    "part_info_list": [
+      {
+        "part_number": 1,
+        "upload_url": "https://cn-beijing-data.aliyundrive.net/upload?signature=synthetic"
+      }
+    ]
+  },
+  "worker_existing": {
+    "drive_id": "ali-drive-e2e",
+    "file_id": "existing-1",
+    "exist": true,
+    "upload_id": null
+  },
+  "upload_url": "https://cn-beijing-data.aliyundrive.net/upload?signature=synthetic",
+  "download_url": "https://cn-beijing-data.aliyundrive.cloud/download?signature=synthetic",
+  "read_errors": [
+    [
+      403,
+      "<Error><Code>ExceedMaxConcurrency</Code></Error>",
+      "rate_limited"
+    ],
+    [
+      403,
+      "<Error><Code>RequestDeniedByCallback</Code></Error>",
+      "rate_limited"
+    ],
+    [
+      403,
+      "<Error><Code>AccessDenied</Code></Error>",
+      "auth_rejected"
+    ],
+    [
+      429,
+      "",
+      "rate_limited"
+    ]
+  ]
+}

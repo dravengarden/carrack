@@ -1,0 +1,54 @@
+# Omitted fields use the same low-cost defaults built into telemetry-spool.
+sample_seconds = 3
+batch_seconds = 300
+maximum_spool_bytes = 268435456
+maximum_spool_days = 7
+maximum_batch_bytes = 262144
+spool_directory = "/var/lib/carrack-telemetry-spool"
+procfs = "/proc"
+
+[metrics]
+memory = true
+load = true
+network = true
+disk = true
+pressure = true
+cgroup_cpu = true
+cgroup_memory = true
+cgroup_tasks = true
+
+[resources]
+"cloud.provider" = "aws"
+"cloud.platform" = "aws_lightsail"
+
+[journal]
+units = []
+maximum_message_bytes = 16384
+
+[relay]
+enabled = false
+endpoint = ""
+bucket = ""
+prefix = "otlp/v1"
+bytes_per_second = 65536
+chunk_bytes = 16384
+poll_seconds = 30
+telemetry_pool_id = ""
+maximum_receipt_files = 4096
+report_receipts = false
+control_endpoint = ""
+executor_id = ""
+executor_generation = 0
+executor_key_credential = "carrack-executor-p256-key.pem"
+receipt_poll_seconds = 30
+
+# Add deployment-specific targets without changing the SDK:
+# [[cgroups]]
+# name = "application"
+# path = "/sys/fs/cgroup/system.slice/application.service"
+
+[[external_metrics]]
+producer = "carrack-transfer-worker"
+path = "/run/carrack-transfer/metrics.json"
+maximum_points = 128
+maximum_age_seconds = 30

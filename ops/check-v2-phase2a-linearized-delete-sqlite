@@ -1,0 +1,1943 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+
+python3 - "$repo_root" <<'PY'
+import hashlib
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+migrations = sorted((repo_root / "apps/control-worker/migrations").glob("*.sql"))
+
+
+def live_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+NOW_MS = live_now_ms()
+BASE_ACT_MS = NOW_MS - 1_000
+FUTURE_MS = NOW_MS + 30_000_000
+
+
+def key1_for(arch: str) -> str:
+    return hashlib.sha256(f"key1:{arch}".encode()).hexdigest()[:16]
+
+
+KEY2 = "fedcba9876543210"
+KEY1_B64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+KEY2_B64 = "//////////////////////////////////////////8="
+
+
+def h64(label: str) -> str:
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
+def expect_abort(conn: sqlite3.Connection, label: str, expected_substr: str, sql: str, params=()) -> None:
+    try:
+        conn.execute(sql, params)
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc)
+        assert expected_substr in msg, f"[{label}] expected substring {expected_substr!r}, got {msg!r}"
+    else:
+        raise AssertionError(f"[{label}] expected SQLite ABORT ({expected_substr!r}), but succeeded")
+
+
+def build_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+    conn.execute("PRAGMA foreign_keys = ON")
+    for mig in migrations:
+        conn.executescript(mig.read_text())
+    return conn
+
+
+def make_effective_policy(
+    dataset_id: str,
+    *,
+    replayability: str = "replayable_upstream",
+    min_replicas: int = 3,
+    min_domains: int = 3,
+    min_local_domains: int = 1,
+    required_sinks: list[str] | None = None,
+    allow_managed_issuer: bool = False,
+    safety_delay_ms: int = 400,
+    warm_cache_min_ms: int = 400,
+    max_staging_bytes: int = 10_737_418_240,
+    deletion_protection: bool = False,
+    discard_policy: dict | None = None,
+    approved_principals: list[dict] | None = None,
+) -> tuple[str, str]:
+    if required_sinks is None:
+        required_sinks = (
+            ["gdrive-main", "aliyun-main", "local-zfs"]
+            if min_replicas == 3
+            else (["gdrive-main"] if min_replicas == 1 else [])
+        )
+    if approved_principals is None:
+        approved_principals = [
+            {
+                "sink_id": "gdrive-main",
+                "account_id": "g-acct",
+                "physical_destination_key": "google-drive:g-acct:root",
+                "endpoint_generation": "eg-1",
+                "root_path": f"datasets/{dataset_id}",
+                "capability_revision": h64("cap-g"),
+                "transport_class": "cloud_api",
+                "failure_domain": "google",
+                "is_non_deletable_or_local": False,
+                "uses_managed_third_party_issuer": False,
+                "max_encoded_pack_bytes": 536_870_912,
+            },
+            {
+                "sink_id": "aliyun-main",
+                "account_id": "a-acct",
+                "physical_destination_key": "aliyun-drive:a-acct:root",
+                "endpoint_generation": "eg-1",
+                "root_path": f"datasets/{dataset_id}",
+                "capability_revision": h64("cap-a"),
+                "transport_class": "cloud_api",
+                "failure_domain": "aliyun",
+                "is_non_deletable_or_local": False,
+                "uses_managed_third_party_issuer": True,
+                "max_encoded_pack_bytes": 536_870_912,
+            },
+            {
+                "sink_id": "local-zfs",
+                "account_id": "hawk-zfs",
+                "physical_destination_key": "zfs:hawk:pool0",
+                "endpoint_generation": "eg-1",
+                "root_path": f"datasets/{dataset_id}",
+                "capability_revision": h64("cap-z"),
+                "transport_class": "local_archive",
+                "failure_domain": "hawk-local",
+                "is_non_deletable_or_local": True,
+                "uses_managed_third_party_issuer": False,
+                "max_encoded_pack_bytes": 536_870_912,
+            },
+        ]
+    payload = {
+        "schema": "carrack-effective-dataset-policy/v1",
+        "dataset_id": dataset_id,
+        "archive_id": dataset_id,
+        "physical_root_slug": dataset_id,
+        "catalog_ids": [f"cat-{dataset_id}"],
+        "source_preset_ref": {"preset_id": "p", "preset_revision": 1, "preset_digest_hex": h64("p")},
+        "override_digest_hex": h64("ov"),
+        "policy": {
+            "replayability": replayability,
+            "ingest_mode": "stream_collector",
+            "layout_spec_ref": "layout:v1",
+            "packing": {
+                "pack_format": "carrpkv2",
+                "compaction_enabled": True,
+                "ingest_flush": {"max_flush_age_ms": 300_000, "target_ingest_bytes": 33_554_432, "max_members": 4096},
+                "compaction_target": {
+                    "min_pack_bytes": 67_108_864,
+                    "target_pack_bytes": 134_217_728,
+                    "max_encoded_pack_bytes": 268_435_456,
+                    "max_flush_age_ms": 1_800_000,
+                    "max_members": 16384,
+                },
+            },
+            "encryption": {"mode": "carrenc1_required", "require_key_backup_verified_receipt": True},
+            "backup": {
+                "required_authoritative_sinks": required_sinks,
+                "optional_authoritative_sinks": [],
+                "min_authoritative_replicas": min_replicas,
+                "min_distinct_failure_domains": min_domains,
+                "min_non_deletable_or_local_domains": min_local_domains,
+                "allow_managed_third_party_issuer": allow_managed_issuer,
+                "discard_policy": discard_policy,
+                "single_sink_recovery": None,
+                "async_mirrors": [],
+                "read_preference": [],
+            },
+            "scheduling": {"topology_legs": [], "executor_pool_id": "default", "priority_class": "normal", "quota_share": {"weight": 100}},
+            "delivery_subscriptions": [],
+            "retention": {
+                "safety_delay_ms": safety_delay_ms,
+                "warm_cache_ttl_ms": warm_cache_min_ms,
+                "max_staging_bytes": max_staging_bytes,
+                "archive_lifecycle": {"mode": "permanent"},
+                "deletion_protection": deletion_protection,
+            },
+            "scrub": {"inventory_cadence_days": 7, "full_scrub_cycle_days": 30},
+            "slo_cost": {
+                "freshness_alert_tier": "l2_digest",
+                "freshness_slo": {"max_ingest_lag_ms": 600_000, "max_backup_rpo_lag_ms": 3_600_000, "max_consumer_lag_ms": 3_600_000},
+                "cost_guardrails": {"monthly_staging_budget_cents": 500, "monthly_transfer_budget_cents": 500, "over_budget_action": "alert_only"},
+            },
+        },
+        "resolved_tunable_bounds": {
+            "ingest_max_flush_age_ms": {"min": 60_000, "max": 600_000},
+            "ingest_target_bytes": {"min": 1_048_576, "max": 67_108_864},
+            "ingest_max_members": {"min": 1, "max": 4096},
+            "compaction_min_pack_bytes": {"min": 2_097_152, "max": 134_217_728},
+            "compaction_target_pack_bytes": {"min": 2_097_152, "max": 268_435_456},
+            "compaction_max_flush_age_ms": {"min": 60_000, "max": 3_600_000},
+            "compaction_max_members": {"min": 1, "max": 16384},
+            "cf_proxy_max_concurrent_shards": {"min": 1, "max": 8},
+            "allowed_priority_classes": ["normal"],
+            "quota_weight": {"min": 1, "max": 1000},
+            "warm_cache_ttl_ms": {"min": warm_cache_min_ms, "max": 86_400_000},
+            "max_staging_bytes": {"min": 1_024, "max": 100_000_000_000},
+            "scrub_inventory_cadence_days": {"min": 1, "max": 7},
+            "scrub_full_cycle_days": {"min": 1, "max": 30},
+            "monthly_staging_budget_cents": {"min": 100, "max": 10000},
+            "monthly_transfer_budget_cents": {"min": 100, "max": 10000},
+        },
+        "approved_sink_principals": approved_principals,
+        "selected_placement_sinks": [p["sink_id"] for p in approved_principals[: max(min_replicas, 0)]],
+        "effective_max_encoded_pack_bytes": 268_435_456,
+        "hard_policy_digest_hex": h64(
+            f"hard:{dataset_id}:{min_replicas}:{safety_delay_ms}:{deletion_protection}:{allow_managed_issuer}:{replayability}:{discard_policy}"
+        ),
+        "allowed_envelope_digest_hex": h64(f"env:{dataset_id}"),
+        "policy_content_digest_hex": "",
+    }
+    raw_for_digest = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    digest = h64(raw_for_digest)
+    payload["policy_content_digest_hex"] = digest
+    return digest, json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def insert_policy_activation(
+    conn: sqlite3.Connection,
+    dataset_id: str,
+    seq: int,
+    change_class: str,
+    payload_digest: str,
+    payload_json: str,
+    *,
+    retro_scope: dict | None = None,
+    approval_ref: str | None = None,
+    activated_at_ms: int | None = None,
+) -> None:
+    ts = (BASE_ACT_MS + seq) if activated_at_ms is None else activated_at_ms
+    parsed = json.loads(payload_json)
+    hard_d = parsed["hard_policy_digest_hex"]
+    env_d = parsed["allowed_envelope_digest_hex"]
+    dest_d = h64(json.dumps(parsed["approved_sink_principals"], sort_keys=True, separators=(",", ":")))
+    retro_json = json.dumps(retro_scope, sort_keys=True, separators=(",", ":")) if retro_scope else None
+    retro_d = h64(f"retro:{retro_json}") if retro_json else None
+    conn.execute(
+        """INSERT OR IGNORE INTO policy_and_topology_revisions (
+               record_kind, record_key, content_digest_hex, schema_id, payload_json,
+               created_by, audit_reason, created_at_ms
+           ) VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'test', 'seed effective policy revision', ?)""",
+        (f"effective:{dataset_id}:{payload_digest}", payload_digest, payload_json, ts),
+    )
+    if approval_ref is not None:
+        conn.execute(
+            """INSERT INTO dataset_policy_approvals (
+                   approval_ref, dataset_id, expected_predecessor_seq,
+                   proposed_policy_content_digest_hex, approved_destinations_digest_hex,
+                   retrospective_scope_digest_hex, approved_by, audit_reason,
+                   approved_at_ms, expires_at_ms
+               ) VALUES (?, ?, ?, ?, ?, ?, 'cardea:human', 'seed test approval grant', ?, ?)""",
+            (approval_ref, dataset_id, seq - 1, payload_digest, dest_d, retro_d, ts, FUTURE_MS),
+        )
+    conn.execute(
+        """INSERT INTO dataset_policy_activations (
+               dataset_id, activation_seq, predecessor_seq, archive_id, physical_root_slug,
+               policy_content_digest_hex, hard_policy_digest_hex, allowed_envelope_digest_hex,
+               approved_destinations_digest_hex, change_class, retrospective_scope_json,
+               retrospective_scope_digest_hex, approval_ref, audit_reason, activated_by, activated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seed activation', 'control-api-token', ?)""",
+        (
+            dataset_id, seq, seq - 1, dataset_id, dataset_id,
+            payload_digest, hard_d, env_d, dest_d, change_class,
+            retro_json, retro_d, approval_ref, ts,
+        ),
+    )
+
+
+def seed_common(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO sources VALUES ('src-1', 'src-1', 'fixture', 'active', 1, 1)")
+    conn.execute("INSERT INTO storage_pools VALUES ('pool-r2', 'Pool R2', 'cloudflare-r2', 'r2-staging', 'apac', NULL, 'cf-r2', 'active', 1, 1, 1)")
+    conn.execute(
+        """INSERT INTO executors (
+               executor_id, name, kind, provider, source_region, failure_domain,
+               generation, status, capabilities_digest_hex, last_observed_at_ms,
+               created_at_ms, updated_at_ms
+           ) VALUES
+           ('hawk-1', 'Hawk 1', 'hawk', 'self-hosted', 'apac', 'hawk-local', 1, 'ready', ?, ?, ?, ?),
+           ('ls-1', 'Lightsail 1', 'lightsail', 'aws-lightsail', 'apac', 'aws', 1, 'ready', ?, ?, ?, ?)""",
+        (h64("cap-h"), NOW_MS, BASE_ACT_MS, NOW_MS, h64("cap-l"), NOW_MS, BASE_ACT_MS, NOW_MS),
+    )
+    for ds in ("ds-quorum", "ds-discard", "ds-parent", "ds-sandwich", "ds-retro", "ds-delay"):
+        conn.execute(
+            "INSERT INTO datasets VALUES (?, 'src-1', ?, 'apac', '{}', 1, 'active', ?, ?)",
+            (ds, ds, BASE_ACT_MS, BASE_ACT_MS),
+        )
+        conn.execute(
+            """INSERT INTO dataset_identity_reservations (
+                   reservation_kind, scope_id, identity_value, dataset_id, archive_id,
+                   physical_root_slug, v2_alias_eligible, origin, reserved_at_ms
+               ) VALUES ('dataset_archive', '*', ?, ?, ?, ?, 1, 'v2_dataset_registry', ?)""",
+            (ds, ds, ds, ds, BASE_ACT_MS),
+        )
+        conn.execute(
+            """INSERT INTO catalogs (
+                   catalog_id, dataset_id, source_bucket, source_scope_digest_hex,
+                   policy_generation, active_generation, committed_sequence,
+                   committed_state_root_hex, state, created_at_ms, updated_at_ms
+               ) VALUES (?, ?, ?, ?, 1, 1, 0, NULL, 'active', ?, ?)""",
+            (f"cat-{ds}", ds, f"src-{ds}", h64(f"catscope:{ds}"), BASE_ACT_MS, BASE_ACT_MS),
+        )
+    sinks = [
+        ("gdrive-main", "g-acct", "google-drive:g-acct:root", "eg-1", h64("cap-g"), "authoritative_backup", "cloud_api", "google", 0, 0),
+        ("aliyun-main", "a-acct", "aliyun-drive:a-acct:root", "eg-1", h64("cap-a"), "authoritative_backup", "cloud_api", "aliyun", 0, 1),
+        ("local-zfs", "hawk-zfs", "zfs:hawk:pool0", "eg-1", h64("cap-z"), "authoritative_backup", "local_archive", "hawk-local", 1, 0),
+    ]
+    for sid, acct, pdk, eg, cap, auth, trans, fd, loc, mgd in sinks:
+        conn.execute(
+            """INSERT INTO v2_archive_sink_inventory (
+                   sink_id, observed_by_executor_id, observed_by_executor_generation,
+                   account_id, physical_destination_key, endpoint_generation, capability_revision,
+                   authority_class, transport_class, failure_domain,
+                   is_non_deletable_or_local, uses_managed_third_party_issuer, carrenc1_supported,
+                   max_encoded_pack_bytes, status, tags_json, observed_at_ms, observation_ttl_ms,
+                   activated_by, activated_at_ms, updated_at_ms
+               ) VALUES (?, 'hawk-1', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 536870912, 'observed', '{}', ?, 3600000, NULL, NULL, ?)""",
+            (sid, acct, pdk, eg, cap, auth, trans, fd, loc, mgd, NOW_MS, NOW_MS),
+        )
+        conn.execute(
+            """UPDATE v2_archive_sink_inventory
+                  SET status = 'active', activated_by = 'control-api-token', activated_at_ms = ?
+                WHERE sink_id = ?""",
+            (NOW_MS, sid),
+        )
+    for arch in ("ds-quorum", "ds-parent", "ds-sandwich", "ds-retro", "ds-delay"):
+        conn.execute(
+            "INSERT INTO archive_encryption_keys VALUES (?, ?, ?, ?, 'active')",
+            (arch, key1_for(arch), KEY1_B64, BASE_ACT_MS),
+        )
+    conn.execute(
+        "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:test1', lease_expires_at_ms = ? WHERE worker_id = 'raw-retention'",
+        (FUTURE_MS,),
+    )
+    for ds in ("ds-quorum", "ds-discard", "ds-parent", "ds-sandwich", "ds-retro", "ds-delay"):
+        hid = f"hold-cutover-{ds}"
+        conn.execute(
+            "INSERT INTO retention_holds VALUES (?, 'dataset', ?, 'Phase 1 V2 cutover hold', 'operator', ?, NULL, NULL)",
+            (hid, ds, BASE_ACT_MS),
+        )
+        conn.execute(
+            "INSERT INTO dataset_retention_owners VALUES (?, 'v2_quorum_controller', ?, 'cutover:test1', ?, 'V2 Phase 1 opt-in')",
+            (ds, hid, NOW_MS),
+        )
+    conn.execute("UPDATE task_raw_retention_worker SET lease_owner = NULL, lease_expires_at_ms = 0 WHERE worker_id = 'raw-retention'")
+
+
+def seed_healthy_credentials(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """INSERT INTO credential_health VALUES
+           ('grant-gdrive', 'gdrive-main', 'hawk-1', 1, 1, 'g-acct', 'eg-1', 'healthy', ?, ?, ?, 3600000, 1, 0, NULL, ?, ?),
+           ('grant-aliyun', 'aliyun-main', 'hawk-1', 1, 1, 'a-acct', 'eg-1', 'healthy', ?, ?, ?, 3600000, 1, 0, NULL, ?, ?),
+           ('grant-zfs', 'local-zfs', 'hawk-1', 1, 1, 'hawk-zfs', 'eg-1', 'healthy', ?, NULL, ?, 3600000, 1, 1, NULL, ?, ?)""",
+        (
+            NOW_MS - 1000, FUTURE_MS, NOW_MS, h64("obs-gd-1"), NOW_MS,
+            NOW_MS - 1000, FUTURE_MS, NOW_MS, h64("obs-al-1"), NOW_MS,
+            NOW_MS - 1000, NOW_MS, h64("obs-zfs-1"), NOW_MS,
+        ),
+    )
+
+
+def register_staging_copy(
+    conn: sqlite3.Connection,
+    *,
+    physical_key: str,
+    incarnation_id: str,
+    dataset_id: str,
+    generation_seq: int,
+    bound_activation_seq: int,
+    encoded_bytes: int,
+    cipher_sha256: str,
+    created_at_ms: int,
+    warm_cache_expires_at_ms: int,
+    deletion_protection: int = 0,
+    artifact_id: str | None = None,
+    artifact_copy_id: str | None = None,
+    source_task_id: str | None = None,
+    seal_member: bool = True,
+) -> None:
+    conn.execute(
+        """INSERT INTO staging_copies (
+               physical_key, incarnation_id, dataset_id, storage_pool_id, generation_seq,
+               artifact_id, artifact_copy_id, source_task_id, bound_activation_seq,
+               encoded_bytes, cipher_sha256, state, deletion_protection,
+               warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, 'pool-r2', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
+        (
+            physical_key, incarnation_id, dataset_id, generation_seq,
+            artifact_id, artifact_copy_id, source_task_id, bound_activation_seq,
+            encoded_bytes, cipher_sha256, deletion_protection,
+            warm_cache_expires_at_ms, created_at_ms, created_at_ms,
+        ),
+    )
+    if seal_member:
+        conn.execute(
+            """INSERT INTO archive_generation_members_v2 (
+                   dataset_id, generation_seq, copy_table, physical_key, incarnation_id,
+                   encoded_bytes, cipher_sha256, recorded_at_ms
+               ) VALUES (?, ?, 'staging_copies', ?, ?, ?, ?, ?)""",
+            (dataset_id, generation_seq, physical_key, incarnation_id, encoded_bytes, cipher_sha256, created_at_ms),
+        )
+
+
+def seed_full_quorum_dataset(
+    conn: sqlite3.Connection,
+    ds: str,
+    *,
+    allow_managed: bool = True,
+    safety_delay_ms: int = 400,
+    warm_cache_min_ms: int = 400,
+    pre_commit_copies: list[dict] | None = None,
+    ts_base: int | None = None,
+) -> tuple[str, str, int]:
+    t0 = live_now_ms() if ts_base is None else ts_base
+    d1, p1 = make_effective_policy(
+        ds,
+        min_replicas=3,
+        min_domains=3,
+        min_local_domains=1,
+        allow_managed_issuer=allow_managed,
+        safety_delay_ms=safety_delay_ms,
+        warm_cache_min_ms=warm_cache_min_ms,
+    )
+    insert_policy_activation(conn, ds, 1, "initial_activation", d1, p1, approval_ref=f"ap-{ds}-1", activated_at_ms=t0 - 100)
+    kdigest = h64(f"kset:{ds}:1")
+    conn.execute(
+        """INSERT INTO archive_generations_v2 VALUES (
+               ?, 1, ?, 0, 'standard', ?, ?, 1, '[]', 'reserved', ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL
+           )""",
+        (ds, f"gen-{ds}-1", ds, ds, h64(f"cp-{ds}-1"), h64(f"ns-{ds}-1"), h64(f"lm-{ds}-1"), json.dumps([key1_for(ds)]), kdigest, t0),
+    )
+    for spec in pre_commit_copies or []:
+        c_ts = spec.get("created_at_ms", t0 + 5)
+        register_staging_copy(
+            conn,
+            dataset_id=ds,
+            generation_seq=1,
+            bound_activation_seq=1,
+            created_at_ms=c_ts,
+            warm_cache_expires_at_ms=spec.get("warm_cache_expires_at_ms", c_ts + warm_cache_min_ms),
+            encoded_bytes=spec.get("encoded_bytes", 4096),
+            cipher_sha256=spec["cipher_sha256"],
+            physical_key=spec["physical_key"],
+            incarnation_id=spec["incarnation_id"],
+            deletion_protection=spec.get("deletion_protection", 0),
+            artifact_id=spec.get("artifact_id"),
+            artifact_copy_id=spec.get("artifact_copy_id"),
+            source_task_id=spec.get("source_task_id"),
+            seal_member=spec.get("seal_member", True),
+        )
+    commit_ts = t0 + 10
+    conn.execute(
+        """UPDATE archive_generations_v2
+              SET state = 'committed', commit_attestation_sha256 = ?, commit_attestation_sig_b64 = ?,
+                  commit_attestation_signer_key_id = 'ed25519-k1', committed_at_ms = ?
+            WHERE dataset_id = ? AND generation_seq = 1""",
+        (h64(f"att-{ds}-1"), "A" * 64, commit_ts, ds),
+    )
+    p_ts = t0 + 15
+    r_ts = t0 + 20
+    for sid, acct in (("gdrive-main", "g-acct"), ("aliyun-main", "a-acct"), ("local-zfs", "hawk-zfs")):
+        conn.execute(
+            """INSERT INTO replica_proofs_v2 VALUES (
+                   ?, ?, 1, ?, ?, ?, 'eg-1', 'carrenc1', ?, ?, ?, ?, ?, ?, ?, 1024, ?, ?, 'v2', ?
+               )""",
+            (
+                f"proof-{ds}-1-{sid}", ds, sid, acct, ds,
+                h64(f"cp-{ds}-1"), h64(f"ns-{ds}-1"), h64(f"lm-{ds}-1"), h64(f"rr-{ds}-1-{sid}"),
+                key1_for(ds), json.dumps([key1_for(ds)]), kdigest, h64(f"cip-{ds}-{sid}"), f"pf-{ds}-{sid}", p_ts,
+            ),
+        )
+    conn.execute(
+        """INSERT INTO recovery_verification_receipts VALUES (
+               ?, 'key_backup_verified_receipt', ?, ?, ?, ?, 2, '["offline-usb","macbook-safe"]',
+               NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'op', 'offline export verified', ?, NULL
+           )""",
+        (f"kbr-{ds}", ds, kdigest, json.dumps([key1_for(ds)]), h64(f"bundle-{ds}"), r_ts),
+    )
+    for sid in ("gdrive-main", "aliyun-main", "local-zfs"):
+        conn.execute(
+            """INSERT INTO recovery_verification_receipts VALUES (
+                   ?, 'local_dir_restore', ?, ?, ?, NULL, NULL, NULL,
+                   1, ?, 'eg-1', NULL, 'drv-1', ?, ?, ?, 'op', 'clean local_dir_restore drill', ?, ?
+               )""",
+            (f"ldr-{ds}-{sid}", ds, kdigest, json.dumps([key1_for(ds)]), sid, h64(f"cp-{ds}-1"), h64(f"ns-{ds}-1"), h64(f"rr-{ds}-1-{sid}"), r_ts, FUTURE_MS),
+        )
+        if sid != "local-zfs":
+            conn.execute(
+                """INSERT INTO recovery_verification_receipts VALUES (
+                       ?, 'api_clean_restore', ?, ?, ?, NULL, NULL, NULL,
+                       1, ?, 'eg-1', ?, 'drv-1', ?, ?, ?, 'op', 'clean api_clean_restore drill', ?, ?
+                   )""",
+                (f"acr-{ds}-{sid}", ds, kdigest, json.dumps([key1_for(ds)]), sid, f"grant-{sid.split('-')[0]}", h64(f"cp-{ds}-1"), h64(f"ns-{ds}-1"), h64(f"rr-{ds}-1-{sid}"), r_ts, FUTURE_MS),
+            )
+    return d1, p1, r_ts
+
+
+def simulate_phase3_cutover_hold_release(conn: sqlite3.Connection, ds: str) -> None:
+    """Test-only helper simulating Phase 3's dedicated cutover-completion migration
+    that releases ONLY dataset_retention_owners.hold_id while preserving
+    v2_quorum_controller ownership."""
+    hid = conn.execute("SELECT hold_id FROM dataset_retention_owners WHERE dataset_id = ?", (ds,)).fetchone()[0]
+    conn.execute("DROP TRIGGER IF EXISTS dataset_retention_owners_no_downgrade_v2")
+    conn.execute("DROP TRIGGER IF EXISTS dataset_retention_owners_v2_requires_hold_update")
+    conn.execute("DROP TRIGGER IF EXISTS retention_holds_protect_v2_retention_owner_update")
+    conn.execute("UPDATE dataset_retention_owners SET hold_id = NULL WHERE dataset_id = ?", (ds,))
+    conn.execute("UPDATE retention_holds SET released_at_ms = ? WHERE retention_hold_id = ?", (live_now_ms(), hid))
+
+
+# ============================================================================
+# PHASE A: Unmodified 0001..0113 schema checks & Phase 1 cutover-fence safety
+# ============================================================================
+db = build_db()
+seed_common(db)
+
+# 1. credential_health guards (incl. R1-F7 future clamp + R2-F5 last_observation_request_id CHECK)
+expect_abort(
+    db, "non-Hawk credential_health insert",
+    "credential_health insert requires active Hawk observer",
+    """INSERT INTO credential_health VALUES
+       ('g-bad-exec', 'gdrive-main', 'ls-1', 1, 1, 'g-acct', 'eg-1', 'healthy', ?, ?, ?, 3600000, 1, 0, NULL, ?, ?)""",
+    (NOW_MS - 1000, FUTURE_MS, NOW_MS, h64("bad-exec"), NOW_MS),
+)
+expect_abort(
+    db, "local_archive healthy without volume_uuid_matched",
+    "volume_uuid_matched for healthy local_archive",
+    """INSERT INTO credential_health VALUES
+       ('g-bad-zfs', 'local-zfs', 'hawk-1', 1, 1, 'hawk-zfs', 'eg-1', 'healthy', ?, NULL, ?, 3600000, 1, 0, NULL, ?, ?)""",
+    (NOW_MS - 1000, NOW_MS, h64("bad-zfs"), NOW_MS),
+)
+expect_abort(
+    db, "R1-F7: future observer_seen_at_ms > now + 5000 rejected on insert",
+    "credential_health insert requires active Hawk observer",
+    """INSERT INTO credential_health VALUES
+       ('g-future-clock', 'gdrive-main', 'hawk-1', 1, 1, 'g-acct', 'eg-1', 'healthy', ?, ?, ?, 3600000, 1, 0, NULL, ?, ?)""",
+    (NOW_MS - 1000, FUTURE_MS, NOW_MS + 60_000, h64("bad-fut"), NOW_MS),
+)
+expect_abort(
+    db, "R2-F5: non-64-hex last_observation_request_id rejected",
+    "CHECK constraint failed",
+    """INSERT INTO credential_health VALUES
+       ('g-bad-obsid', 'gdrive-main', 'hawk-1', 1, 1, 'g-acct', 'eg-1', 'healthy', ?, ?, ?, 3600000, 1, 0, NULL, 'not-hex', ?)""",
+    (NOW_MS - 1000, FUTURE_MS, NOW_MS, NOW_MS),
+)
+seed_healthy_credentials(db)
+expect_abort(
+    db, "credential_health duplicate insert",
+    "credential_health rejects replacement insert",
+    """INSERT INTO credential_health VALUES
+       ('grant-gdrive', 'gdrive-main', 'hawk-1', 1, 2, 'g-acct', 'eg-1', 'healthy', ?, ?, ?, 3600000, 1, 0, NULL, ?, ?)""",
+    (NOW_MS, FUTURE_MS, NOW_MS + 1, h64("dup"), NOW_MS + 1),
+)
+expect_abort(
+    db, "credential_health replay older timestamp on same revision",
+    "credential_health update rejected",
+    "UPDATE credential_health SET observer_seen_at_ms = ? WHERE grant_id = 'grant-gdrive'",
+    (NOW_MS - 5000,),
+)
+expect_abort(
+    db, "R1-F7: future observer_seen_at_ms > now + 5000 rejected on update",
+    "credential_health update rejected",
+    "UPDATE credential_health SET grant_revision = 2, observer_seen_at_ms = ? WHERE grant_id = 'grant-gdrive'",
+    (NOW_MS + 60_000,),
+)
+expect_abort(
+    db, "credential_health delete forbidden",
+    "credential_health rows cannot be deleted",
+    "DELETE FROM credential_health WHERE grant_id = 'grant-gdrive'",
+)
+
+# 2. recovery_verification_receipts guards (offline domain isolation, keyring check, R2-F2 D1 clock backdate!)
+expect_abort(
+    db, "key_backup_verified_receipt with hawk domain forbidden",
+    "recovery_verification_receipts failed keyring, offline domain isolation",
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'kbr-bad-hawk', 'key_backup_verified_receipt', 'ds-quorum', ?, ?, ?, 2, '["offline-usb","Hawk"]',
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'op', 'bad offline domain test', ?, NULL
+       )""",
+    (h64("kd"), json.dumps([key1_for("ds-quorum")]), h64("b"), NOW_MS),
+)
+expect_abort(
+    db, "key_backup_verified_receipt with unknown key_id forbidden",
+    "recovery_verification_receipts failed keyring",
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'kbr-bad-key', 'key_backup_verified_receipt', 'ds-quorum', ?, ?, ?, 2, '["offline-usb","macbook-safe"]',
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'op', 'unknown key_id test', ?, NULL
+       )""",
+    (h64("kd"), json.dumps([KEY2]), h64("b"), NOW_MS),
+)
+expect_abort(
+    db, "R2-F2: backdated recovery_verification_receipts verified_at_ms rejected by D1 clock",
+    "recovery_verification_receipts failed keyring, offline domain isolation, or sink identity verification",
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'kbr-backdated', 'key_backup_verified_receipt', 'ds-quorum', ?, ?, ?, 2, '["offline-usb","macbook-safe"]',
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'op', 'backdated kbr', ?, NULL
+       )""",
+    (h64("kd"), json.dumps([key1_for("ds-quorum")]), h64("b"), NOW_MS - 120_000),
+)
+
+# Seed shared artifact/copy/task for ds-quorum before seeding ds-quorum gen 1 copies!
+db.execute("INSERT INTO artifacts VALUES ('art-1', 'src-1', 'logical/k', 'collector', 100, ?, 1)", (h64("art1"),))
+db.execute(
+    """INSERT INTO artifact_copies (
+           artifact_copy_id, artifact_id, storage_pool_id, object_key, source_region,
+           collector_id, stored_bytes, stored_sha256_hex, verification_state, created_at_ms
+       ) VALUES ('copy-1', 'art-1', 'pool-r2', 'raw/k', 'apac', 'ls-1', 100, ?, 'verified', 1)""",
+    (h64("ac1"),),
+)
+db.execute(
+    """INSERT INTO tasks (
+           task_id, task_kind, task_schema, source, dataset, source_region, observation_id,
+           member_set_root_hex, member_count, source_bytes, destination_bytes_limit,
+           network_bytes_limit, runtime_limit_ms, not_before_ms, deadline_ms, state,
+           idempotency_key, created_by, audit_reason, created_at_ms, updated_at_ms
+       ) VALUES ('task-q1', 'backup.replica_publish', 1, 'src-1', 'ds-quorum', 'apac', 'obs', ?, 1, 10, 10, 20, 1000, 0, ?, 'running', 'idem-tq1', 'test', 'task hold test', ?, ?)""",
+    (h64("m"), FUTURE_MS, BASE_ACT_MS, NOW_MS),
+)
+
+# 3. Phase 1 cutover-fence safety proof + R2-F2 D1-clock backdate guards + R2-F4 committed-gen restore guard!
+d_q, _, r_ts_q1 = seed_full_quorum_dataset(
+    db,
+    "ds-quorum",
+    allow_managed=True,
+    safety_delay_ms=400,
+    warm_cache_min_ms=400,
+    pre_commit_copies=[
+        {"physical_key": "v2/datasets/ds-quorum/packs/p1.carrpk", "incarnation_id": "inc-1", "cipher_sha256": h64("c1")},
+        {
+            "physical_key": "v2/datasets/ds-quorum/packs/p-holds.carrpk",
+            "incarnation_id": "inc-h",
+            "cipher_sha256": h64("ch"),
+            "artifact_id": "art-1",
+            "artifact_copy_id": "copy-1",
+            "source_task_id": "task-q1",
+        },
+        {
+            "physical_key": "v2/datasets/ds-quorum/packs/p-unsealed.carrpk",
+            "incarnation_id": "inc-unsealed",
+            "cipher_sha256": h64("cunsealed"),
+            "seal_member": False,
+        },
+        {
+            "physical_key": "v2/datasets/ds-quorum/packs/p-prot.carrpk",
+            "incarnation_id": "inc-prot",
+            "cipher_sha256": h64("cprot"),
+            "deletion_protection": 1,
+        },
+    ],
+)
+
+# Wait 0.5s so ds-quorum gen 1 genuine wall-clock safety_delay_ms (400ms) and warm_cache_ttl_ms (400ms) elapse cleanly!
+time.sleep(0.55)
+T1 = live_now_ms()
+
+expect_abort(
+    db, "R1-F2: staging_copies insert on committed generation forbidden",
+    "staging_copies insert requires reserved generation",
+    """INSERT INTO staging_copies (
+           physical_key, incarnation_id, dataset_id, storage_pool_id, generation_seq,
+           bound_activation_seq, encoded_bytes, cipher_sha256, state, deletion_protection,
+           warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+       ) VALUES ('v2/datasets/ds-quorum/packs/p-late-gen.carrpk', 'inc-late', 'ds-quorum', 'pool-r2', 1, 1, 4096, ?, 'active', 0, ?, ?, ?)""",
+    (h64("clate"), T1 + 500, T1, T1),
+)
+expect_abort(
+    db, "R1-F2: archive_generation_members_v2 insert on committed generation forbidden",
+    "archive_generation_members_v2 requires reserved generation and exact matching copy digest",
+    """INSERT INTO archive_generation_members_v2 VALUES (
+           'ds-quorum', 1, 'staging_copies', 'v2/datasets/ds-quorum/packs/p-unsealed.carrpk', 'inc-unsealed',
+           4096, ?, ?
+       )""",
+    (h64("cunsealed"), T1),
+)
+expect_abort(
+    db, "R1-F2: archive_generation_members_v2 is immutable on UPDATE",
+    "archive_generation_members_v2 is immutable; update forbidden",
+    "UPDATE archive_generation_members_v2 SET recorded_at_ms = 1 WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk'",
+)
+expect_abort(
+    db, "R1-F2: archive_generation_members_v2 is append-only on DELETE",
+    "archive_generation_members_v2 is append-only; delete forbidden",
+    "DELETE FROM archive_generation_members_v2 WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk'",
+)
+expect_abort(
+    db, "R1-F3: restore receipt with mismatched replica_root_sha256 aborts",
+    "recovery_verification_receipts failed keyring, offline domain isolation, or sink identity verification",
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'ldr-forged-root', 'local_dir_restore', 'ds-quorum', ?, ?, NULL, NULL, NULL,
+           1, 'gdrive-main', 'eg-1', NULL, 'drv-1', ?, ?, ?, 'op', 'forged root drill', ?, ?
+       )""",
+    (h64("kset:ds-quorum:1"), json.dumps([key1_for("ds-quorum")]), h64("cp-ds-quorum-1"), h64("ns-ds-quorum-1"), h64("FORGED-ROOT"), T1, FUTURE_MS),
+)
+
+he, pe = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk' AND incarnation_id = 'inc-1'""",
+    (he, pe, r_ts_q1, T1),
+)
+expect_abort(
+    db, "Phase 1 cutover hold blocks delete_committed in Phase 2a",
+    "staging_copies delete_committed blocked by active hold",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk' AND incarnation_id = 'inc-1'""",
+    (d_q, T1, h64("req-p1-blocked"), T1),
+)
+
+# ============================================================================
+# PHASE B: Simulated Phase 3 cutover-hold release exercising EVERY 0113 gate
+# ============================================================================
+simulate_phase3_cutover_hold_release(db, "ds-quorum")
+
+expect_abort(
+    db, "R1-F1: warm_cache_expires_at_ms is immutable",
+    "staging_copies immutable columns cannot be modified",
+    "UPDATE staging_copies SET warm_cache_expires_at_ms = 1 WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk'",
+)
+expect_abort(
+    db, "R1-F1: clearing deletion_protection 1->0 forbidden",
+    "staging_copies illegal state transition",
+    "UPDATE staging_copies SET deletion_protection = 0 WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-prot.carrpk'",
+)
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+expect_abort(
+    db, "R1-F1: backdating last_prerequisite_accepted_at_ms on delete_committed forbidden",
+    "staging_copies illegal state transition",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = 1,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk' AND incarnation_id = 'inc-1'""",
+    (cur_h, cur_p, d_q, T1, h64("req-p1-backdate"), T1),
+)
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-unsealed.carrpk' AND incarnation_id = 'inc-unsealed'""",
+    (cur_h, cur_p, r_ts_q1, T1),
+)
+expect_abort(
+    db, "R1-F2: unsealed copy without archive_generation_members_v2 aborts delete_committed",
+    "staging_copies delete_committed requires sealed archive_generation_members_v2 membership proof",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-unsealed.carrpk' AND incarnation_id = 'inc-unsealed'""",
+    (cur_h, cur_p, d_q, T1, h64("req-unsealed"), T1),
+)
+
+# R1-F1 + R2-F2: Evidence-derived safety_delay_ms (60s) blocks immediately on live clock!
+simulate_phase3_cutover_hold_release(db, "ds-delay")
+d_del, _, r_ts_del = seed_full_quorum_dataset(
+    db,
+    "ds-delay",
+    allow_managed=True,
+    safety_delay_ms=60_000,
+    warm_cache_min_ms=1,
+    pre_commit_copies=[
+        {"physical_key": "v2/datasets/ds-delay/packs/p-fresh-ev.carrpk", "incarnation_id": "inc-fe", "cipher_sha256": h64("cfe")},
+    ],
+)
+time.sleep(0.05)
+T_DEL = live_now_ms()
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-delay/packs/p-fresh-ev.carrpk' AND incarnation_id = 'inc-fe'""",
+    (cur_h, cur_p, r_ts_del, T_DEL),
+)
+expect_abort(
+    db, "R1-F1: Branch A evidence-derived safety_delay_ms blocks fresh live proofs",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-delay/packs/p-fresh-ev.carrpk' AND incarnation_id = 'inc-fe'""",
+    (cur_h, cur_p, d_del, T_DEL, h64("req-fresh-ev"), T_DEL),
+)
+
+# 4. Concurrent hold_epoch / policy_epoch race MUST abort!
+expect_abort(
+    db, "stale hold_epoch aborts delete_committed",
+    "failed owner, live epoch, warm-cache, or canonical deciding policy check",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk' AND incarnation_id = 'inc-1'""",
+    (he, pe, d_q, T_DEL, h64("req-stale"), T_DEL),
+)
+
+he, pe = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+
+# 5. All 7 hold scopes + active references block delete_committed!
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (he, pe, r_ts_q1, T_DEL),
+)
+
+for idx, (skind, sid) in enumerate([
+    ("global", "*"),
+    ("dataset", "ds-quorum"),
+    ("artifact", "art-1"),
+    ("artifact_copy", "copy-1"),
+    ("task", "task-q1"),
+]):
+    hid = f"test-hold-{idx}"
+    db.execute("INSERT INTO retention_holds VALUES (?, ?, ?, 'test hold scope', 'op', ?, NULL, NULL)", (hid, skind, sid, T_DEL))
+    cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+    expect_abort(
+        db, f"hold scope {skind} blocks delete_committed",
+        "staging_copies delete_committed blocked by active hold",
+        """UPDATE staging_copies
+              SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+                  deciding_activation_seq = 1, deciding_policy_digest = ?,
+                  delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+            WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+        (cur_h, cur_p, d_q, T_DEL, h64(f"req-hold-{idx}"), T_DEL),
+    )
+    db.execute("UPDATE retention_holds SET released_at_ms = ? WHERE retention_hold_id = ?", (T_DEL, hid))
+
+# Scope 6: sink hold in v2_extended_holds disqualifies gdrive-main -> breaks Branch A!
+db.execute("INSERT INTO v2_extended_holds (v2_hold_id, scope_kind, scope_id, reason, created_by, created_at_ms) VALUES ('vh-sink-1', 'sink', 'gdrive-main', 'scrub anomaly', 'op', ?)", (T_DEL,))
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+expect_abort(
+    db, "sink hold disqualifies required sink in Branch A",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, h64("req-sink-hold"), T_DEL),
+)
+expect_abort(
+    db, "v2_extended_holds active delete forbidden",
+    "v2_extended_holds active rows must be released before deletion",
+    "DELETE FROM v2_extended_holds WHERE v2_hold_id = 'vh-sink-1'",
+)
+db.execute("UPDATE v2_extended_holds SET released_at_ms = ? WHERE v2_hold_id = 'vh-sink-1'", (T_DEL,))
+
+# Scope 7: consumer_lease in v2_extended_holds blocks delete_committed!
+db.execute(
+    """INSERT INTO v2_extended_holds (
+           v2_hold_id, scope_kind, scope_id, dataset_id, target_copy_table,
+           target_physical_key, target_incarnation_id, reason, created_by, created_at_ms, expires_at_ms
+       ) VALUES ('vh-cl-1', 'consumer_lease', 'staging_copies:v2/datasets/ds-quorum/packs/p-holds.carrpk:inc-h',
+                 'ds-quorum', 'staging_copies', 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 'inc-h',
+                 'downstream consumer lease', 'op', ?, ?)""",
+    (T_DEL, FUTURE_MS),
+)
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+expect_abort(
+    db, "consumer_lease blocks delete_committed",
+    "staging_copies delete_committed blocked by active hold, consumer_lease",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, h64("req-cl"), T_DEL),
+)
+db.execute("UPDATE v2_extended_holds SET released_at_ms = ? WHERE v2_hold_id = 'vh-cl-1'", (T_DEL,))
+
+# Active artifact_copy_leases, materialization_obligations, and v2_copy_active_references ALL block!
+db.execute("INSERT INTO artifact_copy_leases VALUES ('copy-1', 'task-q1', 'backup', ?, NULL)", (FUTURE_MS,))
+expect_abort(
+    db, "active artifact_copy_leases blocks delete_committed",
+    "staging_copies delete_committed blocked by active hold, consumer_lease, or active task/materialization reference",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, h64("req-acl"), T_DEL),
+)
+db.execute("UPDATE artifact_copy_leases SET released_at_ms = ? WHERE artifact_copy_id = 'copy-1' AND task_id = 'task-q1' AND lease_kind = 'backup'", (T_DEL,))
+
+for att in (1, 2):
+    db.execute(
+        """INSERT INTO task_attempts (
+               task_id, attempt, executor_id, executor_generation, lease_token_hash_hex,
+               leased_at_ms, lease_expires_at_ms
+           ) VALUES ('task-q1', ?, 'hawk-1', 1, ?, ?, ?)""",
+        (att, h64(f"lt-{att}"), T_DEL, FUTURE_MS),
+    )
+    db.execute(
+        """INSERT INTO task_attempt_results (
+               task_id, attempt, executor_id, executor_generation, outcome,
+               receipt_digest_hex, report_schema, report_json, report_sha256_hex, reported_at_ms
+           ) VALUES ('task-q1', ?, 'hawk-1', 1, 'succeeded', ?, 'test/v1', '{}', ?, ?)""",
+        (att, h64(f"rd-{att}"), h64(f"rep-{att}"), T_DEL),
+    )
+db.execute(
+    """INSERT INTO materialization_obligations (
+           task_id, attempt, materialization_kind, state, bucket_name, reference_key,
+           reference_bytes, reference_sha256_hex, member_count, materialized_bytes,
+           created_at_ms, accepted_at_ms
+       ) VALUES ('task-q1', 1, 'segment_upload_set', 'pending', 'r2-staging',
+                 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 4096, ?, 1, 4096, ?, NULL)""",
+    (h64("mo-ref-1"), T_DEL),
+)
+expect_abort(
+    db, "open materialization_obligations blocks delete_committed",
+    "staging_copies delete_committed blocked by active hold, consumer_lease, or active task/materialization reference",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, h64("req-mo"), T_DEL),
+)
+db.execute("UPDATE materialization_obligations SET state = 'accepted', accepted_at_ms = ? WHERE task_id = 'task-q1' AND attempt = 1", (T_DEL,))
+
+db.execute(
+    """INSERT INTO v2_copy_active_references VALUES (
+           'ref-1', 'staging_copies', 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 'inc-h',
+           'task_lease', 'task-q1', 'hawk-1', ?, NULL, ?
+       )""",
+    (FUTURE_MS, T_DEL),
+)
+expect_abort(
+    db, "R1-F5: v2_copy_active_references duplicate insert forbidden",
+    "v2_copy_active_references rejects duplicate or replacement insert",
+    """INSERT INTO v2_copy_active_references VALUES (
+           'ref-1', 'staging_copies', 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 'inc-h',
+           'task_lease', 'task-q1', 'hawk-1', ?, NULL, ?
+       )""",
+    (FUTURE_MS, T_DEL),
+)
+expect_abort(
+    db, "R1-F5: v2_copy_active_references active row cannot be deleted",
+    "v2_copy_active_references active rows must be released before deletion",
+    "DELETE FROM v2_copy_active_references WHERE ref_id = 'ref-1'",
+)
+expect_abort(
+    db, "R1-F5: v2_copy_active_references immutable column update forbidden",
+    "v2_copy_active_references immutable columns or post-delete_committed reactivation forbidden",
+    "UPDATE v2_copy_active_references SET holder_executor_id = 'ls-1' WHERE ref_id = 'ref-1'",
+)
+expect_abort(
+    db, "active v2_copy_active_references blocks delete_committed",
+    "staging_copies delete_committed blocked by active hold, consumer_lease, or active task/materialization reference",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, h64("req-ref"), T_DEL),
+)
+db.execute("UPDATE v2_copy_active_references SET released_at_ms = ? WHERE ref_id = 'ref-1'", (T_DEL,))
+
+# 6. R1-F4 commit_request_id required on delete_committed; then commit p-holds cleanly!
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+expect_abort(
+    db, "R1-F4: delete_committed requires non-NULL 64-hex commit_request_id",
+    "CHECK constraint failed",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, T_DEL),
+)
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              pressure_evict_eligible = 0, deciding_activation_seq = 1,
+              deciding_policy_digest = ?, delete_branch = 'quorum_satisfied',
+              delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (cur_h, cur_p, d_q, T_DEL, h64("req-pholds-ok"), T_DEL),
+)
+
+# Post-delete_committed consumer_lease / v2_copy_active_references / artifact_copy_leases / materialization_obligations MUST ALL ABORT!
+expect_abort(
+    db, "consumer_lease rejected after delete_committed",
+    "copy already delete_committed",
+    """INSERT INTO v2_extended_holds (
+           v2_hold_id, scope_kind, scope_id, dataset_id, target_copy_table,
+           target_physical_key, target_incarnation_id, reason, created_by, created_at_ms, expires_at_ms
+       ) VALUES ('vh-cl-late', 'consumer_lease', 'staging_copies:v2/datasets/ds-quorum/packs/p-holds.carrpk:inc-h',
+                 'ds-quorum', 'staging_copies', 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 'inc-h',
+                 'late lease', 'op', ?, ?)""",
+    (T_DEL, FUTURE_MS),
+)
+expect_abort(
+    db, "reactivating released consumer_lease after delete_committed forbidden",
+    "post-delete_committed consumer_lease reactivation forbidden",
+    "UPDATE v2_extended_holds SET released_at_ms = NULL WHERE v2_hold_id = 'vh-cl-1'",
+)
+expect_abort(
+    db, "new v2_copy_active_references rejected after delete_committed",
+    "v2_copy_active_references cannot bind missing or delete_committed copy",
+    """INSERT INTO v2_copy_active_references VALUES (
+           'ref-late', 'staging_copies', 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 'inc-h',
+           'task_lease', 'task-q1', 'hawk-1', ?, NULL, ?
+       )""",
+    (FUTURE_MS, T_DEL),
+)
+expect_abort(
+    db, "R1-F5: reactivating released v2_copy_active_references after delete_committed forbidden",
+    "v2_copy_active_references immutable columns or post-delete_committed reactivation forbidden",
+    "UPDATE v2_copy_active_references SET released_at_ms = NULL WHERE ref_id = 'ref-1'",
+)
+expect_abort(
+    db, "R1-F5: artifact_copy_leases rejected after V2 copy delete_committed",
+    "artifact_copy_leases cannot bind V2 copy already in delete_committed or deletion_verified",
+    "INSERT INTO artifact_copy_leases VALUES ('copy-1', 'task-q1', 'restore', ?, NULL)",
+    (FUTURE_MS,),
+)
+expect_abort(
+    db, "R1-F5: materialization_obligations rejected after V2 copy delete_committed",
+    "materialization_obligations cannot claim V2 copy already in delete_committed or deletion_verified",
+    """INSERT INTO materialization_obligations (
+           task_id, attempt, materialization_kind, state, bucket_name, reference_key,
+           reference_bytes, reference_sha256_hex, member_count, materialized_bytes,
+           created_at_ms, accepted_at_ms
+       ) VALUES ('task-q1', 2, 'segment_upload_set', 'pending', 'r2-staging',
+                 'v2/datasets/ds-quorum/packs/p-holds.carrpk', 4096, ?, 1, 4096, ?, NULL)""",
+    (h64("mo-ref-2"), T_DEL),
+)
+
+# R1-F4 & F6: deletion_verified requires verify_request_id + deletion_absence_evidence_sha256; commit_request_id immutable!
+expect_abort(
+    db, "R1-F6: deletion_verified without absence evidence fails CHECK",
+    "CHECK constraint failed",
+    """UPDATE staging_copies
+          SET state = 'deletion_verified', deletion_verified_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (T_DEL + 100, T_DEL + 100),
+)
+expect_abort(
+    db, "R1-F4: mutating commit_request_id during deletion_verified forbidden",
+    "staging_copies illegal state transition",
+    """UPDATE staging_copies
+          SET state = 'deletion_verified', commit_request_id = ?, deletion_verified_at_ms = ?,
+              verify_request_id = ?, deletion_absence_evidence_sha256 = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (h64("forged-commit-id"), T_DEL + 100, h64("ver-pholds"), h64("abs-pholds"), T_DEL + 100),
+)
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'deletion_verified', deletion_verified_at_ms = ?,
+              verify_request_id = ?, deletion_absence_evidence_sha256 = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'""",
+    (T_DEL + 100, h64("ver-pholds"), h64("abs-pholds"), T_DEL + 100),
+)
+expect_abort(
+    db, "deletion_verified is terminal",
+    "staging_copies illegal state transition",
+    "UPDATE staging_copies SET state = 'active' WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'",
+)
+expect_abort(
+    db, "Class C staging_copies cannot be deleted",
+    "staging_copies is permanent Class C authority; delete forbidden",
+    "DELETE FROM staging_copies WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-holds.carrpk' AND incarnation_id = 'inc-h'",
+)
+
+# 9. Dim-8, R2-F2 (D1 clock backdate guards), R2-F3 (pressure_evict_eligible threshold), R2-F4 (per-gen restore receipts + committed gen), R1-F7 (managed issuer/TTL)!
+T2 = live_now_ms()
+db.execute("INSERT INTO archive_encryption_keys VALUES ('ds-quorum', ?, ?, ?, 'active')", (KEY2, KEY2_B64, T2))
+kdigest2 = h64("kset:ds-quorum:2")
+
+# R2-F2: backdated generation reserved_at_ms (> 60s old) aborts against D1 clock!
+expect_abort(
+    db, "R2-F2: backdated generation reserved_at_ms rejected by D1 clock",
+    "archive_generations_v2 predecessor, repack root equality, or activation identity mismatch",
+    """INSERT INTO archive_generations_v2 VALUES (
+           'ds-quorum', 2, 'gen-ds-quorum-2-old', 1, 'physical_layout_repack', 'ds-quorum', 'ds-quorum',
+           1, '[]', 'reserved', ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL
+       )""",
+    (h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), json.dumps([key1_for("ds-quorum"), KEY2]), kdigest2, T2 - 120_000),
+)
+db.execute(
+    """INSERT INTO archive_generations_v2 VALUES (
+           'ds-quorum', 2, 'gen-ds-quorum-2', 1, 'physical_layout_repack', 'ds-quorum', 'ds-quorum',
+           1, '[]', 'reserved', ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL
+       )""",
+    (h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), json.dumps([key1_for("ds-quorum"), KEY2]), kdigest2, T2),
+)
+# R2-F2: backdated copy created_at_ms (> 60s old) aborts!
+expect_abort(
+    db, "R2-F2: backdated staging_copies created_at_ms rejected by D1 clock",
+    "staging_copies insert requires reserved generation",
+    """INSERT INTO staging_copies (
+           physical_key, incarnation_id, dataset_id, storage_pool_id, generation_seq,
+           bound_activation_seq, encoded_bytes, cipher_sha256, state, deletion_protection,
+           warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+       ) VALUES ('v2/datasets/ds-quorum/packs/p-old-ts.carrpk', 'inc-old', 'ds-quorum', 'pool-r2', 2, 1, 2048, ?, 'active', 0, ?, ?, ?)""",
+    (h64("cold"), T2 - 110_000, T2 - 120_000, T2 - 120_000),
+)
+# R1-F2: copy with warm_cache below policy floor (< created + 400ms) aborts!
+expect_abort(
+    db, "R1-F2: staging_copies warm_cache below policy floor aborts",
+    "staging_copies insert requires reserved generation, matching active bound_activation_seq, non-backdated created_at_ms, and policy warm_cache floor",
+    """INSERT INTO staging_copies (
+           physical_key, incarnation_id, dataset_id, storage_pool_id, generation_seq,
+           bound_activation_seq, encoded_bytes, cipher_sha256, state, deletion_protection,
+           warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+       ) VALUES ('v2/datasets/ds-quorum/packs/p-short-warm.carrpk', 'inc-sw', 'ds-quorum', 'pool-r2', 2, 1, 2048, ?, 'active', 0, ?, ?, ?)""",
+    (h64("csw"), T2 + 100, T2 + 10, T2 + 10),
+)
+register_staging_copy(
+    db,
+    physical_key="v2/datasets/ds-quorum/packs/p-k2.carrpk",
+    incarnation_id="inc-k2",
+    dataset_id="ds-quorum",
+    generation_seq=2,
+    bound_activation_seq=1,
+    encoded_bytes=2048,
+    cipher_sha256=h64("ck2"),
+    created_at_ms=T2 + 5,
+    warm_cache_expires_at_ms=T2 + 405,
+)
+register_staging_copy(
+    db,
+    physical_key="v2/datasets/ds-quorum/packs/p-warm-future.carrpk",
+    incarnation_id="inc-wf",
+    dataset_id="ds-quorum",
+    generation_seq=2,
+    bound_activation_seq=1,
+    encoded_bytes=2048,
+    cipher_sha256=h64("cwf"),
+    created_at_ms=T2 + 5,
+    warm_cache_expires_at_ms=FUTURE_MS,
+)
+# R2-F2: backdated archive_generation_members_v2 recorded_at_ms aborts!
+expect_abort(
+    db, "R2-F2: backdated archive_generation_members_v2 recorded_at_ms rejected by D1 clock",
+    "archive_generation_members_v2 requires reserved generation and exact matching copy digest",
+    """INSERT INTO archive_generation_members_v2 VALUES (
+           'ds-quorum', 2, 'staging_copies', 'v2/datasets/ds-quorum/packs/p-k2.carrpk', 'inc-k2-other',
+           2048, ?, ?
+       )""",
+    (h64("ck2"), T2 - 120_000),
+)
+# R2-F2: backdated generation committed_at_ms aborts!
+expect_abort(
+    db, "R2-F2: backdated committed_at_ms rejected by D1 clock",
+    "archive_generations_v2 allows only reserved -> committed attestation transition",
+    """UPDATE archive_generations_v2
+          SET state = 'committed', commit_attestation_sha256 = ?, commit_attestation_sig_b64 = ?,
+              commit_attestation_signer_key_id = 'ed25519-k1', committed_at_ms = ?
+        WHERE dataset_id = 'ds-quorum' AND generation_seq = 2""",
+    (h64("att-ds-quorum-2"), "B" * 64, T2 - 120_000),
+)
+# R2-F4: inserting restore receipt while gen 2 is STILL reserved (uncommitted) MUST abort!
+db.execute(
+    """INSERT INTO replica_proofs_v2 VALUES (
+           'proof-ds-quorum-2-gdrive-main', 'ds-quorum', 2, 'gdrive-main', 'g-acct', 'ds-quorum', 'eg-1', 'carrenc1',
+           ?, ?, ?, ?, ?, ?, ?, 2048, ?, 'pf2-gdrive-main', 'v2', ?
+       )""",
+    (h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), h64("rr-2-gdrive-main"),
+     KEY2, json.dumps([key1_for("ds-quorum"), KEY2]), kdigest2, h64("cip-2-gdrive-main"), T2 + 8),
+)
+expect_abort(
+    db, "R2-F4: restore receipt against uncommitted (reserved) generation aborts",
+    "recovery_verification_receipts failed keyring, offline domain isolation, or sink identity verification",
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'ldr-k2-uncommitted', 'local_dir_restore', 'ds-quorum', ?, ?, NULL, NULL, NULL,
+           2, 'gdrive-main', 'eg-1', NULL, 'drv-2', ?, ?, ?, 'op', 'uncommitted drill', ?, ?
+       )""",
+    (kdigest2, json.dumps([key1_for("ds-quorum"), KEY2]), h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64("rr-2-gdrive-main"), T2 + 9, FUTURE_MS),
+)
+# Now commit gen 2 with live D1-clock timestamp!
+db.execute(
+    """UPDATE archive_generations_v2
+          SET state = 'committed', commit_attestation_sha256 = ?, commit_attestation_sig_b64 = ?,
+              commit_attestation_signer_key_id = 'ed25519-k1', committed_at_ms = ?
+        WHERE dataset_id = 'ds-quorum' AND generation_seq = 2""",
+    (h64("att-ds-quorum-2"), "B" * 64, T2 + 10),
+)
+# R2-F2: backdated replica_proofs_v2 verified_at_ms aborts!
+expect_abort(
+    db, "R2-F2: backdated replica_proofs_v2 verified_at_ms rejected by D1 clock",
+    "replica_proofs_v2 failed generation root, authoritative CARRENC1 sink, or archive_encryption_keys verification",
+    """INSERT INTO replica_proofs_v2 VALUES (
+           'proof-backdated', 'ds-quorum', 2, 'aliyun-main', 'a-acct', 'ds-quorum', 'eg-1', 'carrenc1',
+           ?, ?, ?, ?, ?, ?, ?, 2048, ?, 'pf2-bad', 'v2', ?
+       )""",
+    (h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), h64("rr-2-aliyun-main"),
+     KEY2, json.dumps([key1_for("ds-quorum"), KEY2]), kdigest2, h64("cip-2-aliyun-main"), T2 - 120_000),
+)
+for sid, acct in (("aliyun-main", "a-acct"), ("local-zfs", "hawk-zfs")):
+    db.execute(
+        """INSERT INTO replica_proofs_v2 VALUES (
+               ?, 'ds-quorum', 2, ?, ?, 'ds-quorum', 'eg-1', 'carrenc1', ?, ?, ?, ?, ?, ?, ?, 2048, ?, ?, 'v2', ?
+           )""",
+        (
+            f"proof-ds-quorum-2-{sid}", sid, acct,
+            h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), h64(f"rr-2-{sid}"),
+            KEY2, json.dumps([key1_for("ds-quorum"), KEY2]), kdigest2, h64(f"cip-2-{sid}"), f"pf2-{sid}", T2 + 12,
+        ),
+    )
+
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-k2.carrpk' AND incarnation_id = 'inc-k2'""",
+    (cur_h, cur_p, T2 + 12, T2 + 12),
+)
+# Insert kbr-ds-quorum-2 (covering [key1, KEY2]), WITHOUT gen-2 ldr/acr receipts yet!
+db.execute(
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'kbr-ds-quorum-2', 'key_backup_verified_receipt', 'ds-quorum', ?, ?, ?, 2, '["offline-usb","macbook-safe"]',
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'op', 'updated export with KEY2', ?, NULL
+       )""",
+    (kdigest2, json.dumps([key1_for("ds-quorum"), KEY2]), h64("bundle-2"), T2 + 13),
+)
+# Wait 0.55s so safety_delay_ms (400ms) elapses — gen 2 MUST STILL FAIL without gen-2-specific ldr/acr receipts (R2-F4)!
+time.sleep(0.55)
+T2_POST = live_now_ms()
+expect_abort(
+    db, "R2-F4: gen-1 restore receipts do NOT qualify gen-2 copy",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-k2.carrpk' AND incarnation_id = 'inc-k2'""",
+    (cur_h, cur_p, d_q, T2_POST, h64("req-k2-nogen2-rcpt"), T2_POST),
+)
+# Now insert gen-2-specific restore receipts and wait 0.55s for genuine evidence-derived safety_delay_ms!
+for sid in ("gdrive-main", "aliyun-main", "local-zfs"):
+    db.execute(
+        """INSERT INTO recovery_verification_receipts VALUES (
+               ?, 'local_dir_restore', 'ds-quorum', ?, ?, NULL, NULL, NULL,
+               2, ?, 'eg-1', NULL, 'drv-2', ?, ?, ?, 'op', 'local drill k2', ?, ?
+           )""",
+        (f"ldr-k2-{sid}", kdigest2, json.dumps([key1_for("ds-quorum"), KEY2]), sid, h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64(f"rr-2-{sid}"), T2_POST, FUTURE_MS),
+    )
+    if sid != "local-zfs":
+        db.execute(
+            """INSERT INTO recovery_verification_receipts VALUES (
+                   ?, 'api_clean_restore', 'ds-quorum', ?, ?, NULL, NULL, NULL,
+                   2, ?, 'eg-1', ?, 'drv-2', ?, ?, ?, 'op', 'api drill k2', ?, ?
+               )""",
+            (f"acr-k2-{sid}", kdigest2, json.dumps([key1_for("ds-quorum"), KEY2]), sid, f"grant-{sid.split('-')[0]}", h64("cp-ds-quorum-2"), h64("ns-ds-quorum-1"), h64(f"rr-2-{sid}"), T2_POST, FUTURE_MS),
+        )
+time.sleep(0.55)
+T3 = live_now_ms()
+
+# R2-F3: warm-cache future TTL blocks BOTH pressure_evict_eligible=0 AND pressure_evict_eligible=1 while live_staging_bytes <= max_staging_bytes!
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-warm-future.carrpk' AND incarnation_id = 'inc-wf'""",
+    (cur_h, cur_p, T2_POST, T3),
+)
+expect_abort(
+    db, "warm-cache TTL not expired without pressure_evict_eligible aborts",
+    "failed owner, live epoch, warm-cache, or canonical deciding policy check",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-warm-future.carrpk' AND incarnation_id = 'inc-wf'""",
+    (cur_h, cur_p, d_q, T3, h64("req-wf-blk0"), T3),
+)
+expect_abort(
+    db, "R2-F3: caller pressure_evict_eligible=1 STILL aborts when live_staging_bytes <= max_staging_bytes",
+    "failed owner, live epoch, warm-cache, or canonical deciding policy check",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              pressure_evict_eligible = 1,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-warm-future.carrpk' AND incarnation_id = 'inc-wf'""",
+    (cur_h, cur_p, d_q, T3, h64("req-wf-blk1"), T3),
+)
+# Now lower dataset_tunable_configs.max_staging_bytes to 1024 (< live staging bytes!) -> D1 verifies genuine pressure and permits early warm eviction!
+db.execute(
+    """INSERT INTO dataset_tunable_configs (
+           dataset_id, activation_seq, allowed_envelope_digest_hex, config_revision,
+           tunables_json, updated_by, audit_reason, updated_at_ms
+       ) VALUES ('ds-quorum', 1, ?, 1, '{"max_staging_bytes":1024}', 'op', 'simulate pressure budget', ?)""",
+    (h64("env:ds-quorum"), T3),
+)
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              pressure_evict_eligible = 1,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-warm-future.carrpk' AND incarnation_id = 'inc-wf'""",
+    (cur_h, cur_p, d_q, T3, h64("req-wf-pressure-ok"), T3),
+)
+
+# R1-F7: uses_managed_third_party_issuer=1 (aliyun-main) with refresh_expires_at_ms IS NULL disqualifies sink!
+db.execute(
+    "UPDATE credential_health SET grant_revision = 2, refresh_expires_at_ms = NULL, last_observation_request_id = ?, observer_seen_at_ms = ?, updated_at_ms = ? WHERE grant_id = 'grant-aliyun'",
+    (h64("obs-al-2"), T3 + 1, T3 + 1),
+)
+expect_abort(
+    db, "R1-F7: managed third-party issuer with NULL refresh_expires_at_ms fails Branch A",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-k2.carrpk' AND incarnation_id = 'inc-k2'""",
+    (cur_h, cur_p, d_q, T3, h64("req-k2-mgdnull"), T3),
+)
+db.execute(
+    """INSERT INTO credential_health VALUES
+       ('grant-aliyun-inflated', 'aliyun-main', 'hawk-1', 1, 1, 'a-acct', 'eg-1', 'healthy', ?, ?, ?, 86400000, 1, 0, NULL, ?, ?)""",
+    (T3 - 4_000_000, FUTURE_MS, T3 + 2, h64("obs-al-inf-1"), T3 + 2),
+)
+expect_abort(
+    db, "R1-F7: probe older than sink observation_ttl_ms fails Branch A even within inflated probe_max_age_ms",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-k2.carrpk' AND incarnation_id = 'inc-k2'""",
+    (cur_h, cur_p, d_q, T3, h64("req-k2-ttlcap"), T3),
+)
+db.execute(
+    "UPDATE credential_health SET grant_revision = 3, refresh_expires_at_ms = ?, last_observation_request_id = ?, observer_seen_at_ms = ?, updated_at_ms = ? WHERE grant_id = 'grant-aliyun'",
+    (FUTURE_MS, h64("obs-al-3"), T3 + 3, T3 + 3),
+)
+db.execute(
+    "UPDATE credential_health SET grant_revision = 2, last_probe_ok_at_ms = ?, probe_max_age_ms = 3600000, last_observation_request_id = ?, observer_seen_at_ms = ?, updated_at_ms = ? WHERE grant_id = 'grant-aliyun-inflated'",
+    (T3 - 1000, h64("obs-al-inf-2"), T3 + 3, T3 + 3),
+)
+
+db.execute(
+    """INSERT INTO credential_health VALUES
+       ('grant-gdrive-rot', 'gdrive-main', 'hawk-1', 1, 1, 'g-acct', 'eg-1', 'rotation_outcome_unknown', NULL, NULL, ?, 3600000, 1, 0, 'crash_mid_rotate', ?, ?)""",
+    (T3, h64("obs-gd-rot-1"), T3),
+)
+expect_abort(
+    db, "rotation_outcome_unknown on sink blocks delete_committed",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-k2.carrpk' AND incarnation_id = 'inc-k2'""",
+    (cur_h, cur_p, d_q, T3, h64("req-k2-rot"), T3),
+)
+db.execute(
+    "UPDATE credential_health SET grant_revision = 2, auth_state = 'healthy', last_probe_ok_at_ms = ?, last_observation_request_id = ?, observer_seen_at_ms = ?, updated_at_ms = ? WHERE grant_id = 'grant-gdrive-rot'",
+    (T3, h64("obs-gd-rot-2"), T3 + 10, T3 + 10),
+)
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p-k2.carrpk' AND incarnation_id = 'inc-k2'""",
+    (cur_h, cur_p, d_q, T3, h64("req-k2-ok"), T3),
+)
+db.execute(
+    "INSERT INTO repack_coverage_links VALUES ('v2/datasets/ds-quorum/packs/p1.carrpk', 'inc-1', 'ds-quorum', 1, 2, ?, ?)",
+    (h64("lm-ds-quorum-1"), T3),
+)
+expect_abort(
+    db, "repack_coverage_links is immutable",
+    "repack_coverage_links is immutable; update forbidden",
+    "UPDATE repack_coverage_links SET linked_at_ms = 1 WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk'",
+)
+
+# 10. Sandwich attack + forward-only relaxation enforcement in D1 triggers!
+simulate_phase3_cutover_hold_release(db, "ds-sandwich")
+d_s1, _, r_ts_s1 = seed_full_quorum_dataset(
+    db,
+    "ds-sandwich",
+    allow_managed=False,
+    safety_delay_ms=400,
+    warm_cache_min_ms=400,
+    pre_commit_copies=[
+        {"physical_key": "v2/datasets/ds-sandwich/packs/p-sw.carrpk", "incarnation_id": "inc-sw", "cipher_sha256": h64("csw1")},
+    ],
+)
+d_s2, p_s2 = make_effective_policy("ds-sandwich", min_replicas=1, min_domains=1, min_local_domains=0, required_sinks=["gdrive-main"], allow_managed_issuer=False, safety_delay_ms=100, warm_cache_min_ms=100)
+insert_policy_activation(db, "ds-sandwich", 2, "privileged_authorization_or_relaxation", d_s2, p_s2, approval_ref="ap-sw-2", activated_at_ms=live_now_ms())
+d_s3, p_s3 = make_effective_policy("ds-sandwich", min_replicas=2, min_domains=2, min_local_domains=1, required_sinks=["gdrive-main", "local-zfs"], allow_managed_issuer=False, safety_delay_ms=7_200_000, warm_cache_min_ms=400)
+insert_policy_activation(db, "ds-sandwich", 3, "safety_tightening_existing_principals", d_s3, p_s3, approval_ref="ap-sw-3", activated_at_ms=live_now_ms() + 1)
+
+d_q2, p_q2 = make_effective_policy("ds-quorum", min_replicas=1, min_domains=1, min_local_domains=0, required_sinks=["gdrive-main"], allow_managed_issuer=True, safety_delay_ms=100, warm_cache_min_ms=100)
+insert_policy_activation(db, "ds-quorum", 2, "privileged_authorization_or_relaxation", d_q2, p_q2, approval_ref="ap-q-fwd-2", activated_at_ms=live_now_ms())
+cur_h_q, cur_p_q = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+T4 = live_now_ms()
+expect_abort(
+    db, "forward-only relaxation seq 2 cannot be deciding policy (even with full quorum)",
+    "canonical deciding policy check",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 2, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk' AND incarnation_id = 'inc-1'""",
+    (cur_h_q, cur_p_q, d_q2, T4, h64("req-q-fwd-bad"), T4),
+)
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/packs/p1.carrpk' AND incarnation_id = 'inc-1'""",
+    (cur_h_q, cur_p_q, d_q, T4, h64("req-p1-ok"), T4),
+)
+
+# 11. Seed ds-retro + ds-parent + ds-discard now, then sleep ONCE (0.55s) for genuine wall-clock expiry!
+simulate_phase3_cutover_hold_release(db, "ds-retro")
+t_r = live_now_ms()
+d_r1, _, r_ts_r1 = seed_full_quorum_dataset(
+    db,
+    "ds-retro",
+    allow_managed=False,
+    safety_delay_ms=400,
+    warm_cache_min_ms=400,
+    pre_commit_copies=[
+        {"physical_key": "v2/datasets/ds-retro/packs/p-r1.carrpk", "incarnation_id": "inc-r1", "cipher_sha256": h64("cr1")},
+    ],
+    ts_base=t_r,
+)
+d_r2, p_r2 = make_effective_policy("ds-retro", min_replicas=2, min_domains=2, min_local_domains=1, required_sinks=["gdrive-main", "local-zfs"], allow_managed_issuer=False, safety_delay_ms=400, warm_cache_min_ms=400)
+retro_scope = {
+    "schema": "carrack-retrospective-policy-scope/v1",
+    "min_generation_number": 1,
+    "max_generation_number": 1,
+    "explicit_generation_ids": ["gen-ds-retro-1"],
+    "max_copy_created_at_ms": t_r + 1000,
+}
+insert_policy_activation(db, "ds-retro", 2, "privileged_authorization_or_relaxation", d_r2, p_r2, retro_scope=retro_scope, approval_ref="ap-retro-2", activated_at_ms=t_r + 30)
+
+simulate_phase3_cutover_hold_release(db, "ds-parent")
+seed_full_quorum_dataset(db, "ds-parent", allow_managed=True, safety_delay_ms=400, warm_cache_min_ms=400)
+simulate_phase3_cutover_hold_release(db, "ds-discard")
+recomp_digest = h64("recompute-spec-1")
+d_disc, p_disc = make_effective_policy(
+    "ds-discard",
+    replayability="derived_recomputable",
+    min_replicas=0,
+    min_domains=0,
+    min_local_domains=0,
+    required_sinks=[],
+    safety_delay_ms=400,
+    warm_cache_min_ms=400,
+    discard_policy={
+        "mode": "delivery_ack_then_discard",
+        "recompute_spec_digest_hex": recomp_digest,
+        "required_delivery_ack_sinks": ["data-house"],
+    },
+    approved_principals=[],
+)
+t_disc = live_now_ms()
+insert_policy_activation(db, "ds-discard", 1, "initial_activation", d_disc, p_disc, approval_ref="ap-disc-1", activated_at_ms=t_disc - 100)
+db.execute(
+    """INSERT INTO archive_generations_v2 VALUES (
+           'ds-discard', 1, 'gen-ds-discard-1', 0, 'discard_only', 'ds-discard', 'ds-discard',
+           1, '[]', 'reserved', ?, ?, ?, '[]', ?, NULL, NULL, NULL, ?, NULL
+       )""",
+    (h64("cp-disc-1"), h64("ns-disc-1"), h64("lm-disc-1"), h64("kset-empty"), t_disc),
+)
+db.execute(
+    """INSERT INTO ingest_copy_deletions (
+           physical_key, incarnation_id, dataset_id, storage_pool_id, executor_id,
+           executor_generation, generation_seq, bound_activation_seq, r2_etag,
+           encoded_bytes, cipher_sha256, state, deletion_protection,
+           warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+       ) VALUES ('v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk', 'inc-d1', 'ds-discard', 'pool-r2', 'ls-1', 1, 1, 1, '"etag1"', 512, ?, 'active', 0, ?, ?, ?)""",
+    (h64("cd1"), t_disc + 405, t_disc + 5, t_disc + 5),
+)
+db.execute(
+    """INSERT INTO archive_generation_members_v2 VALUES (
+           'ds-discard', 1, 'ingest_copy_deletions', 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk', 'inc-d1',
+           512, ?, ?
+       )""",
+    (h64("cd1"), t_disc + 5),
+)
+# R2-F2: backdated discard_evidence_receipts accepted_at_ms aborts!
+expect_abort(
+    db, "R2-F2: backdated discard_evidence_receipts accepted_at_ms rejected by D1 clock",
+    "discard_evidence_receipts failed discard_only generation or committed parent root verification",
+    """INSERT INTO discard_evidence_receipts VALUES (
+           'der-backdated', 'ds-discard', 1, 'derived_recomputable', 'accepted',
+           'ds-parent', 1, ?, ?, ?, ?, NULL, NULL, '["data-house"]', 'op', ?
+       )""",
+    (h64("lm-ds-parent-1"), recomp_digest, h64("lin-1"), h64("lm-disc-1"), t_disc - 120_000),
+)
+# R2-F1: discard receipt with accepted_at_ms < member.recorded_at_ms aborts!
+expect_abort(
+    db, "R2-F1: discard_evidence_receipts accepted_at_ms < member recorded_at_ms aborts",
+    "discard_evidence_receipts failed discard_only generation or committed parent root verification",
+    """INSERT INTO discard_evidence_receipts VALUES (
+           'der-before-member', 'ds-discard', 1, 'derived_recomputable', 'accepted',
+           'ds-parent', 1, ?, ?, ?, ?, NULL, NULL, '["data-house"]', 'op', ?
+       )""",
+    (h64("lm-ds-parent-1"), recomp_digest, h64("lin-1"), h64("lm-disc-1"), t_disc + 2),
+)
+
+# Sleep 0.55s so ds-sandwich, ds-retro, and ds-discard warm_cache/safety_delay (400ms) elapse cleanly!
+time.sleep(0.55)
+T5 = live_now_ms()
+
+cur_h, cur_p = db.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-sandwich/packs/p-sw.carrpk' AND incarnation_id = 'inc-sw'""",
+    (cur_h, cur_p, r_ts_s1, T5),
+)
+expect_abort(
+    db, "sandwich attack seq 2 aborts",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 2, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-sandwich/packs/p-sw.carrpk' AND incarnation_id = 'inc-sw'""",
+    (cur_h, cur_p, d_s2, T5, h64("req-sw-2"), T5),
+)
+expect_abort(
+    db, "sandwich attack seq 3 still enforces seq 1 Gold 3-replica floor",
+    "staging_copies delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 3, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-sandwich/packs/p-sw.carrpk' AND incarnation_id = 'inc-sw'""",
+    (cur_h, cur_p, d_s3, T5, h64("req-sw-3"), T5),
+)
+
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-retro/packs/p-r1.carrpk' AND incarnation_id = 'inc-r1'""",
+    (cur_h, cur_p, r_ts_r1, T5),
+)
+db.execute(
+    """UPDATE staging_copies
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 2, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-retro/packs/p-r1.carrpk' AND incarnation_id = 'inc-r1'""",
+    (cur_h, cur_p, d_r2, T5, h64("req-r1-ok"), T5),
+)
+
+# 12. Branch B DiscardAuthorized + R2-F1 post-receipt discard_only freeze + R1-F1 live safety_delay_ms + Class B compaction!
+expect_abort(
+    db, "ingest_copy_deletions cannot compact in active state",
+    "ingest_copy_deletions rows may only be compacted after deletion_verified",
+    "DELETE FROM ingest_copy_deletions WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk'",
+)
+db.execute(
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_requested', hold_epoch = ?, policy_epoch = ?,
+              last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (cur_h, cur_p, t_disc + 5, T5),
+)
+expect_abort(
+    db, "Branch B dataset cannot enter Branch A quorum_satisfied",
+    "ingest_copy_deletions delete_committed failed Branch A QuorumSatisfied gate",
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (cur_h, cur_p, d_disc, T5, h64("req-d1-wrong-branch"), T5),
+)
+expect_abort(
+    db, "Branch B without DiscardEvidenceReceipt aborts",
+    "ingest_copy_deletions delete_committed failed Branch B DiscardAuthorized gate",
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'discard_authorized', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (cur_h, cur_p, d_disc, T5, h64("req-d1-noder"), T5),
+)
+db.execute(
+    """INSERT INTO discard_evidence_receipts VALUES (
+           'der-noack', 'ds-discard', 1, 'derived_recomputable', 'accepted',
+           'ds-parent', 1, ?, ?, ?, ?, NULL, NULL, '[]', 'op', ?
+       )""",
+    (h64("lm-ds-parent-1"), recomp_digest, h64("lin-1"), h64("lm-disc-1"), T5),
+)
+# R2-F1: once ANY discard_evidence_receipts row exists for discard_only gen 1, NEW copies & members MUST ABORT!
+expect_abort(
+    db, "R2-F1: smuggling new ingest copy onto discard_only gen after discard receipt aborts",
+    "ingest_copy_deletions insert requires reserved generation",
+    """INSERT INTO ingest_copy_deletions (
+           physical_key, incarnation_id, dataset_id, storage_pool_id, executor_id,
+           executor_generation, generation_seq, bound_activation_seq, r2_etag,
+           encoded_bytes, cipher_sha256, state, deletion_protection,
+           warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+       ) VALUES ('v2/datasets/ds-discard/ingest/ls-1/1/ab/smuggled.carrpk', 'inc-smug', 'ds-discard', 'pool-r2', 'ls-1', 1, 1, 1, '"etag2"', 512, ?, 'active', 0, ?, ?, ?)""",
+    (h64("csmug"), T5 + 500, T5 + 5, T5 + 5),
+)
+expect_abort(
+    db, "R2-F1: smuggling new archive_generation_members_v2 row onto discard_only gen after discard receipt aborts",
+    "archive_generation_members_v2 requires reserved generation and exact matching copy digest",
+    """INSERT INTO archive_generation_members_v2 VALUES (
+           'ds-discard', 1, 'ingest_copy_deletions', 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk', 'inc-d1-smug',
+           512, ?, ?
+       )""",
+    (h64("cd1"), T5 + 5),
+)
+expect_abort(
+    db, "Branch B missing required delivery ack aborts",
+    "ingest_copy_deletions delete_committed failed Branch B DiscardAuthorized gate",
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'discard_authorized', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (cur_h, cur_p, d_disc, T5, h64("req-d1-noack"), T5),
+)
+# Insert fresh acked receipt -> immediately blocked by live 400ms safety_delay_ms!
+T_ACK = live_now_ms()
+db.execute(
+    """INSERT INTO discard_evidence_receipts VALUES (
+           'der-acked', 'ds-discard', 1, 'derived_recomputable', 'accepted',
+           'ds-parent', 1, ?, ?, ?, ?, NULL, NULL, '["data-house"]', 'op', ?
+       )""",
+    (h64("lm-ds-parent-1"), recomp_digest, h64("lin-1"), h64("lm-disc-1"), T_ACK),
+)
+expect_abort(
+    db, "R1-F1: Branch B fresh DiscardEvidenceReceipt blocked by live evidence-derived safety_delay_ms",
+    "ingest_copy_deletions delete_committed failed Branch B DiscardAuthorized gate",
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'discard_authorized', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (cur_h, cur_p, d_disc, T_ACK, h64("req-d1-fresh"), T_ACK),
+)
+# Wait 0.55s for genuine 400ms safety_delay_ms to elapse -> Branch B succeeds cleanly!
+time.sleep(0.55)
+T6 = live_now_ms()
+db.execute(
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'discard_authorized', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (cur_h, cur_p, d_disc, T6, h64("req-d1-ok"), T6),
+)
+expect_abort(
+    db, "ingest_copy_deletions cannot compact in delete_committed state",
+    "ingest_copy_deletions rows may only be compacted after deletion_verified",
+    "DELETE FROM ingest_copy_deletions WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk'",
+)
+db.execute(
+    """UPDATE ingest_copy_deletions
+          SET state = 'deletion_verified', deletion_verified_at_ms = ?,
+              verify_request_id = ?, deletion_absence_evidence_sha256 = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk' AND incarnation_id = 'inc-d1'""",
+    (T6 + 50, h64("ver-d1"), h64("abs-d1"), T6 + 50),
+)
+assert db.execute(
+    "DELETE FROM ingest_copy_deletions WHERE physical_key = 'v2/datasets/ds-discard/ingest/ls-1/1/ab/pack.carrpk'"
+).rowcount == 1
+
+# 12b. H3: ingest_copy_deletions delete_committed MUST be fenced by 0116 cutover_fenced AND 0118 K4 refresh interlocks!
+db_h3 = build_db()
+seed_common(db_h3)
+seed_healthy_credentials(db_h3)
+t_h3 = live_now_ms()
+d_h3, p_h3 = make_effective_policy(
+    "ds-quorum",
+    min_replicas=3,
+    min_domains=3,
+    min_local_domains=1,
+    allow_managed_issuer=True,
+    safety_delay_ms=200,
+    warm_cache_min_ms=200,
+)
+insert_policy_activation(db_h3, "ds-quorum", 1, "initial_activation", d_h3, p_h3, approval_ref="ap-h3-1", activated_at_ms=t_h3 - 100)
+kdigest_h3 = h64("kset:ds-quorum:1")
+db_h3.execute(
+    """INSERT INTO archive_generations_v2 VALUES (
+           'ds-quorum', 1, 'gen-ds-quorum-1', 0, 'standard', 'ds-quorum', 'ds-quorum', 1, '[]', 'reserved',
+           ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL
+       )""",
+    (h64("cp-ds-quorum-1"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), json.dumps([key1_for("ds-quorum")]), kdigest_h3, t_h3),
+)
+db_h3.execute(
+    """INSERT INTO ingest_copy_deletions (
+           physical_key, incarnation_id, dataset_id, storage_pool_id, executor_id,
+           executor_generation, generation_seq, bound_activation_seq, r2_etag,
+           encoded_bytes, cipher_sha256, state, deletion_protection,
+           warm_cache_expires_at_ms, created_at_ms, updated_at_ms
+       ) VALUES ('v2/datasets/ds-quorum/ingest/ls-1/1/ab/h3.carrpk', 'inc-h3-1', 'ds-quorum', 'pool-r2', 'ls-1', 1, 1, 1, '"etag-h3"', 512, ?, 'active', 0, ?, ?, ?)""",
+    (h64("c-h3-1"), t_h3 + 205, t_h3 + 5, t_h3 + 5),
+)
+db_h3.execute(
+    """INSERT INTO archive_generation_members_v2 VALUES (
+           'ds-quorum', 1, 'ingest_copy_deletions', 'v2/datasets/ds-quorum/ingest/ls-1/1/ab/h3.carrpk', 'inc-h3-1',
+           512, ?, ?
+       )""",
+    (h64("c-h3-1"), t_h3 + 5),
+)
+db_h3.execute(
+    """UPDATE archive_generations_v2
+          SET state = 'committed', commit_attestation_sha256 = ?, commit_attestation_sig_b64 = ?,
+              commit_attestation_signer_key_id = 'ed25519-k1', committed_at_ms = ?
+        WHERE dataset_id = 'ds-quorum' AND generation_seq = 1""",
+    (h64("att-ds-quorum-1"), "A" * 64, t_h3 + 10),
+)
+for sid, acct in (("gdrive-main", "g-acct"), ("aliyun-main", "a-acct"), ("local-zfs", "hawk-zfs")):
+    db_h3.execute(
+        """INSERT INTO replica_proofs_v2 VALUES (
+               ?, 'ds-quorum', 1, ?, ?, 'ds-quorum', 'eg-1', 'carrenc1', ?, ?, ?, ?, ?, ?, ?, 1024, ?, ?, 'v2', ?
+           )""",
+        (
+            f"proof-ds-quorum-1-{sid}", sid, acct,
+            h64("cp-ds-quorum-1"), h64("ns-ds-quorum-1"), h64("lm-ds-quorum-1"), h64(f"rr-ds-quorum-1-{sid}"),
+            key1_for("ds-quorum"), json.dumps([key1_for("ds-quorum")]), kdigest_h3, h64(f"cip-ds-quorum-{sid}"), f"pf-ds-quorum-{sid}", t_h3 + 15,
+        ),
+    )
+db_h3.execute(
+    """INSERT INTO recovery_verification_receipts VALUES (
+           'kbr-ds-quorum', 'key_backup_verified_receipt', 'ds-quorum', ?, ?, ?, 2, '["offline-usb","macbook-safe"]',
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'op', 'offline export verified', ?, NULL
+       )""",
+    (kdigest_h3, json.dumps([key1_for("ds-quorum")]), h64("bundle-ds-quorum"), t_h3 + 20),
+)
+for sid in ("gdrive-main", "aliyun-main", "local-zfs"):
+    db_h3.execute(
+        """INSERT INTO recovery_verification_receipts VALUES (
+               ?, 'local_dir_restore', 'ds-quorum', ?, ?, NULL, NULL, NULL,
+               1, ?, 'eg-1', NULL, 'drv-1', ?, ?, ?, 'op', 'clean local_dir_restore drill', ?, ?
+           )""",
+        (f"ldr-ds-quorum-{sid}", kdigest_h3, json.dumps([key1_for("ds-quorum")]), sid, h64("cp-ds-quorum-1"), h64("ns-ds-quorum-1"), h64(f"rr-ds-quorum-1-{sid}"), t_h3 + 20, FUTURE_MS),
+    )
+    if sid != "local-zfs":
+        gid = "grant-gdrive" if sid == "gdrive-main" else "grant-aliyun"
+        db_h3.execute(
+            """INSERT INTO recovery_verification_receipts VALUES (
+                   ?, 'api_clean_restore', 'ds-quorum', ?, ?, NULL, NULL, NULL,
+                   1, ?, 'eg-1', ?, 'drv-1', ?, ?, ?, 'op', 'clean api_clean_restore drill', ?, ?
+               )""",
+            (f"fmr-ds-quorum-{sid}", kdigest_h3, json.dumps([key1_for("ds-quorum")]), sid, gid, h64("cp-ds-quorum-1"), h64("ns-ds-quorum-1"), h64(f"rr-ds-quorum-1-{sid}"), t_h3 + 20, FUTURE_MS),
+        )
+simulate_phase3_cutover_hold_release(db_h3, "ds-quorum")
+db_h3.execute(
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_requested', last_prerequisite_accepted_at_ms = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/ingest/ls-1/1/ab/h3.carrpk' AND incarnation_id = 'inc-h3-1'""",
+    (t_h3 + 20, t_h3 + 30),
+)
+time.sleep(0.30)
+t_h3_ready = live_now_ms()
+cur_h_h3, cur_p_h3 = db_h3.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+
+# Arm 0116 cutover_fenced -> ingest_copy_deletions delete_committed MUST abort!
+db_h3.execute(
+    """UPDATE crypto_keyring_cutover_state
+          SET mode = 'cutover_fenced', cutover_epoch = 1,
+              attestation_issuer_pubkey_hex = '02' || ?, updated_at_ms = ?
+        WHERE singleton = 1""",
+    ("aa" * 32, t_h3_ready),
+)
+expect_abort(
+    db_h3, "H3 (0116): ingest_copy_deletions delete_committed fenced during keyring cutover",
+    "ingest_copy_deletions delete_committed is fenced during keyring cutover",
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/ingest/ls-1/1/ab/h3.carrpk' AND incarnation_id = 'inc-h3-1'""",
+    (cur_h_h3, cur_p_h3, d_h3, t_h3_ready, h64("req-h3-cutover"), t_h3_ready),
+)
+# Roll back 0116 cutover fence to legacy_only.
+db_h3.execute(
+    """UPDATE crypto_keyring_cutover_state
+          SET mode = 'legacy_only', cutover_epoch = 2, updated_at_ms = ?
+        WHERE singleton = 1""",
+    (t_h3_ready + 1,),
+)
+
+# Arm 0118 K4 credential refresh interlock on counted sink aliyun-main -> ingest_copy_deletions delete_committed MUST abort!
+db_h3.execute(
+    """INSERT INTO credential_refresh_interlocks (
+           refresh_op_id, grant_id, sink_id, account_id, endpoint_generation,
+           base_grant_revision, phase, created_at_ms, updated_at_ms
+       ) VALUES ('ref-h3-1', 'grant-aliyun', 'aliyun-main', 'a-acct', 'eg-1', 1, 'intent', ?, ?)""",
+    (t_h3_ready + 2, t_h3_ready + 2),
+)
+db_h3.execute(
+    """UPDATE credential_refresh_interlocks SET phase = 'interlock_armed', updated_at_ms = ?
+        WHERE refresh_op_id = 'ref-h3-1'""",
+    (t_h3_ready + 3,),
+)
+cur_h_h3 = db_h3.execute("SELECT hold_epoch FROM control_hold_state WHERE singleton = 1").fetchone()[0]
+expect_abort(
+    db_h3, "H3 (0118): ingest_copy_deletions delete_committed blocked by active K4 refresh interlock",
+    "ingest_copy_deletions delete_committed blocked by active K4 credential refresh interlock",
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/ingest/ls-1/1/ab/h3.carrpk' AND incarnation_id = 'inc-h3-1'""",
+    (cur_h_h3, cur_p_h3, d_h3, t_h3_ready + 4, h64("req-h3-interlock"), t_h3_ready + 4),
+)
+# Abort the interlock before dispatch -> now the exact same ingest_copy_deletions delete_committed SUCCEEDS!
+db_h3.execute(
+    """UPDATE credential_refresh_interlocks SET phase = 'fenced_aborted', cleared_at_ms = ?, updated_at_ms = ?
+        WHERE refresh_op_id = 'ref-h3-1'""",
+    (t_h3_ready + 5, t_h3_ready + 5),
+)
+t_h3_go = live_now_ms()
+cur_h_h3, cur_p_h3 = db_h3.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state WHERE singleton = 1").fetchone()
+db_h3.execute(
+    """UPDATE ingest_copy_deletions
+          SET state = 'delete_committed', hold_epoch = ?, policy_epoch = ?,
+              deciding_activation_seq = 1, deciding_policy_digest = ?,
+              delete_branch = 'quorum_satisfied', delete_committed_at_ms = ?, commit_request_id = ?, updated_at_ms = ?
+        WHERE physical_key = 'v2/datasets/ds-quorum/ingest/ls-1/1/ab/h3.carrpk' AND incarnation_id = 'inc-h3-1'""",
+    (cur_h_h3, cur_p_h3, d_h3, t_h3_go, h64("req-h3-ok"), t_h3_go),
+)
+assert db_h3.execute("PRAGMA foreign_key_check").fetchall() == []
+
+# 12b. Published R2 cleanup is downstream of the canonical delete gate.
+# This disposable SQLite fixture alone simulates final Phase 3 authority;
+# it does not create an alternate production temporary-copy permission.
+published_db = build_db()
+seed_common(published_db)
+seed_healthy_credentials(published_db)
+published_bucket = "carrack-v2-staging-apac-tokyo"
+published_db.execute("UPDATE storage_pools SET bucket_name=? WHERE storage_pool_id='pool-r2'", (published_bucket,))
+published_key = "v2/datasets/ds-quorum/ingest/hawk-1/1/attempts/att-retire/pack.carrpk"
+published_inc = "inc-retire"
+published_sha = h64("retire-stage")
+published_policy, _, published_ready = seed_full_quorum_dataset(
+    published_db, "ds-quorum", safety_delay_ms=1, warm_cache_min_ms=0,
+    pre_commit_copies=[dict(physical_key=published_key, incarnation_id=published_inc,
+                            cipher_sha256=published_sha, encoded_bytes=4096)]
+)
+published_now = live_now_ms()
+published_db.execute(
+    """INSERT INTO v2_write_attempts (
+         attempt_id,attempt_kind,dataset_id,generation_seq,winner_scope_id,logical_object_id,
+         repair_seq,plan_binding_digest_hex,bucket,physical_key,incarnation_id,state,
+         created_at_ms,upload_deadline_ms,publication_deadline_ms,late_write_window_ends_at_ms,grant_ledger_epoch
+       ) VALUES ('att-retire','client_staging_upload','ds-quorum',1,'r2-stage','pack-retire',0,?,?,?,?,
+                 'live_uploading',?,?,?,?,1)""",
+    (published_sha,published_bucket,published_key,published_inc,published_now,
+     published_now+60000,published_now+120000,published_now+180000)
+)
+published_db.execute("UPDATE v2_write_attempts SET state='live_uploaded',uploaded_at_ms=? WHERE attempt_id='att-retire'",(published_now,))
+published_db.execute(
+    """INSERT INTO v2_publication_winners (
+         dataset_id,generation_seq,winner_scope_id,logical_object_id,repair_seq,winning_attempt_id,
+         bucket,physical_key,incarnation_id,cipher_sha256_hex,encoded_bytes,published_at_ms
+       ) VALUES ('ds-quorum',1,'r2-stage','pack-retire',0,'att-retire',?,?,?,?,4096,?)""",
+    (published_bucket,published_key,published_inc,published_sha,published_now)
+)
+published_db.execute("UPDATE v2_write_attempts SET state='published',published_at_ms=? WHERE attempt_id='att-retire'",(published_now,))
+identity_sql = """INSERT INTO v2_published_r2_identities VALUES ('att-retire',?,?,?,?,4096,?)"""
+expect_abort(published_db,"wrong verified identity","exact verified V2 winner",
+             identity_sql,(published_bucket,published_key,published_inc,"etag-retire",h64("wrong")))
+published_db.execute(identity_sql,(published_bucket,published_key,published_inc,"etag-retire",published_sha))
+expect_abort(published_db,"identity update rejected","published R2 identity is immutable",
+             "UPDATE v2_published_r2_identities SET r2_etag='other'")
+expect_abort(published_db,"no alternate R2 deletion authority","exact linearized commit",
+             "INSERT INTO v2_committed_r2_retirement_fences VALUES ('att-retire','staging_copies',?)",
+             (h64("before-gate"),))
+# Preserve the existing mandatory Phase 3 hold in the negative test.
+time.sleep(0.06)
+published_h,published_p = published_db.execute("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1").fetchone()
+published_request = max(live_now_ms(),published_ready+5)
+published_db.execute("""UPDATE staging_copies SET state='delete_requested',hold_epoch=?,policy_epoch=?,
+    last_prerequisite_accepted_at_ms=?,updated_at_ms=? WHERE physical_key=? AND incarnation_id=?""",
+    (published_h,published_p,published_ready,published_request,published_key,published_inc))
+commit_sql = """UPDATE staging_copies SET state='delete_committed',hold_epoch=?,policy_epoch=?,
+    deciding_activation_seq=1,deciding_policy_digest=?,delete_branch='quorum_satisfied',
+    delete_committed_at_ms=?,commit_request_id=?,updated_at_ms=?
+    WHERE physical_key=? AND incarnation_id=?"""
+def published_commit_args():
+    he,pe=published_db.execute("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1").fetchone()
+    ts=max(live_now_ms(),published_request+1)
+    return (he,pe,published_policy,ts,h64("published-gate"),ts,published_key,published_inc)
+expect_abort(published_db,"published attempt cannot bypass cutover hold","blocked by active hold",commit_sql,published_commit_args())
+simulate_phase3_cutover_hold_release(published_db,"ds-quorum")
+# The immutable attempt pin is another fence at the SAME canonical commit.
+published_db.execute("INSERT INTO v2_attempt_pins VALUES ('pin-retire','att-retire','copy_lease','reader',?,NULL)",(live_now_ms(),))
+expect_abort(published_db,"active R2 attempt pin blocks commit","all attempt pins released",commit_sql,published_commit_args())
+published_db.execute("UPDATE v2_attempt_pins SET released_at_ms=? WHERE pin_id='pin-retire'",(live_now_ms(),))
+published_db.execute(commit_sql,published_commit_args())
+assert published_db.execute("SELECT copy_table,commit_request_id FROM v2_committed_r2_retirement_fences WHERE attempt_id='att-retire'").fetchone()==("staging_copies",h64("published-gate"))
+expect_abort(published_db,"committed R2 attempt cannot acquire new pin","cannot pin an attempt after linearized copy retirement",
+    "INSERT INTO v2_attempt_pins VALUES ('pin-late','att-retire','copy_lease','reader',?,NULL)",(live_now_ms(),))
+expect_abort(published_db,"permanent R2 retirement fence","committed R2 retirement fence is permanent",
+    "DELETE FROM v2_committed_r2_retirement_fences WHERE attempt_id='att-retire'")
+assert published_db.execute("PRAGMA foreign_key_check").fetchall()==[]
+
+# 13. EXPLAIN QUERY PLAN: ZERO TEMP B-TREE on pending_reconcile & ingest compaction hot queries!
+hot_queries = [
+    (
+        "staging_copies pending_reconcile (filtered)",
+        """SELECT dataset_id, physical_key, incarnation_id FROM staging_copies
+            WHERE state = 'delete_committed' AND dataset_id = 'ds-quorum'
+            ORDER BY dataset_id ASC, physical_key ASC, incarnation_id ASC LIMIT 50""",
+    ),
+    (
+        "staging_copies pending_reconcile (unfiltered)",
+        """SELECT dataset_id, physical_key, incarnation_id FROM staging_copies
+            WHERE state = 'delete_committed'
+            ORDER BY dataset_id ASC, physical_key ASC, incarnation_id ASC LIMIT 50""",
+    ),
+    (
+        "ingest_copy_deletions pending_reconcile (filtered)",
+        """SELECT dataset_id, physical_key, incarnation_id FROM ingest_copy_deletions
+            WHERE state = 'delete_committed' AND dataset_id = 'ds-discard'
+            ORDER BY dataset_id ASC, physical_key ASC, incarnation_id ASC LIMIT 50""",
+    ),
+    (
+        "ingest_copy_deletions Class B verified compaction",
+        """SELECT physical_key, incarnation_id FROM ingest_copy_deletions
+            WHERE state = 'deletion_verified' AND deletion_verified_at_ms <= 9999999999999
+            ORDER BY deletion_verified_at_ms ASC, physical_key ASC, incarnation_id ASC LIMIT 500""",
+    ),
+    (
+        "ingest_copy_deletions Class B atomic bounded DELETE",
+        """DELETE FROM ingest_copy_deletions
+            WHERE state = 'deletion_verified'
+              AND deletion_verified_at_ms <= 9999999999999
+              AND (deletion_verified_at_ms, physical_key, incarnation_id) <= (9999999999999, 'z', 'z')""",
+    ),
+]
+for label, sql in hot_queries:
+    plan = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]
+    assert not any("TEMP B-TREE" in step for step in plan), f"[{label}] used TEMP B-TREE: {plan}"
+
+assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+print("check-v2-phase2a-linearized-delete-sqlite: ALL Phase 2a linearized delete, real-clock D1 bounds, pressure-evict threshold, per-gen restore binding, discard_only freeze, and Class B compaction invariants verified cleanly")
+PY

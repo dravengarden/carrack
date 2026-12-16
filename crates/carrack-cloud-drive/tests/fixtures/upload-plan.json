@@ -1,0 +1,20 @@
+{
+  "schema": "carrack-cloud-drive-upload-plan/v1",
+  "attempt_id": "fixture-attempt-0001",
+  "destination_id": "fixture-drive",
+  "destination_generation": "fixture-canary-v1",
+  "backup_set_id": "fixture-backup-set",
+  "content_object_id": "fixture-pack-0001",
+  "object_kind": "pack",
+  "remote_key": "fixtures/packs/fixture-pack-0001.car",
+  "source_version": "fixture-source-v1",
+  "bytes": 10,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "part_bytes": 4,
+  "parts": [
+    { "number": 1, "offset": 0, "length": 4 },
+    { "number": 2, "offset": 4, "length": 4 },
+    { "number": 3, "offset": 8, "length": 2 }
+  ],
+  "verification": "deterministic_ranges"
+}

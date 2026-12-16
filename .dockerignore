@@ -1,0 +1,13 @@
+# Deny by default. Nix prepares the static Rust runner before Docker packages
+# it, so source, private state, local run data, infrastructure state, and other
+# build output must never enter the Docker build context.
+**
+
+!build/
+!build/container/
+!build/container/catalog-scan/
+!build/container/catalog-scan/carrack-catalog-run
+!build/container/catalog-scan/ca-bundle.crt
+!build/container/catalog-scan/state/
+!build/container/catalog-scan/state/results/
+!build/container/catalog-scan/state/results/.keep

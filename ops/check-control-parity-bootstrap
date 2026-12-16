@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${CARRACK_PARITY_URL:?CARRACK_PARITY_URL is required}"
+
+[[ $CARRACK_PARITY_URL =~ ^https://[a-z0-9.-]+$ ]] ||
+  { echo "invalid parity URL" >&2; exit 1; }
+
+temporary="$(mktemp -d)"
+trap 'rm -rf -- "$temporary"' EXIT
+
+request() {
+  local name=$1
+  local path=$2
+  curl --silent --show-error --max-time 30 \
+    --dump-header "$temporary/$name.headers" \
+    --output "$temporary/$name.body" \
+    --write-out '%{http_code}' \
+    "$CARRACK_PARITY_URL$path"
+}
+
+health_status="$(request health /healthz)"
+[[ $health_status == 200 ]] ||
+  { echo "parity health returned HTTP $health_status" >&2; exit 1; }
+jq -e '
+  keys == ["api_version", "implementation", "service", "status"] and
+  .service == "carrack-control" and
+  .status == "ok" and
+  .api_version == 1 and
+  .implementation == "rust-wasm"
+' "$temporary/health.body" >/dev/null ||
+  { echo "parity health did not identify the Rust/Wasm control Worker" >&2; exit 1; }
+
+snapshot_status="$(request snapshot /api/v1/browser/snapshot)"
+[[ $snapshot_status == 401 ]] ||
+  { echo "unconfigured parity snapshot returned HTTP $snapshot_status, expected 401" >&2; exit 1; }
+awk 'BEGIN { found = 0 }
+  tolower($0) ~ /^cache-control:[[:space:]]*no-store\r?$/ { found = 1 }
+  END { exit(found ? 0 : 1) }' "$temporary/snapshot.headers" ||
+  { echo "unconfigured parity snapshot did not return Cache-Control: no-store" >&2; exit 1; }
+jq -e '
+  keys == ["error"] and
+  (.error | keys == ["code", "message"]) and
+  .error.code == "browser_authentication_required"
+' "$temporary/snapshot.body" >/dev/null ||
+  { echo "unconfigured parity snapshot did not fail closed with the stable error" >&2; exit 1; }
+
+jq -n -c \
+  --arg url "$CARRACK_PARITY_URL" \
+  '{
+    url: $url,
+    implementation: "rust-wasm",
+    health: "ok",
+    browser_admission: "fail_closed"
+  }'

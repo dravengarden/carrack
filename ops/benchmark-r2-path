@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -ge 1 && $# -le 3 ]] || {
+    printf 'usage: %s direct|proxy [BYTES] [RUN_ID]\n' "$0" >&2
+    exit 2
+}
+
+: "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required}"
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+path_mode=$1
+bytes=${2:-5242879}
+run_id=${3:-"r2-s3-$path_mode-$(date -u +%Y%m%dT%H%M%SZ)"}
+bucket=$CARRACK_R2_BUCKET
+endpoint="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+key="_conformance/$run_id/benchmark.bin"
+
+[[ $bytes =~ ^[0-9]+$ && $bytes -gt 0 && $bytes -le 1073741824 ]] || {
+    printf 'BYTES must be between 1 and 1073741824\n' >&2
+    exit 2
+}
+[[ $run_id =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$ ]] || {
+    printf 'invalid run ID: %s\n' "$run_id" >&2
+    exit 2
+}
+
+case $path_mode in
+    direct)
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+        ;;
+    proxy)
+        export http_proxy=http://127.0.0.1:2080
+        export https_proxy=$http_proxy
+        export HTTP_PROXY=$http_proxy
+        export HTTPS_PROXY=$http_proxy
+        unset ALL_PROXY all_proxy NO_PROXY no_proxy
+        ;;
+    *)
+        printf 'path must be direct or proxy\n' >&2
+        exit 2
+        ;;
+esac
+
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+work_dir=$(mktemp -d)
+remote_uploaded=false
+
+aws_s3() {
+    aws --endpoint-url "$endpoint" --region auto s3api "$@"
+}
+
+cleanup() {
+    if [[ $remote_uploaded == true ]]; then
+        aws_s3 delete-object --bucket "$bucket" --key "$key" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+truncate -s "$bytes" "$work_dir/source.bin"
+source_sha256=$(sha256sum "$work_dir/source.bin" | cut -d' ' -f1)
+
+started_ns=$(date +%s%N)
+aws_s3 put-object --bucket "$bucket" --key "$key" \
+    --body "$work_dir/source.bin" \
+    --metadata "source-sha256=$source_sha256" >/dev/null
+finished_ns=$(date +%s%N)
+put_duration_ns=$((finished_ns - started_ns))
+remote_uploaded=true
+
+started_ns=$(date +%s%N)
+aws_s3 get-object --bucket "$bucket" --key "$key" \
+    "$work_dir/downloaded.bin" >/dev/null
+finished_ns=$(date +%s%N)
+get_duration_ns=$((finished_ns - started_ns))
+
+downloaded_sha256=$(sha256sum "$work_dir/downloaded.bin" | cut -d' ' -f1)
+cmp "$work_dir/source.bin" "$work_dir/downloaded.bin"
+
+jq -cn \
+    --arg path "$path_mode" \
+    --arg bucket "$bucket" \
+    --arg key "$key" \
+    --arg source_sha256 "$source_sha256" \
+    --arg downloaded_sha256 "$downloaded_sha256" \
+    --argjson bytes "$bytes" \
+    --argjson put_duration_ns "$put_duration_ns" \
+    --argjson get_duration_ns "$get_duration_ns" \
+    '{schema:"carrack-r2-path-benchmark/v1",path:$path,bucket:$bucket,key:$key,bytes:$bytes,put_duration_ns:$put_duration_ns,get_duration_ns:$get_duration_ns,put_mib_per_second:(($bytes*1000000000/$put_duration_ns)/1048576),get_mib_per_second:(($bytes*1000000000/$get_duration_ns)/1048576),source_sha256:$source_sha256,downloaded_sha256:$downloaded_sha256,byte_identical:($source_sha256==$downloaded_sha256)}'

@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || {
+        printf 'required command not found: %s\n' "$1" >&2
+        exit 1
+    }
+}
+
+require_command aws
+require_command cargo
+require_command cmp
+require_command jq
+require_command minio
+
+root=$(mktemp -d)
+pid=
+cleanup() {
+    if [[ -n $pid ]]; then
+        kill "$pid" >/dev/null 2>&1 || true
+        wait "$pid" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$root"
+}
+trap cleanup EXIT
+
+export MINIO_ROOT_USER=minio-test-access
+export MINIO_ROOT_PASSWORD=minio-test-secret-key-change-me
+export AWS_ACCESS_KEY_ID=$MINIO_ROOT_USER
+export AWS_SECRET_ACCESS_KEY=$MINIO_ROOT_PASSWORD
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+
+endpoint=http://127.0.0.1:19002
+minio server --quiet --address 127.0.0.1:19002 \
+    --console-address 127.0.0.1:19003 "$root/minio" >"$root/minio.log" 2>&1 &
+pid=$!
+
+aws_s3() {
+    aws --endpoint-url "$endpoint" --region us-east-1 s3api "$@"
+}
+
+for _ in $(seq 1 100); do
+    if aws_s3 list-buckets >/dev/null 2>&1; then
+        break
+    fi
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
+        sed -n '1,200p' "$root/minio.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+aws_s3 list-buckets >/dev/null
+aws_s3 create-bucket --bucket worker-source >/dev/null
+aws_s3 create-bucket --bucket worker-destination >/dev/null
+
+mkdir -p "$root/source" "$root/state"
+printf 'carrack-minio-alpha\n' >"$root/source/a.txt"
+printf 'carrack-minio-unicode\n' >"$root/source/unicode.bin"
+aws_s3 put-object --bucket worker-source --key source/a.txt \
+    --body "$root/source/a.txt" >/dev/null
+aws_s3 put-object --bucket worker-source --key source/数据.bin \
+    --body "$root/source/unicode.bin" >/dev/null
+
+: >"$root/manifest.jsonl"
+for binding in \
+    "source/a.txt:$root/source/a.txt" \
+    "source/数据.bin:$root/source/unicode.bin"; do
+    key=${binding%%:*}
+    file=${binding#*:}
+    head=$(aws_s3 head-object --bucket worker-source --key "$key")
+    jq -cn --arg bucket worker-source --arg key "$key" \
+      --arg etag "$(jq -er '.ETag' <<<"$head")" \
+      --arg last_modified "$(jq -er '.LastModified' <<<"$head")" \
+      --argjson size "$(stat -c '%s' "$file")" \
+      '{bucket:$bucket,key:$key,size:$size,etag:$etag,
+        last_modified:$last_modified,version_id:null,
+        observed_at:"2026-07-26T00:00:00Z"}' >>"$root/manifest.jsonl"
+done
+
+export CARRACK_TEST_SOURCE_ENDPOINT=$endpoint
+export CARRACK_TEST_DESTINATION_ENDPOINT=$endpoint
+export CARRACK_TEST_MANIFEST=$root/manifest.jsonl
+export CARRACK_TEST_STATE=$root/state
+cargo test -p carrack-transfer --lib --all-features --locked \
+    worker::tests::minio_transfer_and_resume_are_exact \
+    -- --ignored --exact
+
+aws_s3 get-object --bucket worker-destination \
+    --key sources/worker-source/source/a.txt "$root/a.downloaded" >/dev/null
+aws_s3 get-object --bucket worker-destination \
+    --key sources/worker-source/source/数据.bin "$root/unicode.downloaded" >/dev/null
+cmp "$root/source/a.txt" "$root/a.downloaded"
+cmp "$root/source/unicode.bin" "$root/unicode.downloaded"
+
+aws_s3 get-object --bucket worker-destination \
+    --key _control/minio-worker-test/ledger.jsonl \
+    "$root/ledger.checkpoint.jsonl" >/dev/null
+aws_s3 get-object --bucket worker-destination \
+    --key _control/minio-worker-test/events.jsonl \
+    "$root/events.checkpoint.jsonl" >/dev/null
+cmp "$root/state/ledger.jsonl" "$root/ledger.checkpoint.jsonl"
+cmp "$root/state/events.jsonl" "$root/events.checkpoint.jsonl"
+
+test "$(wc -l <"$root/ledger.checkpoint.jsonl")" -eq 2
+jq -se '
+  (map(select(.event == "run_started")) | length) == 2
+  and (map(select(.event == "object_completed")) | length) == 2
+  and (map(select(.event == "run_completed")) | length) == 2
+  and .[-1].attempt == 2
+  and .[-1].completed_objects == 2' \
+  "$root/events.checkpoint.jsonl" >/dev/null
+
+printf 'Rust finite worker MinIO transfer and resume checks passed\n'

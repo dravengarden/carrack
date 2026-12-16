@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 4 ]] || die "usage: $0 STACK RUN_ID VAR_FILE POLICY"
+
+stack=$1
+run_id=$2
+var_file=$(realpath "$3")
+policy=$(realpath "$4")
+require_command aws
+require_command jq
+require_stack "$stack"
+require_run_id "$run_id"
+
+run_dir="$repo_root/runs/$run_id"
+request="$run_dir/approval-request.json"
+resource="$run_dir/resource.json"
+[[ -f "$request" && -f "$resource" && -f "$policy" ]] || die "missing run evidence or policy"
+
+expires_at=$(jq -er '.expires_at' "$request")
+extension="$run_dir/campaign-extension.json"
+if [[ -f $extension ]]; then
+    resource_arn=$(jq -er '.instance.value.arn' "$resource")
+    receipt=$(jq -er '.receipt' "$extension")
+    [[ $receipt == "$repo_root"/runs/* && -f $receipt ]] \
+        || die "campaign extension receipt is outside the private run tree"
+    receipt_sha256=$(sha256_file "$receipt")
+    extension_plan="$(dirname "$receipt")/plan.json"
+    [[ -f $extension_plan ]] || die "campaign extension plan is missing"
+    extension_plan_sha256=$(sha256_file "$extension_plan")
+    jq -e --arg run_id "$run_id" --arg instance_arn "$resource_arn" \
+        --arg receipt "$receipt" --arg receipt_sha256 "$receipt_sha256" '
+      .schema == "carrack-lightsail-campaign-extension-binding/v1"
+      and .run_id == $run_id
+      and .instance_arn == $instance_arn
+      and .receipt == $receipt
+      and .receipt_sha256 == $receipt_sha256
+      and (.rolling_delete_deadline | fromdateiso8601)
+        <= (.absolute_delete_deadline | fromdateiso8601)' "$extension" >/dev/null \
+        || die "campaign extension binding is invalid"
+    extension_deadline=$(jq -er '.rolling_delete_deadline' "$extension")
+    jq -e --arg instance_arn "$resource_arn" --arg deadline "$extension_deadline" \
+        --arg plan_sha256 "$extension_plan_sha256" '
+      .schema == "carrack-lightsail-campaign-extension-receipt/v1"
+      and .rolling_delete_deadline == $deadline
+      and .plan_sha256 == $plan_sha256
+      and any(.workers[]; .instance_arn == $instance_arn
+        and .rolling_delete_deadline == $deadline)' "$receipt" >/dev/null \
+        || die "campaign extension receipt does not cover this worker"
+    jq -e --arg deadline "$(jq -er '.absolute_delete_deadline' "$extension")" '
+      .schema == "carrack-lightsail-campaign-extension-plan/v1"
+      and .absolute_delete_deadline == $deadline' "$extension_plan" >/dev/null \
+        || die "campaign extension plan does not match the binding"
+    expires_at=$extension_deadline
+fi
+if (( $(date -u +%s) >= $(date -u -d "$expires_at" +%s) )); then
+    printf 'expiry reached; destroying run %s\n' "$run_id" >&2
+    "$repo_root/ops/tofu-destroy" "$stack" "$run_id" "$var_file"
+    exit 2
+fi
+
+instance_name=$(jq -er '.instance.value.name' "$resource")
+# Use the region recorded by OpenTofu for this exact worker.
+region=$(jq -er '.instance.value.arn |
+    capture("^arn:aws:lightsail:(?<region>[a-z0-9-]+):[0-9]{12}:Instance/[^/]+$").region' "$resource") \
+    || die "missing or invalid Lightsail instance ARN"
+
+created_at=$(aws lightsail get-instance \
+    --region "$region" \
+    --instance-name "$instance_name" \
+    --query 'instance.createdAt' \
+    --output text)
+start_time=$created_at
+
+metric_sum() {
+    local metric=$1
+    aws lightsail get-instance-metric-data \
+    --region "$region" \
+    --instance-name "$instance_name" \
+    --metric-name "$metric" \
+    --period 300 \
+    --start-time "$start_time" \
+    --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --unit Bytes \
+    --statistics Sum \
+    | jq '[.metricData[].sum] | add // 0 | floor'
+}
+
+network_in=$(metric_sum NetworkIn)
+network_out=$(metric_sum NetworkOut)
+total_network=$((network_in + network_out))
+baseline_network_out=$(jq -er '.transfer.baseline_network_out_bytes // 0' "$policy")
+baseline_total_network=$(jq -er '.transfer.baseline_total_network_bytes // 0' "$policy")
+((baseline_network_out <= network_out)) \
+    || die "network-out metric regressed below the frozen task baseline"
+((baseline_total_network <= total_network)) \
+    || die "total-network metric regressed below the frozen task baseline"
+task_network_out=$((network_out - baseline_network_out))
+task_total_network=$((total_network - baseline_total_network))
+maximum_network_out=$(jq -er '.transfer.maximum_network_out_bytes' "$policy")
+maximum_total_network=$(jq -er '.transfer.maximum_total_network_bytes' "$policy")
+effective_total_network=$maximum_total_network
+allowance_audit=
+
+if jq -e '.transfer.monthly_transfer_allowance_bytes != null' "$policy" >/dev/null; then
+    monthly_allowance=$(jq -er '.transfer.monthly_transfer_allowance_bytes' "$policy")
+    safety_percent=$(jq -er '.transfer.allowance_safety_percent' "$policy")
+    created_epoch=$(date -u -d "$created_at" +%s)
+    now_epoch=$(date -u +%s)
+    elapsed_seconds=$((now_epoch - created_epoch))
+    ((elapsed_seconds >= 0)) || die "instance creation time is in the future"
+
+    billing_month=$(date -u -d "$created_at" +%Y-%m-01T00:00:00Z)
+    billing_month_end=$(date -u -d "$billing_month +1 month" +%s)
+    billing_month_start=$(date -u -d "$billing_month" +%s)
+    billing_month_seconds=$((billing_month_end - billing_month_start))
+
+    accrued_allowance=$((monthly_allowance * elapsed_seconds / billing_month_seconds))
+    safe_accrued_allowance=$((accrued_allowance * safety_percent / 100))
+    allowance_audit="created_at=$created_at elapsed_seconds=$elapsed_seconds billing_month_seconds=$billing_month_seconds monthly_allowance=$monthly_allowance accrued_allowance=$accrued_allowance safety_percent=$safety_percent safe_accrued_allowance=$safe_accrued_allowance"
+    if ((safe_accrued_allowance < baseline_total_network)); then
+        safe_task_allowance=0
+    else
+        safe_task_allowance=$((safe_accrued_allowance - baseline_total_network))
+    fi
+    if ((safe_task_allowance < effective_total_network)); then
+        effective_total_network=$safe_task_allowance
+    fi
+fi
+
+printf 'run=%s network_in=%s network_out=%s total_network=%s task_network_out=%s task_total_network=%s baseline_network_out=%s baseline_total_network=%s maximum_network_out=%s maximum_total_network=%s effective_total_network=%s\n' \
+    "$run_id" "$network_in" "$network_out" "$total_network" \
+    "$task_network_out" "$task_total_network" \
+    "$baseline_network_out" "$baseline_total_network" \
+    "$maximum_network_out" "$maximum_total_network" "$effective_total_network"
+if [[ -n $allowance_audit ]]; then
+    printf 'allowance_audit %s\n' "$allowance_audit"
+fi
+if ((task_network_out >= maximum_network_out \
+    || (effective_total_network == 0 && task_total_network > 0) \
+    || (effective_total_network > 0 && task_total_network >= effective_total_network))); then
+    printf 'network ceiling reached; destroying run %s\n' "$run_id" >&2
+    "$repo_root/ops/tofu-destroy" "$stack" "$run_id" "$var_file"
+    exit 2
+fi

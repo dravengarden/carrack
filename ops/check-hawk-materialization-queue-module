@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+repo_json="$(jq -Rn --arg value "$repo_root" '$value')"
+expression='
+let
+  flake = builtins.getFlake ("git+file://" + __REPO__);
+  system = flake.inputs.nixpkgs.lib.nixosSystem {
+    system = "x86_64-linux";
+    modules = [
+      flake.nixosModules.hawk-materialization-queue
+      ({ pkgs, ... }: {
+        services.carrack-hawk-materialization-queue = {
+          enable = true;
+          package = pkgs.hello;
+          queueFile = /etc/hosts;
+          workingDirectory = "/tmp";
+          stateRoot = "/var/lib/carrack-queue-test";
+          destinationRoot = "/srv/carrack-queue-test";
+          r2CredentialFile = /etc/hosts;
+          pollSeconds = 123;
+        };
+      })
+    ];
+  };
+in {
+  service = system.config.systemd.services.carrack-hawk-materialization-queue.serviceConfig;
+  timer = system.config.systemd.timers.carrack-hawk-materialization-queue.timerConfig;
+}'
+expression=${expression/__REPO__/$repo_json}
+
+nix eval --json --impure --expr "$expression" |
+  jq -e '
+    .service.Type == "oneshot" and
+    .service.CPUWeight == 20 and
+    .service.IOWeight == 20 and
+    .service.ProtectSystem == "strict" and
+    .service.ProtectHome == "read-only" and
+    (.service.ExecStart | contains("carrack-hawk-queue")) and
+    (.service.ExecCondition | contains("carrack-hawk-queue-incomplete")) and
+    (.service.ExecCondition | contains("latest.json")) and
+    .service.ReadWritePaths == [
+      "/var/lib/carrack-queue-test",
+      "/srv/carrack-queue-test"
+    ] and
+    .timer.OnUnitInactiveSec == "123s" and
+    .timer.Persistent == true
+  ' >/dev/null
+
+printf '%s\n' "Hawk materialization queue module checks passed"

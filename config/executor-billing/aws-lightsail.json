@@ -1,0 +1,32 @@
+{
+  "schema": "carrack-executor-billing-rule/v1",
+  "provider_id": "aws-lightsail",
+  "product_family": "instances",
+  "currency": "USD",
+  "meter": {
+    "allowance_directions": ["inbound", "outbound"],
+    "overage_directions": ["outbound"],
+    "unit": "decimal-gb"
+  },
+  "allowance": {
+    "scope_dimensions": ["account", "region", "bundle_group", "billing_month"],
+    "period": "utc-calendar-month",
+    "carry_forward": false,
+    "instance_allocation": "instance-second-prorated"
+  },
+  "overage": {
+    "pricing_scope": "region",
+    "qualifying_traffic": "public-ip outbound after the pooled allowance is exhausted",
+    "observed_region_microusd_per_decimal_gb": {
+      "ap-northeast-1": 140000
+    }
+  },
+  "observation": {
+    "observed_at": "2026-08-09T15:56:21Z",
+    "maximum_age_seconds": 604800,
+    "sources": [
+      "https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-data-transfer-allowance.html",
+      "https://aws.amazon.com/lightsail/pricing/"
+    ]
+  }
+}

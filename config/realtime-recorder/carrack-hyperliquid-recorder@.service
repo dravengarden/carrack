@@ -1,0 +1,49 @@
+[Unit]
+Description=Carrack Hyperliquid opaque recorder shard %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=carrack-recorder
+Group=carrack-recorder
+EnvironmentFile=/etc/carrack/recorder/%i.env
+Environment=_RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,metadata_thp:auto
+ExecStart=/usr/local/libexec/carrack-hyperliquid-recorder \
+  --shard-index %i \
+  --shard-count ${CARRACK_SHARD_COUNT} \
+  --output-directory /var/lib/carrack-recorder/shard-%i \
+  --recorder-identity ${CARRACK_RECORDER_IDENTITY} \
+  --health-evidence-output /var/lib/carrack-recorder/health-shard-%i.json \
+  --segment-bytes 33554432 \
+  --segment-seconds 300 \
+  --minimum-free-bytes 2147483648
+Restart=always
+RestartSec=5s
+TimeoutStopSec=45s
+KillSignal=SIGTERM
+UMask=0077
+StateDirectory=carrack-recorder
+StateDirectoryMode=0750
+CPUWeight=1000
+IOWeight=1000
+MemoryLow=100M
+MemoryHigh=220M
+MemoryMax=280M
+OOMScoreAdjust=-500
+LimitNOFILE=4096
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

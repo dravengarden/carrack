@@ -1,0 +1,26 @@
+{
+  "intent_kind": "catalog.bootstrap",
+  "intent_schema": 1,
+  "payload": {
+    "source_id": "hyperliquid",
+    "source_name": "hyperliquid",
+    "provider_kind": "s3-compatible",
+    "dataset_id": "hyperliquid-archive",
+    "dataset_name": "hyperliquid-archive",
+    "source_region": "aws:us-east-1",
+    "sync_policy": {
+      "schema": "carrack-s3-catalog-sync/v1",
+      "endpoint": "https://s3.us-east-1.amazonaws.com",
+      "signing_region": "us-east-1",
+      "prefix": "",
+      "expected_bucket_owner": null,
+      "requester_pays": true,
+      "unsigned": false
+    },
+    "catalog_id": "hyperliquid-archive",
+    "source_bucket": "hyperliquid-archive",
+    "source_scope_digest_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "storage_pool_id": "pool_example"
+  },
+  "audit_reason": "Bootstrap the complete public Hyperliquid archive catalog"
+}

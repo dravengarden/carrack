@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+# Wave 2 local acceptance. All service and storage bindings are disposable.
+set -euo pipefail
+umask 077
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+state="$(mktemp -d "${TMPDIR:-/tmp}/carrack-repair.XXXXXX")"
+trap 'rm -rf -- "$state"' EXIT
+export WRANGLER_SEND_METRICS=false PYTHONOPTIMIZE=0
+CARRACK_LOCAL_REPAIR_FIXTURE="$state" cargo test -p carrack v2_successor_repair --locked
+cargo test -p carrack --locked -- v2_runner:: v2_discover:: v2_drill::shadow shadow_exact_extent_reconstruction
+cargo test -p carrack-control-worker --locked -- cf_v2_successor_repair v2_task_engine task_lease_repository task_result_repository::tests::shadow executor_tasks::tests cf_v2_orchestrator::
+(cd apps/control-worker && worker-build --release --out-dir "$state/worker-code")
+
+python3 - "$state" <<'PY'
+import sys, time, re, json
+from pathlib import Path
+out=Path(sys.argv[1])
+path=Path("ops/check-v2-dual-run-sqlite").resolve()
+sql=path.read_text()
+integration=Path("ops/check-v2-dual-run-integrated-worker").read_text()
+fence=Path("ops/check-v2-phase1-fence-worker").read_text()
+def between(text,left,right):
+    return text.split(left,1)[1].split(right,1)[0]
+# Reuse the existing Miniflare adapter and Rust scheduled-event ingress.
+(out/"worker.cjs").write_text(between(integration,"<<'JS'\n","  const mf = new Miniflare(options);"))
+config=Path("apps/control-worker/wrangler.rust.jsonc").read_text()
+settings=json.loads(re.sub(r",\s*}", "}", re.search(r'"vars"\s*:\s*(\{[^{}]*\})',config).group(1)))
+assert sys.flags.optimize==0
+settings.update(CARRACK_V2_SHADOW_REPAIR_ENABLED="true",CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED="false",
+                CARRACK_V2_SHADOW_RETIREMENT_ENABLED="false")
+(out/"fixture.json").write_text(json.dumps({"vars":settings}))
+signed=json.loads((out/"signed.json").read_text())
+# Use the canonical physical names and drained clock from the fence owner.
+exec(between(fence,"out=Path(sys.argv[1]);out.mkdir(exist_ok=True)\n","load_shadow_fixture(s)\n"))
+s=s.replace('reserved_checkpoint_sha256=h("checkpoint-"+reservation)', 'reserved_checkpoint_sha256=signed["checkpoint"] if reservation=="precommit-repair" else h("checkpoint-"+reservation)')
+s=s.replace('signed_checkpoint_b64="signed-fixture"', 'signed_checkpoint_b64=signed["report"]["generation"]["signed_checkpoint_b64"] if reservation=="precommit-repair" else "signed-fixture"')
+ns={"__file__":str(path),"signed":signed}
+exec(s,ns)
+globals().update(ns)
+exec("def arm_both():"+between(fence,"def arm_both():","# Execute the actual production due"))
+def run(part):
+    exec(part,ns)
+    globals().update(ns)
+
+run('reserve(1,"g1",small,i1)'+between(sql,'reserve(1,"g1",small,i1)','reserve(1,"precommit-repair",large,i2)'))
+# An accepted result for the exact proposed sequence. Control loads it
+# through latest_task and checks the genuine CLI checkpoint at the fence.
+en2=enrollment(1)
+head_seq,head_res,head_ckpt=one("SELECT generation_seq,reservation_id,checkpoint_sha256 FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))
+proposed="precommit-repair"
+side_sign=compact(dict(lane_key="sign_generation",action="sign_generation",proposed_reservation_id=proposed))
+exec('task("pre-sign",'+between(sql,'task("pre-sign",',"# Drill hold fences").replace("shadow_id(2)","shadow_id(1)"))
+report=compact(signed["report"])
+insert("v2_shadow_work_results",task_id="pre-sign",attempt=1,result_digest_hex=h(report),disposition="accepted",recorded_at_ms=now())
+insert("task_attempt_results",task_id="pre-sign",attempt=1,executor_id="hawk",executor_generation=1,outcome="succeeded",
+       receipt_digest_hex=h(report),report_schema="signed-generation",report_json=report,report_sha256_hex=h(report),reported_at_ms=now())
+db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id='pre-sign'",(now(),))
+db.execute("UPDATE tasks SET state='committed' WHERE task_id='pre-sign'")
+ns["large"]={"D0":GIB-16448,"R0":16448}
+assert encoded(ns["large"]["D0"])==GIB
+exec("def exact_sizes(target):"+between(fence,"def exact_sizes(target):",'db.execute("SAVEPOINT shared_fixture")'))
+def pressure():
+    for index in range(20):
+        if 5*GIB-capacity()[0]<2*GIB and capacity()[0]%2==0: break
+        live["attempt"]("D0","seal",f"-pressure-{index}")
+    reserve(2,"other",exact_sizes(5*GIB-capacity()[0]),j1)
+    assert capacity()[:4]==(5*GIB,3*GIB,0,8*GIB),capacity()
+
+def rollback(name,at):
+    db.execute("ROLLBACK TO "+name)
+    db.execute("RELEASE "+name)
+    clock[0]=at
+
+def stale(revision):
+    reject(lambda:attempt(1,proposed,"D0","sink_copy",revision,suffix="-late"),"current slot")
+    grant=record("v2_shadow_attempt_grants","attempt_id=?",(cipher,))
+    reject(lambda:insert("v2_shadow_attempt_grants",**(grant|dict(grant_id="stale",grant_revision=2))),"grant fenced")
+    reject(lambda:db.execute("UPDATE v2_shadow_attempts SET state='verified',terminal_at_ms=? WHERE attempt_id=?",(now(),cipher)),"stale shadow attempt")
+
+exec("def live_stage_task("+between(fence,"def live_stage_task(","def read_scope"))
+def bind_stage(reservation,revision,aid):
+    tid=live_stage_task(reservation,"D0",revision,aid)
+    side=scalar("SELECT side_spec_sha256_hex FROM v2_shadow_task_specs WHERE task_id=?",tid)
+    insert("v2_shadow_task_lease_bindings",task_id=tid,attempt=1,reservation_id=reservation,attempt_set_revision=revision,
+           side_spec_sha256_hex=side,lease_token_hash_hex=h("lease-"+tid),leased_at_ms=now())
+    return tid
+start=now()
+db.execute("SAVEPOINT full")
+run('reserve(1,"precommit-repair",large,i2)'+between(sql,'reserve(1,"precommit-repair",large,i2)','precommit_loss("precommit-sink-loss"'))
+pressure()
+old_task=bind_stage(proposed,1,proposed+"-D0-staging-1")
+assert scalar("SELECT COUNT(*) FROM v2_shadow_live_work_specs WHERE task_id=?",old_task)==1
+db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id=?",(now(),old_task))
+db.execute("UPDATE tasks SET state='cancelled' WHERE task_id=?",(old_task,))
+prior=record("v2_shadow_r2_evidence","attempt_id=?",(cipher,))
+run('precommit_loss("precommit-sink-loss"'+between(sql,'precommit_loss("precommit-sink-loss"','precommit_loss("precommit-reconstruction-loss"'))
+assert prior==record("v2_shadow_r2_evidence","attempt_id=?",(cipher,))
+assert capacity()[3]==8*GIB and pending_occupancy(proposed)==2*GIB-16448
+stale(1)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_live_work_specs WHERE task_id=?",old_task)==0
+late=dict(task_id=old_task,attempt=1,result_digest_hex=h("late"),recorded_at_ms=now())
+reject(lambda:insert("v2_shadow_work_results",**late,disposition="accepted"),"reconciliation evidence")
+insert("v2_shadow_work_results",**late,disposition="reconciliation_only")
+db.execute("SAVEPOINT reuse")
+final_copy(1,proposed,"R0")
+commit(proposed,1)
+assert scalar("SELECT revision FROM v2_shadow_current_sink_winners WHERE reservation_id=? AND ordinal='D0'",proposed)==2
+rollback("reuse",start)
+run('precommit_loss("precommit-reconstruction-loss"'+between(sql,'precommit_loss("precommit-reconstruction-loss"','# Capacity exhaustion after superseded-copy absence'))
+stale(2)
+assert capacity()[3]==8*GIB
+reject(lambda:insert("v2_shadow_replacement_capacity",**allocation),"shared protected")
+reject(lambda:mark_committed(proposed),"commit")
+run(between(sql,'saved_clock=clock[0]\n','db.execute("SAVEPOINT cap_pressure")'))
+insert("v2_shadow_replacement_capacity",**(allocation|dict(expected_capacity_revision=capacity()[-1],allocated_at_ms=now())))
+assert capacity()[3]==8*GIB
+final_copy(1,proposed,"D0",3)
+reject(lambda:mark_committed(proposed),"commit")
+resolve_loss("precommit-reconstruction-loss",proposed)
+final_copy(1,proposed,"R0")
+commit(proposed,1)
+assert scalar("SELECT revision FROM v2_shadow_current_sink_winners WHERE reservation_id=? AND ordinal='D0'",proposed)==3
+assert capacity()[3]==8*GIB
+rollback("full",start)
+print("1 GiB ordinal at full protected capacity: immutable zero-byte reuse, exact absence and bounded re-stage/re-seal passed")
+run('reserve(1,"precommit-repair",large,i2)'+between(sql,'reserve(1,"precommit-repair",large,i2)','db.execute("SAVEPOINT cap_pressure")'))
+# A reconciled missing-source result must create a source hold and
+# abandon only this slot. Capacity pressure cannot impersonate this case.
+db.execute("SAVEPOINT missing")
+failed=bind_stage(proposed,3,"lost-source")
+insert("v2_shadow_work_results",task_id=failed,attempt=1,result_digest_hex=h(failed),disposition="reconciliation_only",recorded_at_ms=now())
+insert("task_events",task_id=failed,attempt=1,event_sequence=1,event_kind="shadow_work_failure",event_at_ms=now(),
+       body_json=compact(dict(code="missing_source",result_digest_hex=h(failed))))
+db.execute("UPDATE task_attempts SET finished_at_ms=?,outcome='failed' WHERE task_id=?",(now(),failed))
+db.execute("UPDATE tasks SET state='failed' WHERE task_id=?",(failed,))
+(out/"missing.sqlite").write_bytes(db.serialize())
+rollback("missing",now())
+reserve(2,"competing-window",large,j1)
+run(between(sql,'db.execute("SAVEPOINT cap_pressure")','insert("v2_shadow_abandonment_intents",reservation_id="precommit-repair"'))
+assert not pending_occupancy(proposed) and capacity()[3]<=8*GIB
+clock[0]=int(time.time()*1000)-2000
+exec('insert("automation_runs", run_id="fixture-v1-telemetry"'+between(integration,'insert("automation_runs", run_id="fixture-v1-telemetry"','db.commit()'))
+assert legacy_snapshot(v1_tables)==v1_rows
+db.commit()
+with sqlite3.connect(out/"capacity.sqlite") as dest: db.backup(dest)
+# K qualified before loss in this catalog. Freeze while there is a
+# newer healthy N, a live N+1 and the frozen batch at exactly C=5 GiB.
+db.close()
+ns={"__file__":str(path),"signed":signed}
+s=s.replace('("abandoned-worker","superseded-worker")','("K","successor")')
+exec(s,ns)
+globals().update(ns)
+
+def committed(name,sizes,claim):
+    reserve(1,name,sizes,claim)
+    for ordinal in sizes: final_copy(1,name,ordinal)
+    commit(name,1)
+    return marker_anchor(1,name)
+qualify(1,committed("first",small,i1),"initial",["first"])
+tiny={"D0":1024,"R0":512}
+capability(1,2)
+arm_both()
+qualify(1,committed("K",large,i2),"before-loss",["K"])
+full_scrub("K")
+clock[0]+=780001
+retire_generation("K","recovery_proven")
+assert pending_occupancy("K")==0
+anchor=committed("N",large,i3)
+live_id="ordinary-next"
+pre=reserve(1,live_id,small,i4)
+stage=attempt(1,live_id,"D0","staging")
+pending=attempt(1,live_id,"R0","staging",finish=False)
+lease=live_stage_task(live_id,"R0",1,pending)
+pressure()
+for ordinal in ("D0","R0"):
+    final_copy(2,"other",ordinal)
+commit("other",2)
+other_anchor=marker_anchor(2,"other",marker_bytes=2*MIB)
+assert capacity()[:4]==(5*GIB,3*GIB,0,8*GIB)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_unqualified_windows WHERE reservation_id IN ('N','other')")==2
+drill_batch(1,anchor,"frozen",["N"])
+clock[0]+=1
+def loss(k,incident,unqualified=0):
+    insert("v2_shadow_loss_incidents",incident_id=incident,enrollment_id=enrollment(1),affected_reservation_id=k,
+        affected_proof_id="proof-"+k,kind="committed_loss",lost_before_qualification=unqualified,evidence_sha256_hex=h(incident),
+        confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    pin=dict(pin_id="pin-"+incident,incident_id=incident,affected_reservation_id=k,
+        source_manifest_sha256_hex=h("source-"+k),source_pin_sha256_hex=h("pin-"+incident),
+        logical_membership_root_sha256=h("members-"+k),namespace_root_sha256=h("namespace-"+k),
+        verification_sha256_hex=h("verified-"+incident),verified_at_ms=now(),retained_until_ms=now()+60001+120*DAY)
+    for field in ("logical_membership_root_sha256","namespace_root_sha256"):
+        reject(lambda:insert("v2_shadow_repair_source_pins",**(pin|{field:h("changed")})),"exact frozen")
+    insert("v2_shadow_repair_source_pins",**pin)
+loss("K","loss-K")
+assert one("SELECT reason,incident_id FROM v2_shadow_abandonment_intents WHERE reservation_id=?",live_id)==("repair_preemption","loss-K")
+reject(lambda:attempt(1,live_id,"D0","seal"),"current slot")
+reject(lambda:mark_committed(live_id),"commit")
+def drain():
+    insert("v2_shadow_abandonment_reconciliations",reservation_id=live_id,reconciliation_sha256_hex=h("drain"),
+        reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+reject(drain)
+finish_attempt(pending,"dead_uncertain")
+reject(drain)
+db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id=?",(now(),lease))
+db.execute("UPDATE tasks SET state='cancelled' WHERE task_id=?",(lease,))
+clock[0]+=60001
+drain()
+db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='repair_preemption',terminal_incident_id='loss-K',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id=?",(now(),AUDIT,live_id))
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",i4)==("pending",None)
+assert pending_occupancy(live_id)==sum(small.values())
+authority=Path("apps/control-worker/src/cf_v2_successor_repair.rs").read_text()
+drained=between(authority,'const PREEMPTED: &str = "','";')
+assert one(drained,live_id,"loss-K",4)==(1,)
+assert not db.execute(drained,(live_id,"loss-K",5)).fetchone()
+assert not db.execute(drained,(live_id,"other",4)).fetchone()
+reject(lambda:resolve_loss("loss-K",live_id),"shadow loss resolution")
+def ordinary_held():
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded'")==0
+    assert pending_occupancy("K")==0
+    assert one("SELECT open_incidents,drill_hold FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(1))==(1,1)
+    reject(lambda:reserve(1,"forbidden",tiny,i4))
+ordinary_held()
+repair=("loss-K","K")
+succ=reserve(1,"successor",large,repair=repair)
+assert succ["generation_seq"]==pre["generation_seq"]==4 and succ["predecessor_reservation_id"]=="N"
+assert succ["predecessor_checkpoint_sha256"]==pre["predecessor_checkpoint_sha256"]
+assert not db.execute(drained,(live_id,"loss-K",4)).fetchone()
+assert capacity()[2]==succ["planned_r2_footprint_bytes"] and capacity()[3]<=8*GIB
+for ordinal in large: final_copy(1,"successor",ordinal)
+ordinary_held()
+commit("successor",1,repair=repair)
+reject(lambda:link_successor("successor",repair))
+reject(lambda:resolve_loss("loss-K","successor"),"qualified successor")
+ordinary_held()
+a=marker_anchor(1,"successor")
+reject(lambda:resolve_loss("loss-K","successor"),"qualified successor")
+# Renew the snapshot after loss. Keep the first freeze until all its
+# targets are independently qualified or confirmed lost.
+qualify(1,anchor,"healthy",["N"],repair[::-1])
+qualify(2,other_anchor,"other-drill",["other"])
+full_scrub("other")
+full_scrub("N")
+clock[0]+=780001
+retire_generation("N","recovery_proven")
+retire_generation("other","recovery_proven")
+assert pending_occupancy("N")==pending_occupancy("other")==0
+ordinary_held()
+drill_batch(1,a,"repair-drill",["successor"])
+drill_mode(1,"repair-drill","api_clean_restore","offline-a",["successor"],repair[::-1])
+drill_mode(1,"repair-drill","local_dir_restore","offline-a",["successor"],repair[::-1])
+reject(lambda:resolve_loss("loss-K","successor"),"qualified successor")
+drill_mode(1,"repair-drill","local_dir_restore","offline-b",["successor"],repair[::-1])
+ordinary_held()
+resolve_loss("loss-K","successor")
+full_scrub("successor")
+clock[0]+=60000
+for batch_id in ("frozen","repair-drill"):
+    insert("v2_shadow_drill_batch_completions",batch_id=batch_id,completed_at_ms=now(),evidence_sha256_hex=h(batch_id),audit_reason=AUDIT)
+assert one("SELECT open_incidents,drill_hold FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(1))==(0,0)
+# Drain the slot only after the last temporary copy is absent.
+reject(lambda:db.execute("UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1"),"terminal exact drain")
+retire_generation("successor","recovery_proven")
+db.execute("UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1")
+assert capacity()[2]==0 and capacity()[1]==3*GIB
+assert reserve(1,"replanned",small,i4)["generation_seq"]==5
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",i4)==("claimed","replanned")
+db.close()
+
+# K has never qualified in this catalog. Two unqualified windows block
+# a third ordinary reservation, so keep the remaining pressure on lane 2.
+ns={"__file__":str(path),"signed":signed}
+exec(s,ns)
+globals().update(ns)
+qualify(1,committed("first",small,i1),"initial",["first"])
+committed("K",tiny,i2)
+anchor=committed("N",large,i3)
+pressure()
+lost=pending_occupancy("K")
+assert lost>0
+loss("K","loss-K",1)
+reject(lambda:reserve(1,"disabled",tiny,repair=("loss-K","K")))
+assert not scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id='K'")
+assert not scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded'")
+assert pending_occupancy("K")==lost
+assert scalar("SELECT lost_before_qualification FROM v2_shadow_loss_incidents WHERE incident_id='loss-K'")==1
+clock[0]+=60001
+capability(1,2)
+hdr=arm_both()
+reserve(1,"successor",tiny,repair=repair)
+for ordinal in tiny: final_copy(1,"successor",ordinal)
+reject(lambda:resolve_loss("loss-K","successor"),"qualified successor")
+commit("successor",1,repair=repair)
+reject(lambda:resolve_loss("loss-K","successor"),"qualified successor")
+a=marker_anchor(1,"successor")
+drill_batch(1,a,"qualified",["successor"])
+for mode,domain in [("api_clean_restore","offline-a"),("local_dir_restore","offline-a")]:
+    drill_mode(1,"qualified",mode,domain,["successor"],repair[::-1])
+    reject(lambda:resolve_loss("loss-K","successor"),"qualified successor")
+drill_mode(1,"qualified","local_dir_restore","offline-b",["successor"],repair[::-1])
+assert pending_occupancy("K")==lost
+# Isolate the resolution delay from the earlier R2 late-write drain.
+clock[0]+=780001
+resolve_loss("loss-K","successor")
+full_scrub("successor")
+db.execute("SAVEPOINT too_soon")
+clock[0]+=59999
+reject(lambda:retire_copy("K-D0-staging-1","incident_superseded","loss-K"),"typed eligibility")
+rollback("too_soon",now()-59999)
+assert capacity()[3]==8*GIB
+# Supply synthetic external read receipts. The Worker derives the
+# aggregate lookup, exact successor reference and delete fence itself.
+clock[0]=int(time.time()*1000)-2000
+for ordinal,copy_id,file,revision,sch in db.execute("SELECT ordinal,copy_attempt_id,provider_file_id,head_revision_id,revision FROM v2_shadow_scrub_schedule WHERE reservation_id='successor'").fetchall():
+    sid="lookup-"+ordinal
+    insert("v2_shadow_scrub_executions",scrub_id=sid,reservation_id="successor",ordinal=ordinal,copy_attempt_id=copy_id,
+        schedule_revision=sch,provider_file_id=file,head_revision_id=revision,grant_revision=1,mode="lookup",
+        grant_sha256_hex=h(sid),issued_at_ms=now(),expires_at_ms=now()+60000)
+    insert("v2_shadow_scrub_results",scrub_id=sid,outcome="verified",receipt_sha256_hex=h("verified-"+sid),recorded_at_ms=now())
+assert legacy_snapshot(v1_tables)==v1_rows
+save_shadow("incident",hdr)
+print("K lost at exactly 5+3 GiB, live N+1 preemption and frozen-head successor passed")
+
+# The owner fixture supplies the exact production candidate queries,
+# precommit read scopes and revision-fenced signed task inputs.
+from contextlib import contextmanager
+from textwrap import dedent
+db.close()
+ns={"__file__":str(path),"signed":signed}
+exec(s.replace('("K","successor")','("w2-enabled-early",)'),ns)
+globals().update(ns)
+exec('ret=Path("apps/control-worker/src/cf_v2_phase1_retirement.rs").read_text()'+
+     between(fence,'ret=Path("apps/control-worker/src/cf_v2_phase1_retirement.rs").read_text()','def exact_sizes('))
+# Both W2 paths are qualified here, so the early D1 bit can legally be
+# set. The real worker must still ignore an otherwise eligible early row.
+early_setup=dedent(between(fence,'with checkpoint("wave2_incident"):\n','    lookup="early-lookup"'))
+exec(early_setup.replace('\narm_both()', '\nhdr=arm_both()'))
+save_shadow("early",hdr)
+db.close()
+
+# Replay an old attempt alongside two verified copies of the same
+# superseded revision. Its class must depend on its terminal outcome.
+ns={"__file__":str(path),"signed":signed}
+exec(s.replace('("K","successor")','("dead-revision",)').replace("-2_000_000","-92_400_000"),ns)
+globals().update(ns)
+capability(1,2)
+r="dead-revision"
+reserve(1,r,tiny,i1)
+dead=attempt(1,r,"D0","staging",suffix="-dead",finish=False)
+finish_attempt(dead,"dead_uncertain")
+final_copy(1,r,"D0")
+reconstruct(r,2,"dead-reconstruction")
+hdr=arm_both()
+late=scalar("SELECT late_write_ends_at_ms FROM v2_shadow_attempts WHERE attempt_id=?",dead)
+clock[0]=late+DAY-1
+assert dead not in selected(r)
+clock[0]+=1
+assert selected(r)[dead]=="dead_orphan"
+assert selected(r)[r+"-D0-staging-1"]=="superseded_revision"
+save_shadow("dead",hdr)
+
+PY
+
+cat >>"$state/worker.cjs" <<'JS'
+  const retiring=["incident","dead","early"].includes(mode);
+  if(retiring){
+    const account="a".repeat(32);
+    Object.assign(options.bindings,{
+      CARRACK_V2_SHADOW_RETIREMENT_ENABLED:"true",CARRACK_V2_SHADOW_REPAIR_ENABLED:mode==="incident"?"false":"true",
+      BYTE_MOVER_ADMIN_TOKEN:"local-synthetic-status-only",CARRACK_R2_ACCOUNT_ID:account,
+      CARRACK_R2_ENDPOINT:"https://"+account+".r2.cloudflarestorage.com",
+      CARRACK_V2_STAGING_R2_POOL_ID:"apac-tokyo",CARRACK_V2_STAGING_R2_BUCKET:options.r2Buckets.V2_STAGING_R2,
+      CARRACK_V2_STAGING_R2_PARENT_ACCESS_KEY_ID:"b".repeat(32),
+      CARRACK_V2_STAGING_R2_PARENT_SECRET_ACCESS_KEY:"c".repeat(64)
+    });
+    // Intercept only exact staging multipart inventory. No egress.
+    options.outboundService=async request=>{
+      const url=new URL(request.url),prefix=url.searchParams.get("prefix");
+      assert.equal(request.method,"GET");
+      assert.equal(url.host,account+".r2.cloudflarestorage.com");
+      assert(url.searchParams.has("uploads") && prefix.startsWith("v2/datasets/shadow-raw-1/ingest/"));
+      return new Response("<ListMultipartUploadsResult><Prefix>"+prefix+"</Prefix><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>");
+    };
+    options.serviceBindings={V2_BYTE_MOVER:async request=>{
+      assert.equal(request.method,"GET");
+      assert.equal(new URL(request.url).pathname,"/api/v1/sink-accounts/google_drive/account-1");
+      return Response.json({account_id:"account-1",sink_id:"gdrive-shadow-1",grant_id:"grant-1",
+        endpoint_generation:"endpoint-1",drive_id:"drive-1",root_folder_id:"root-1",grant_revision:1,
+        access_expires_at_ms:Date.now()+3600000,observed_at_ms:Date.now(),has_access_token:true,activity_busy:false});
+    }};
+  }
+  const mf = new Miniflare(options);
+  try {
+    let db=await mf.getD1Database("CONTROL_DB");
+    const one=async sql=>db.prepare(sql).first();
+    async function tick(){
+      const res=await mf.dispatchFetch("http://local/__scheduled");
+      assert.equal(await res.text(),"Ran local scheduled event");
+    }
+    if(mode==="missing"){
+      await tick();
+      assert.equal((await one("SELECT reason FROM v2_shadow_abandonment_intents WHERE reservation_id='precommit-repair'")).reason,"missing_source");
+      await tick();
+      assert.equal((await one("SELECT state FROM v2_shadow_generations WHERE reservation_id='precommit-repair'")).state,"abandoned");
+      assert(await one("SELECT 1 FROM v2_shadow_open_holds h JOIN v2_shadow_windows w ON w.source_pin_sha256_hex=h.scope_digest_hex WHERE h.kind='source' AND w.reservation_id='precommit-repair'"));
+      assert.equal(await one("SELECT 1 FROM v2_shadow_open_precommit_losses"),null);
+      assert.equal((await one("SELECT generation_seq FROM v2_shadow_heads WHERE archive_id='shadow-raw-1'")).generation_seq,1);
+      console.log("Workerd missing source abandoned without consuming the sequence and retained its exact source hold");
+      return;
+    }
+    if(mode==="early" || mode==="dead"){
+      const early=mode==="early";
+      const name=early?"w2-enabled-early":"dead-revision";
+      const copies=(await db.prepare("SELECT * FROM v2_shadow_occupancy WHERE reservation_id=?").bind(name).all()).results;
+      assert.equal(copies.length,early?2:3);
+      const bucket=c=>mf.getR2Bucket(c.bucket===options.r2Buckets.V2_STAGING_R2?"V2_STAGING_R2":"V2_CIPHERTEXT_R2");
+      await (await mf.getR2Bucket("V2_CIPHERTEXT_R2")).put("control/v2-shadow-fence.json",await fs.readFile(path.join(state,mode+"-fence.json")));
+      for(const c of copies)if(!c.attempt_id.endsWith("-dead"))await (await bucket(c)).put(c.physical_key,Buffer.alloc(c.reserved_bytes,120));
+      await tick();
+      if(early){
+        assert(await one("SELECT 1 FROM v2_shadow_capabilities WHERE early_retirement_enabled=1"));
+        assert(await one("SELECT 1 FROM v2_shadow_retirement_class_candidates WHERE class='early'"));
+        assert.equal(await one("SELECT 1 FROM v2_shadow_retirement_decisions WHERE class='early'"),null);
+        for(const c of copies)assert(await (await bucket(c)).head(c.physical_key));
+        console.log("Workerd rejected early retirement with the D1 bit enabled");
+      }else{
+        await tick();
+        await tick();
+        for(const c of copies){
+          const row=await db.prepare("SELECT d.class,o.released_at_ms FROM v2_shadow_occupancy o JOIN v2_shadow_retirement_decisions d USING(attempt_id) WHERE o.attempt_id=?").bind(c.attempt_id).first();
+          assert.equal(row?.class,c.attempt_id.endsWith("-dead")?"dead_orphan":"superseded_revision");
+          assert(row.released_at_ms>0);
+          assert.equal(await (await bucket(c)).head(c.physical_key),null);
+        }
+        console.log("Workerd released only verified superseded copies and separately reconciled the dead orphan after 24 hours");
+      }
+      return;
+    }
+    if(mode==="retry"){
+      const steps=await read("retry.json");
+      await db.batch(steps.map(([sql,args])=>db.prepare(sql).bind(...args)));
+      assert.deepEqual(await one("SELECT generation_seq,predecessor_reservation_id,state FROM v2_shadow_generations WHERE reservation_id='gap-free'"),
+        {generation_seq:2,predecessor_reservation_id:"g1",state:"reserved"});
+      assert.equal((await one("SELECT v2_shadow_current_claims.reservation_id FROM v2_shadow_current_claims JOIN v2_shadow_window_members m USING(intake_seq) WHERE m.reservation_id='precommit-repair'")).reservation_id,"gap-free");
+      console.log("Workerd D1 re-reserved the same released intake at the same sequence");
+      return;
+    }
+    if(retiring){
+      const copies=(await db.prepare("SELECT * FROM v2_shadow_occupancy WHERE reservation_id IN ('K','successor')").all()).results;
+      assert.equal(copies.length,12);
+      const bucket=c=>mf.getR2Bucket(c.bucket===options.r2Buckets.V2_STAGING_R2?"V2_STAGING_R2":"V2_CIPHERTEXT_R2");
+      await (await mf.getR2Bucket("V2_CIPHERTEXT_R2")).put("control/v2-shadow-fence.json",await fs.readFile(path.join(state,"incident-fence.json")));
+      for(const c of copies)await (await bucket(c)).put(c.physical_key,Buffer.alloc(c.reserved_bytes,120));
+      const before=await one("SELECT * FROM v2_shadow_shared_capacity");
+      await tick();
+      for(const c of copies.filter(c=>c.reservation_id==="K"))assert(await (await bucket(c)).head(c.physical_key));
+      assert.equal(await one("SELECT 1 FROM v2_shadow_retirement_decisions WHERE class='incident_superseded'"),null);
+      options.bindings.CARRACK_V2_SHADOW_REPAIR_ENABLED="true";
+      await mf.setOptions(options);
+      db=await mf.getD1Database("CONTROL_DB");
+      for(let i=0;i<8;i++){
+        await tick();
+        if(!await one("SELECT 1 FROM v2_shadow_occupancy WHERE reservation_id IN ('K','successor') AND released_at_ms IS NULL"))break;
+      }
+      const decisions=(await db.prepare("SELECT d.class,d.incident_id,l.reservation_id,o.attempt_id,o.released_at_ms FROM v2_shadow_retirement_decisions d JOIN v2_shadow_retirement_lookups l USING(lookup_id) JOIN v2_shadow_occupancy o ON o.attempt_id=d.attempt_id WHERE o.reservation_id='K'").all()).results;
+      assert.equal(decisions.length,6);
+      for(const d of decisions){
+        assert.equal(d.class,"incident_superseded");
+        assert.equal(d.incident_id,"loss-K");
+        assert.equal(d.reservation_id,"successor");
+        assert(d.released_at_ms>0);
+      }
+      for(const c of copies)assert.equal(await (await bucket(c)).head(c.physical_key),null);
+      await tick();
+      assert.equal((await one("SELECT reservation_id FROM v2_shadow_successor_capacity")).reservation_id,null);
+      const after=await one("SELECT * FROM v2_shadow_shared_capacity");
+      assert.equal(after.charged_bytes,before.charged_bytes-copies.reduce((n,c)=>n+c.reserved_bytes,0));
+      assert.equal(after.successor_bytes,0);
+      assert(after.protected_total_bytes<8*2**30);
+      console.log("Workerd retained K when disabled and verified all 12 exact R2 absences, incident lookup and protected slot replenishment");
+      return;
+    }
+    const id="precommit-repair";
+    await tick();
+    assert.equal((await one("SELECT reason FROM v2_shadow_abandonment_intents WHERE reservation_id='precommit-repair'"))?.reason,"reconciled_failure");
+    await db.prepare("INSERT INTO v2_shadow_abandonment_intents VALUES('competing-window','operator_abandonment',NULL,?,'local','Release synthetic pressure')").bind(Date.now()).run();
+    await tick();
+    assert.deepEqual(await one("SELECT state,terminal_reason FROM v2_shadow_generations WHERE reservation_id='precommit-repair'"),
+      {state:"abandoned",terminal_reason:"reconciled_failure"});
+    assert.equal((await one("SELECT replacement_reservation_id FROM v2_shadow_incident_resolutions WHERE incident_id='precommit-reconstruction-loss'"))?.replacement_reservation_id,id);
+    assert.equal((await one("SELECT open_incidents FROM v2_shadow_integrity_holds WHERE enrollment_id='enrollment-1'")).open_incidents,0);
+    assert.equal(await one("SELECT 1 FROM v2_shadow_open_holds WHERE kind='source'"),null);
+    assert.equal(await one("SELECT 1 FROM v2_shadow_replacement_capacity WHERE reservation_id='precommit-repair'"),null);
+    assert.equal(await one("SELECT 1 FROM v2_shadow_current_claims WHERE reservation_id='precommit-repair'"),null);
+    console.log("Workerd fenced capacity exhaustion, drained and resolved only the abandoned precommit reservation");
+  } finally {await mf.dispose();}
+}
+(mode==="init"?init():run()).catch(error=>{console.error(error);process.exitCode=1;});
+JS
+run_worker(){
+  if ! timeout -k 5s 120s node "$state/worker.cjs" "$root" "$state" "$1" >"$state/worker.log" 2>&1; then
+    tail -50 "$state/worker.log" >&2
+    return 1
+  fi
+  if [[ "$1" != init ]]; then
+    grep -F 'Workerd ' "$state/worker.log"
+    python3 - "$state/$loaded.sqlite" "${dbs[0]}" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as before, sqlite3.connect(sys.argv[2]) as after:
+    for table in ("dataset_retention_owners","automation_presets","automation_active_preset","task_specs"):
+        assert sorted(before.execute("SELECT * FROM "+table),key=repr)==sorted(after.execute("SELECT * FROM "+table),key=repr),table
+    assert after.execute("SELECT protected_total_bytes<=8589934592 FROM v2_shadow_shared_capacity").fetchone()==(1,)
+    assert after.execute("SELECT COUNT(*) FROM v2_shadow_retirement_decisions WHERE class='early'").fetchone()==(0,)
+PY
+  fi
+}
+run_worker init
+mapfile -t dbs < <(find "$state/persist/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+test "${#dbs[@]}" = 1
+load_case(){
+loaded="$1"
+python3 - "$state/$1.sqlite" "${dbs[0]}" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as src, sqlite3.connect(sys.argv[2]) as dest:
+    assert src.execute("PRAGMA quick_check").fetchone()==("ok",)
+    assert dest.execute("SELECT 1 FROM sqlite_master WHERE name IN ('probe_init','v2_shadow_heads')").fetchone()
+    src.backup(dest)
+    dest.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+PY
+}
+replan(){
+# Build the re-plan from the actual post-Cron DB. Exercise both negative
+# guards on a separate branch of that state with an otherwise valid successor.
+python3 - "$state" "${dbs[0]}" "$1" <<'PY'
+import ast, sqlite3, sys, time
+from pathlib import Path
+out=Path(sys.argv[1])
+path=Path("ops/check-v2-dual-run-sqlite").resolve()
+__file__=str(path)
+src=path.read_text()
+exec(src.split("def canary_fixture",1)[0])
+for node in ast.parse(src).body:
+    if isinstance(node,ast.FunctionDef):
+        exec(ast.get_source_segment(src,node))
+clock=[int(time.time()*1000)]
+capacity_samples=[]
+db=sqlite3.connect(":memory:")
+with sqlite3.connect(sys.argv[2]) as current:
+    current.backup(db)
+db.execute("PRAGMA foreign_keys=ON")
+missing=sys.argv[3]=="missing"
+rid="precommit-repair"
+seq=scalar("SELECT intake_seq FROM v2_shadow_window_members WHERE reservation_id=?",rid)
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",seq)==("pending",None)
+assert one("SELECT state,terminal_reason FROM v2_shadow_generations WHERE reservation_id=?",rid)==("abandoned","missing_source" if missing else "reconciled_failure")
+assert one("SELECT generation_seq,reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))==(1,"g1")
+steps=[]
+def insert(table,**values):
+    statement=f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})"
+    steps.append([statement,list(values.values())])
+    return db.execute(statement,tuple(values.values()))
+if missing:
+    pin=scalar("SELECT source_pin_sha256_hex FROM v2_shadow_windows WHERE reservation_id=?",rid)
+    held=scalar("SELECT hold_id FROM v2_shadow_open_holds WHERE kind='source' AND scope_digest_hex=?",pin)
+    # Synthetic re-verification of the same retained pin, before replanning.
+    insert("v2_shadow_hold_releases",hold_id=held,evidence_sha256_hex=h("reverified-"+pin),
+        released_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+db.execute("SAVEPOINT retry")
+reserve(1,"gap-free",{"D0":GIB-16448,"R0":16448},seq)
+(out/"retry.json").write_text(compact(steps))
+db.execute("ROLLBACK TO retry")
+# Prove we cannot manufacture early-mode acceptance with the abandoned
+# precommit incident. Supply a real committed and resolved successor.
+incident="post-abandon-loss"
+insert("v2_shadow_loss_incidents",incident_id=incident,enrollment_id=enrollment(1),affected_reservation_id="g1",
+    affected_proof_id="proof-g1",kind="committed_loss",lost_before_qualification=0,evidence_sha256_hex=h(incident),confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+reject(lambda:resolve_loss(incident,rid),"shadow loss resolution")
+insert("v2_shadow_repair_source_pins",pin_id="pin-"+incident,incident_id=incident,affected_reservation_id="g1",
+    source_manifest_sha256_hex=h("source-g1"),source_pin_sha256_hex=h("pin-"+incident),
+    logical_membership_root_sha256=h("members-g1"),namespace_root_sha256=h("namespace-g1"),
+    verification_sha256_hex=h("verify"),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+repair=(incident,"g1")
+sizes={"D0":32*MIB,"R0":MIB}
+reserve(1,"resolved",sizes,repair=repair)
+for ordinal in sizes: final_copy(1,"resolved",ordinal)
+commit("resolved",1,repair)
+qualify(1,marker_anchor(1,"resolved"),"post-abandon",["resolved"],repair[::-1])
+resolve_loss(incident,"resolved")
+reject(lambda:insert("v2_shadow_wave2_acceptances",enrollment_id=enrollment(1),successor_reservation_id="resolved",precommit_reservation_id=rid,
+       acceptance_sha256_hex=h("acceptance"),accepted_at_ms=now(),actor=ACTOR,audit_reason=AUDIT),"both accepted repair paths")
+assert not scalar("SELECT COUNT(*) FROM v2_shadow_wave2_acceptances")
+print("Abandonment cannot resolve committed loss or satisfy the Wave 2 acceptance guard")
+PY
+run_worker retry
+}
+for scenario in capacity missing; do
+  load_case "$scenario"
+  run_worker "$scenario"
+  replan "$scenario"
+done
+load_case early
+run_worker early
+load_case dead
+run_worker dead
+load_case incident
+run_worker incident

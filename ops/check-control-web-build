@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+client_root="$repo_root/apps/control-web/dist/client"
+index="$client_root/index.html"
+service_worker="$client_root/sw.js"
+manifest="$client_root/manifest.webmanifest"
+
+[[ -f $index && -f $service_worker && -f $manifest ]] || {
+  echo "control web build output is incomplete" >&2
+  exit 1
+}
+
+rg -a -q 'Bring data safely ashore\.' "$index" || {
+  echo "control web landing page was not prerendered" >&2
+  exit 1
+}
+
+if rg -a -q 'ControlPlaneShell-|OidcLoginForm-' "$index"; then
+  echo "authenticated control code leaked into the landing preload graph" >&2
+  exit 1
+fi
+
+if rg -q 'const VERSION = "carrack-dev";|const SHELL_ASSETS = \[\];' "$service_worker"; then
+  echo "control web service worker was not stamped" >&2
+  exit 1
+fi
+
+rg -q 'searchParams\.set\("__carrack_shell", VERSION\)' "$service_worker" || {
+  echo "control web service worker does not version its HTML shell request" >&2
+  exit 1
+}
+
+mapfile -t shell_assets < <(
+  sed -n 's/^const SHELL_ASSETS = \[\(.*\)\];$/\1/p' "$service_worker" |
+    tr ',' '\n' |
+    tr -d '"'
+)
+(( ${#shell_assets[@]} > 0 )) || {
+  echo "control web service worker has no emitted shell assets" >&2
+  exit 1
+}
+for asset in "${shell_assets[@]}"; do
+  [[ $asset == /assets/* && -f "$client_root$asset" ]] || {
+    echo "control web service worker references a missing asset: $asset" >&2
+    exit 1
+  }
+done
+
+jq -e '
+  .id == "/" and
+  .start_url == "/" and
+  .scope == "/" and
+  .display == "standalone" and
+  (.display_override | index("standalone") != null) and
+  .orientation == "any" and
+  ([.icons[].sizes] | index("192x192") != null) and
+  ([.icons[].sizes] | index("512x512") != null) and
+  ([.icons[] | select(.purpose == "maskable")] | length == 1)
+' "$manifest" >/dev/null || {
+  echo "control web manifest is not installable across the supported PWA surfaces" >&2
+  exit 1
+}
+
+echo "Carrack control web SSG and PWA build accepted"

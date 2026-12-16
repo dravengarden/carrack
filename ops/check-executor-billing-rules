@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+rules_directory=${1:-"$root/config/executor-billing"}
+
+for rule in "$rules_directory"/*.json; do
+    jq -e '
+      .schema == "carrack-executor-billing-rule/v1"
+      and (.provider_id | test("^[a-z0-9-]+$"))
+      and (.product_family | test("^[a-z0-9-]+$"))
+      and .currency == "USD"
+      and .meter.unit == "decimal-gb"
+      and (.meter.allowance_directions | length) > 0
+      and (.meter.overage_directions | length) > 0
+      and .allowance.carry_forward == false
+      and (.observation.observed_at | fromdateiso8601) > 0
+      and .observation.maximum_age_seconds > 0
+      and (.observation.sources | length) > 0
+      and ([.observation.sources[] | startswith("https://")] | all)
+    ' "$rule" >/dev/null
+done
+
+jq -e '
+  .provider_id == "aws-lightsail"
+  and .meter.allowance_directions == ["inbound", "outbound"]
+  and .meter.overage_directions == ["outbound"]
+  and .allowance.scope_dimensions == ["account", "region", "bundle_group", "billing_month"]
+  and .allowance.period == "utc-calendar-month"
+  and .allowance.instance_allocation == "instance-second-prorated"
+  and .overage.pricing_scope == "region"
+  and ([.overage.observed_region_microusd_per_decimal_gb[]] | all(. > 0))
+' "$rules_directory/aws-lightsail.json" >/dev/null
+
+jq -e '
+  .provider_id == "vultr"
+  and .meter.allowance_directions == ["outbound"]
+  and .meter.overage_directions == ["outbound"]
+  and .meter.excluded_directions == ["inbound"]
+  and .allowance.scope_dimensions == ["account", "billing_month"]
+  and .allowance.period == "utc-calendar-month"
+  and .allowance.account_free_gb == 2048
+  and .allowance.account_free_allocation == "period-start"
+  and .allowance.instance_allocation == "hourly-prorated"
+  and .allowance.billing_hours_per_month == 672
+  and .overage.microusd_per_decimal_gb == 10000
+  and .selected_plan.plan_id == "vc2-1c-1gb"
+  and .selected_plan.monthly_bandwidth_gb == 1024
+  and .selected_plan.monthly_cost_microusd == 5000000
+  and .selected_plan.hourly_cost_microusd == 7000
+' "$rules_directory/vultr-cloud-compute.json" >/dev/null

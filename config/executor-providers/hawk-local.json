@@ -1,0 +1,10 @@
+{
+  "schema": "carrack-executor-provider-registration/v1",
+  "provider_id": "hawk-local",
+  "adapter_kind": "operator-enrolled-local",
+  "adapter_schema": 1,
+  "lifecycle_capabilities": ["observe"],
+  "reservation_kinds": [],
+  "configuration_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "audit_reason": "Register operator-enrolled Hawk executors without granting cloud lifecycle authority"
+}

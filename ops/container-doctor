@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "Carrack's local Cloudflare Container build currently requires a Linux Docker engine." >&2
+  exit 1
+fi
+
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+expected_host="unix://${runtime_dir}/docker.sock"
+
+if [[ "${DOCKER_HOST:-}" != "${expected_host}" ]]; then
+  echo "DOCKER_HOST must select Carrack's rootless engine: ${expected_host}" >&2
+  exit 1
+fi
+
+socket_path="${DOCKER_HOST#unix://}"
+if [[ ! -S "${socket_path}" ]]; then
+  echo "Rootless Docker socket is unavailable: ${socket_path}" >&2
+  echo "Start the NixOS-managed user service with: systemctl --user start docker.service" >&2
+  exit 1
+fi
+
+security_options="$(docker info --format '{{json .SecurityOptions}}')"
+if ! jq -e 'any(.[]; contains("rootless"))' <<<"${security_options}" >/dev/null; then
+  echo "Refusing a Docker engine that does not report rootless security mode." >&2
+  exit 1
+fi
+
+server_version="$(docker info --format '{{.ServerVersion}}')"
+driver="$(docker info --format '{{.Driver}}')"
+printf 'Carrack container engine ready: rootless Docker %s, storage driver %s\n' \
+  "${server_version}" "${driver}"

@@ -1,0 +1,707 @@
+#!/usr/bin/env bash
+# Wave 1 and Wave 2 release acceptance. Disposable local SQLite, real Rust/Wasm
+# Workerd routes and Cron, and the CLI's real V4/CARRENC1 recovery path.
+# No deployment, production credentials, or provider network access.
+set -euo pipefail
+umask 077
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+state="$(mktemp -d "${TMPDIR:-/tmp}/carrack-v2-integrated.XXXXXX")"
+trap 'rm -rf -- "$state"' EXIT
+export PYTHONOPTIMIZE=0 CARGO_INCREMENTAL=0 WRANGLER_SEND_METRICS=false
+
+# Execute the shared complete migration/authority cases, not a second
+# implementation of their predicates or a schema shape-only assertion.
+ops/check-cf-data-plane-production-config
+ops/check-v2-dual-run-sqlite
+cargo test -p carrack-control-worker --locked -- \
+  cf_v2_meter_ingest cf_v2_rollout_budget cf_cost_perf_observability cf_data_plane_ops_routes \
+  cf_v2_early_retirement cf_v2_tuning_reconciler ai_tuning task_placement_repository
+cargo test -p carrack-backup-contract ai_tuning --locked
+cargo test -p carrack --locked -- tune:: v2_transfer_engine::
+cargo test -p carrack-control-worker shadow_routes_have_exact_disjoint_auth_authority --locked
+cargo test -p carrack-control-worker cf_v2_orchestrator --locked
+cargo test -p carrack wave1_ --locked
+cargo test -p carrack v2_discover --locked
+cargo test -p carrack v2_drill::shadow --locked
+cargo test -p carrack v2_billing --locked
+cargo test -p carrack-cf-data-plane protects_every_window_object --locked
+cargo test -p carrack-cf-data-plane protection_hard_holds --locked
+
+# Use the populated 0125 synthetic fixture plus the actual forward
+# migrations, before any shadow activation. The integration exercises the
+# *HTTP* compiler, approval, activation, baseline, capability, and pause
+# against that exact database. Only the synthetic fixture clock is changed.
+python3 - "$state" <<'PYFIXTURE'
+import base64
+import json
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+out = Path(sys.argv[1])
+fixture = Path("ops/check-v2-dual-run-sqlite").resolve()
+source = fixture.read_text().split("# A live canary reservation gives us legitimate", 1)[0]
+source = source.replace(
+    'source = (ROOT / "ops/check-v2-phase1-canary-sqlite").read_text()',
+    'source = (ROOT / "ops/check-v2-phase1-canary-sqlite").read_text()\n'
+    '    source = source.replace("else 1_800_000_000_000", "else int(time.time()*1000)-3_000_000")',
+)
+ns = {"__file__": str(fixture), "__name__": "shadow_integrated_fixture"}
+exec(compile(source, str(fixture), "exec"), ns)
+exec("""
+live = canary_fixture(False)
+db, clock = live["db"], live["CLOCK"]
+clock[0] = int(__import__("time").time()*1000)-5000
+seed_v1()
+for j in range(20):
+    batch(1,f"baseline-{j}",[f"old-{j:02}-{i:03}" for i in range(256)],True)
+batch(1,"inflight",["a-late-1"],False)
+batch(2,"second-inflight",["a-late-2"],False)
+upgrade()
+""", ns)
+db, insert, now, h, compact = (ns[k] for k in ("db", "insert", "now", "h", "compact"))
+# Separate sink inventory is an existing, authorized observer input in this
+# isolated fixture. No encryption or credential rows are read or exported.
+def signer():
+    private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+    public = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=private)
+    return base64.b64encode(public[-32:]).decode()
+
+created = []
+specs = []
+audits = []
+for n in (1, 2):
+    ds, en, sink = ns["shadow_id"](n), ns["enrollment"](n), f"gdrive-shadow-{n}"
+    identity = dict(dataset_id=ds, archive_id=ds, physical_root_slug=ds)
+    src = ns["source_id"](n)
+    source_identity = dict(identity=dict(dataset_id=src, archive_id=src, physical_root_slug=src),
+                           stream_id=ns["stream"](n), replayability="unreplayable_realtime")
+    tags = compact(dict(cf_provider_kind="google_drive", cf_drive_id=f"drive-{n}",
+                        cf_root_folder_id=f"root-{n}", cf_object_prefix=f"carrack-v2-shadow-{n}-",
+                        cf_policy_allows_lookup_verify="true", cf_lookup_verify_datasets=ds,
+                        cf_upload_grant_id=f"grant-{n}", cf_verifier_pubkey_hex=ns["live"]["issuer"],
+                        cf_account_max_concurrent_shards="1"))
+    insert("v2_archive_sink_inventory", sink_id=sink, observed_by_executor_id="hawk",
+           observed_by_executor_generation=1, account_id=f"account-{n}",
+           physical_destination_key=f"gdrive:shadow:{n}", endpoint_generation=f"endpoint-{n}",
+           capability_revision=h(sink), authority_class="authoritative_backup", transport_class="cloud_api",
+           failure_domain=f"google-fixture-{n}", is_non_deletable_or_local=0, uses_managed_third_party_issuer=0,
+           carrenc1_supported=1, max_encoded_pack_bytes=1<<30, status="observed", tags_json=tags,
+           observed_at_ms=now(), observation_ttl_ms=86400000, updated_at_ms=now())
+    db.execute("UPDATE v2_archive_sink_inventory SET status='active',activated_by=?,activated_at_ms=? WHERE sink_id=?",
+               ("local-fixture", now(), sink))
+    insert("credential_health", grant_id=f"grant-{n}", sink_id=sink, observed_by_executor_id="hawk",
+           observed_by_executor_generation=1, grant_revision=1, account_id=f"account-{n}",
+           endpoint_generation=f"endpoint-{n}", auth_state="healthy", last_probe_ok_at_ms=now(),
+           observer_seen_at_ms=now(), probe_max_age_ms=86400000, grant_count_on_client=1, volume_uuid_matched=1,
+           last_observation_request_id=h("probe-"+sink), updated_at_ms=now())
+    key_id = f"{n:016x}"
+    key_ids = compact([key_id])
+    issuer = ns["live"]["issuer"]
+    # Seed attested metadata and verified escrow for the isolated headroom gate.
+    insert("crypto_attested_archive_keys", archive_id=ds, key_id=key_id, status="active", created_at_ms=now(),
+           attested_at_ms=now(), key_origin="crypto_worker_generated", issuer_pubkey_hex=issuer,
+           attestation_signature_hex="ab"*64)
+    insert("recovery_verification_receipts", receipt_id=f"escrow-{n}", receipt_kind="key_backup_verified_receipt",
+           archive_id=ds, key_id_set_digest_hex=h("keyset-"+ds), key_ids_json=key_ids, export_bundle_sha256=h("export-"+ds),
+           offline_copy_count=2, offline_failure_domains_json=compact(["offline-a","offline-b"]),
+           verified_by="local-fixture", audit_reason="Synthetic headroom escrow fixture", verified_at_ms=now())
+    audits.append(dict(audit_id=f"keyring-{n}", enrollment_id=en, key_backup_receipt_id=f"escrow-{n}",
+                       key_id_set_digest_hex=h("keyset-"+ds), key_ids_json=key_ids, export_sha256_hex=h("export-"+ds),
+                       issuer_pubkey_hex=issuer, anchor_sha256_hex=h("key-anchor-"+ds), status="clean",
+                       actor="local-fixture", audit_reason="Synthetic headroom escrow fixture"))
+    created.append(dict(enrollment_id=en, identity=identity, source=source_identity, max_baseline_pairs=65536,
+                        custody_domain_a="offline-a", custody_domain_b="offline-b",
+                        custody_signer_a=signer(), custody_signer_b=signer(),
+                        campaign=dict(campaign_id="fixture-campaign", start_at_ms=now()-3600000,
+                                      end_at_ms=now()+86400000, baseline_sha256_hex=h("local-baseline"),
+                                      subcap_nano_usd=350000000, approval_sha256_hex=h(en)),
+                        audit_reason="Synthetic isolated Wave 1 enrollment"))
+    specs.append(dict(schema="carrack-shadow-dataset-policy/v1", mode="shadow_only",
+        identity=identity, source=source_identity, sink_id=sink, layout_spec_ref="hyperliquid-realtime/v1",
+        packing=dict(pack_format="carrpkv2_member_codecs_v4", member_zstd_level=3, extent_bytes=512<<20,
+                     compaction_enabled=True,
+                     ingest_flush=dict(max_flush_age_ms=300000, target_ingest_bytes=64<<20, max_members=4096),
+                     compaction_target=dict(min_pack_bytes=256<<20, target_pack_bytes=512<<20,
+                                            max_encoded_pack_bytes=1<<30, max_flush_age_ms=43200000, max_members=65536)),
+        encryption_mode="carrenc1_required", max_generation_objects=24, max_generation_stored_bytes=2<<30,
+        scheduling=dict(topology_legs=[], executor_pool_id="hawk-pool", priority_class="critical_realtime",
+                        quota_share=dict(weight=500, max_daily_file_creates=200)),
+        retention=dict(safety_delay_ms=86400000, warm_cache_ttl_ms=86400000, max_staging_bytes=8<<30,
+                       archive_lifecycle=dict(mode="permanent"), deletion_protection=False),
+        scrub=dict(inventory_cadence_days=7, full_scrub_cycle_days=30),
+        slo_cost=dict(freshness_alert_tier="l3_page",
+                      freshness_slo=dict(max_ingest_lag_ms=600000, max_backup_rpo_lag_ms=3600000, max_consumer_lag_ms=7200000),
+                      cost_guardrails=dict(monthly_staging_budget_cents=5000, monthly_transfer_budget_cents=2000,
+                                           over_budget_action="alert_only")),
+        tunable_bounds=None))
+insert("automation_runs", run_id="fixture-v1-telemetry", preset_id="fixture-v1", preset_revision=1,
+       schedule_id="fixture-v1", program_kind="telemetry.reconcile", trigger_kind="manual", cursor_due_at_ms=now(),
+       state="succeeded", started_at_ms=now(), completed_at_ms=now(), created_at_ms=now())
+insert("telemetry_reconciliation_runs", run_id="fixture-v1-telemetry", active_pool_count=0, receipt_count=0,
+       receipt_bytes=0, imported_count=0, imported_bytes=0, pending_count=0, pending_bytes=0, reconciled_at_ms=now())
+db.commit()
+with sqlite3.connect(out/"populated.sqlite") as dest:
+    db.backup(dest)
+# Take the exact accepted pair receipt values from the existing fixture
+# writer on this disposable copy, not a reconstructed timestamp boundary.
+receipts = []
+for task in ("inflight", "second-inflight"):
+    ns["accept_batch"](task)
+    receipt = ns["record"]("task_materialization_receipts", "task_id=?", (task,))
+    receipts.append(receipt)
+config = Path("apps/control-worker/wrangler.rust.jsonc").read_text()
+vars = json.loads(re.sub(r",\s*}", "}", re.search(r'"vars"\s*:\s*(\{[^{}]*\})', config).group(1)))
+(out/"fixture.json").write_text(compact(dict(enrollments=created, specs=specs, receipts=receipts, conflict=ns["conflicting_attempt"]("baseline-2"), audits=audits, vars=vars)))
+PYFIXTURE
+
+# The same compiled production Rust entrypoints are exercised inside local
+# Workerd. The tiny JS wrapper provides a deterministic scheduled-event test
+# ingress only; no alternate authority, SQL or data-plane implementation.
+(cd apps/control-worker && worker-build --release --out-dir "$state/worker-code")
+cat >"$state/acceptance.cjs" <<'JS'
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+const [root, state, mode] = process.argv.slice(2);
+const { Miniflare, Response } = require(require.resolve("miniflare", {
+  paths: [require("node:fs").realpathSync(path.join(root, "apps/control-worker/node_modules/wrangler"))]
+}));
+const token = "synthetic-integrated-operator-0123456789abcdef";
+const approval = "synthetic-integrated-approval-0123456789abcdef";
+const digest = data => createHash("sha256").update(data).digest("hex");
+const api = "/api/v1/v2-cf-data-plane";
+const persist = path.join(state, mode.startsWith("weekly") ? "weekly-persist" : "persist");
+const code = path.join(state, "worker-code");
+const dbid = "v2-integrated-local-only";
+const read = (file) => fs.readFile(path.join(state, file), "utf8").then(JSON.parse);
+const reason = "Exact synthetic local dual-run acceptance";
+
+async function init() {
+  const mf = new Miniflare({
+    modules: true, script: "export default { fetch() { return new Response(null); } }",
+    defaultPersistRoot: persist, d1Databases: { CONTROL_DB: dbid }
+  });
+  try {
+    await (await mf.getD1Database("CONTROL_DB")).exec("CREATE TABLE probe_init(id INTEGER)");
+  } finally { await mf.dispose(); }
+}
+
+async function run() {
+  const fixture = await read("fixture.json");
+  const options = {
+    name: "v2-integrated-local",
+    compatibilityDate: "2026-07-23",
+    modulesRoot: code,
+    modules: [
+      { type: "ESModule", path: path.join(code, "acceptance.mjs"), contents: `
+        import Control from "./index.js";
+        export * from "./index.js";
+        export default class extends Control {
+          async fetch(request) {
+            if (new URL(request.url).pathname === "/__scheduled") {
+              await this.scheduled({ cron: "* * * * *", scheduledTime: Date.now(), noRetry() {} });
+              return new Response("Ran local scheduled event");
+            }
+            return super.fetch(request);
+          }
+        }
+      ` },
+      { type: "ESModule", path: path.join(code, "index.js") },
+      { type: "CompiledWasm", path: path.join(code, "index_bg.wasm") }
+    ],
+    defaultPersistRoot: persist,
+    d1Databases: { CONTROL_DB: dbid },
+    r2Buckets: {
+      CATALOG_R2_APAC:"local-catalog-apac", CATALOG_R2_ENAM:"local-catalog-enam",
+      SEGMENT_STREAM_R2_APAC:"local-segments-apac", SEGMENT_STREAM_R2_FIXTURE:"local-segments-fixture",
+      V2_STAGING_R2:"carrack-v2-staging-apac-tokyo", V2_CIPHERTEXT_R2:"carrack-v2-ciphertext-apac-tokyo"
+    },
+    durableObjects: { AGENT_SOCKET:{className:"AgentSocket",useSQLite:true},
+      BROWSER_STATE_STREAM:{className:"BrowserStateStream",useSQLite:true} },
+    bindings: { ...fixture.vars, CONTROL_API_TOKEN:token, DATASET_POLICY_APPROVAL_TOKEN:approval,
+      CARRACK_V2_CANARY_DATASET_ID:"canary-v2-google-001",
+      CARRACK_V2_STAGING_R2_BUCKET_NAME:"carrack-v2-staging-apac-tokyo",
+      CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME:"carrack-v2-ciphertext-apac-tokyo" },
+    outboundService: async () => {
+      throw new Error("Unexpected external connection in local dual-run gate");
+    }
+  };
+  const mf = new Miniflare(options);
+  let db;
+  const headroomScope = digest("local account-wide allowance scope");
+  async function reload(admission, retirement = false, scope = headroomScope) {
+    options.bindings.CARRACK_V2_SHADOW_ADMISSION_ENABLED = admission ? "true" : "false";
+    options.bindings.CARRACK_V2_SHADOW_RETIREMENT_ENABLED = retirement ? "true" : "false";
+    options.bindings.CARRACK_V2_SHADOW_HEADROOM_ACCOUNT_SCOPE_SHA256 = scope;
+    await mf.setOptions(options);
+    db = await mf.getD1Database("CONTROL_DB");
+  }
+  async function query(sql, ...args) {
+    return (await db.prepare(sql).bind(...args).all()).results;
+  }
+  async function call(route, body, key, expected=200, auth=token) {
+    const headers = {"authorization":`Bearer ${auth}`};
+    const opts = {headers};
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      if (key) headers["idempotency-key"] = key;
+      opts.method = "POST";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await mf.dispatchFetch(`http://local${api}/${route}`, opts);
+    const text = await res.text();
+    assert.equal(res.status, expected, `${route}: ${text}`);
+    return JSON.parse(text);
+  }
+  const count = async (table) => (await query(`SELECT count(*) AS n FROM ${table}`))[0].n;
+  async function v1() {
+    const tables = ["dataset_retention_owners","automation_presets","automation_active_preset","task_specs"];
+    const result = {segment_stream_receipts:[]};
+    let cursor = ["",""];
+    let receipts = 0;
+    for (;;) {
+      const rows = await query("SELECT * FROM segment_stream_receipts WHERE (stream_id,receipt_key)>(?,?) ORDER BY stream_id,receipt_key LIMIT 256",...cursor);
+      result.segment_stream_receipts.push(digest(JSON.stringify(rows)));
+      receipts += rows.length;
+      if (rows.length<256) break;
+      cursor = [rows.at(-1).stream_id,rows.at(-1).receipt_key];
+    }
+    assert.equal(receipts,5122);
+    for (const table of tables) {
+      result[table] = await query(`SELECT * FROM ${table} ORDER BY 1`);
+      assert(result[table].length > 0, `empty legacy fixture: ${table}`);
+    }
+    return result;
+  }
+  async function tick() {
+    const res = await mf.dispatchFetch("http://local/__scheduled");
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "Ran local scheduled event");
+  }
+  async function weeklyTrial() {
+    const {pin,target,meters,start,end,useful} = await read("weekly.json");
+    const en = target.enrollment_id;
+    const legacy = async () => Promise.all(["tier1_tuning_scopes","tier1_tuning_freeze_state",
+      "dataset_tunable_configs","dataset_active_policies"].map(t=>query(`SELECT * FROM ${t} ORDER BY 1,2`)));
+    const original = await legacy();
+    const status = "shadow-tuning:status";
+    await call(status,target,null,404);
+    const tuner="synthetic-shadow-tuner-0123456789abcdef";
+    options.bindings.TUNER_API_TOKEN=tuner;
+    options.bindings.CARRACK_V2_SHADOW_TUNING_ENABLED="true";
+    options.bindings.CARRACK_V2_SHADOW_METER_SCOPES=JSON.stringify([pin]);
+    await reload(false);
+    await call(status,undefined,null,405);
+    await call(status,target,null,409); // Worker switch alone cannot enroll a scope.
+    // Only this disposable catalog receives the synthetic enrollment approval.
+    await db.prepare(`UPDATE v2_shadow_capabilities SET wave=2,tuning_enabled=1,
+      revision=revision+1,updated_at_ms=?,actor='local-fixture',audit_reason=?
+      WHERE enrollment_id=? AND activation_seq=1`).bind(Date.now(),reason,en).run();
+    options.bindings.CARRACK_V2_SHADOW_METER_SCOPES=JSON.stringify([pin,pin]);
+    await reload(false);
+    await call(status,target,null,409);
+    options.bindings.CARRACK_V2_SHADOW_METER_SCOPES=JSON.stringify([pin]);
+    await reload(false);
+    const switches=await call("shadow-retirement/status");
+    assert.equal(switches.tuning_enabled,true);
+    assert.equal(switches.repair_enabled,false);
+    assert.equal(switches.early_retirement_enabled,false);
+    assert.equal(switches.shadow_drained,false);
+    await call(status,{...target,allowed_envelope_digest_hex:digest("wrong")},null,409);
+    await call(status,{...target,scope_id:"gdrive-canary"},null,409);
+    const initial = await call(status,target,null,200,tuner);
+    assert.equal(initial.frozen,true);
+    assert.equal(initial.config_revision,0);
+    const unfreeze={target,expected_freeze_epoch:0,reason};
+    await call("shadow-tuning:unfreeze",unfreeze,null,401,tuner);
+    await call(status,target,null,401,approval);
+    assert.equal((await call("shadow-tuning:unfreeze",unfreeze)).freeze_epoch,1);
+    await call("shadow-tuning:unfreeze",unfreeze,null,409);
+    const candidate={target,expected_revision:0,expected_freeze_epoch:1,operation_id:"local-trial",
+      reason,patch:{retry_backoff_base_ms:4000}};
+    await call("shadow-tuning:preview",{...candidate,patch:{gdrive_resumable_chunk_bytes:1}},null,400);
+    await call("shadow-tuning:apply",candidate,null,409); // No weekly evidence yet.
+    const map = value=>Object.fromEntries(meters.map(k=>[k,value]));
+    const sample={schema:"carrack-v2-shadow-billing-sample/v1",scope:pin.scope,period:"weekly",
+      window_start_ms:start,window_end_ms:end,observed_at_ms:Date.now(),meters:map(5),
+      availability:map("known"),lane_meters:{stage:map(1),marker:map(1),repair:map(1),
+        abandoned_retry:map(1),ordinary_and_coordination:map(1)},
+      traffic:{stage_bytes:100,marker_bytes:20,repair_bytes:30,abandoned_retry_bytes:40,
+        http_429_count:0,total_sink_requests:100}};
+    const input={sample_sha256_hex:digest(JSON.stringify(sample)),sample};
+    const ingest="shadow-meter-observations";
+    const receipt=await call(ingest,input,"weekly-observation");
+    assert.equal(receipt.complete,1);
+    assert.deepEqual(await call(ingest,input,"weekly-observation"),receipt);
+    assert.deepEqual(await query(`SELECT useful_verified_encoded_bytes AS useful,stage_bytes,marker_bytes,
+      repair_bytes,abandoned_retry_bytes FROM v2_shadow_cost_rollups WHERE enrollment_id=?`,en),
+      [{useful,stage_bytes:100,marker_bytes:20,repair_bytes:30,abandoned_retry_bytes:40}]);
+    await call("shadow-tuning:preview",candidate,null,200,tuner);
+    const applied=await call("shadow-tuning:apply",candidate);
+    assert.equal(applied.rollup_id,receipt.rollup_id);
+    assert.deepEqual(await call("shadow-tuning:apply",candidate),applied);
+    const trial=await call(status,target);
+    assert.notEqual(trial.active_digest_hex,trial.lkg_digest_hex);
+    await call("shadow-tuning:freeze",{...unfreeze,expected_freeze_epoch:1});
+    const frozen=await call("shadow-retirement/status");
+    assert.equal(frozen.tuning_frozen,1);
+    assert.equal(frozen.tuning_trials,1);
+    const change={target,expected_revision:1,expected_freeze_epoch:2,reason,operation_id:"local-promote"};
+    await call("shadow-tuning:promote",change,null,409);
+    await call("shadow-tuning:rollback",{...change,expected_revision:0},null,409);
+    await db.prepare("INSERT INTO v2_shadow_holds VALUES(?,?,'integrity',?,?,'local-fixture',?)")
+      .bind("shadow-lane-"+digest("weekly hold"),en,digest("weekly scope"),Date.now(),reason).run();
+    // A closed, zero-volume day still charges actuals. Ordinary admission
+    // must stop without suppressing V1 retention or integrity rollback.
+    assert.equal((await query("SELECT * FROM v2_shadow_budget_open WHERE enrollment_id=?",en)).length,1);
+    const daily={...sample,period:"daily",window_start_ms:end-86400000,observed_at_ms:Date.now(),
+      meters:{...sample.meters,r2_class_a_ops:1000000},lane_meters:null};
+    const charged=await call(ingest,{sample:daily,sample_sha256_hex:digest(JSON.stringify(daily))},"weekly-daily-charge");
+    assert.equal(charged.complete,0);
+    assert.equal((await query("SELECT * FROM v2_shadow_budget_open WHERE enrollment_id=?",en)).length,0);
+    const started=Date.now();
+    await tick();
+    const [order]=await query(`SELECT last_completed_at_ms AS v1,created_at_ms AS rollback
+      FROM task_raw_retention_worker CROSS JOIN v2_shadow_tuning_audit_events WHERE action='rollback'`);
+    assert(order,"scheduled rollback must restore LKG while frozen under budget and integrity holds");
+    assert(order.v1>=started && order.v1<=order.rollback);
+    const safe=await call(status,target);
+    assert.equal(safe.frozen,true);
+    assert.equal(safe.config_revision,2);
+    assert.equal((await call("shadow-retirement/status")).tuning_trials,0);
+    assert.equal(safe.active_digest_hex,initial.lkg_digest_hex);
+    assert.deepEqual(await query("SELECT action,actor FROM v2_shadow_tuning_audit_events ORDER BY expected_config_revision"),
+      [{action:"apply",actor:"control-api-token"},{action:"rollback",actor:"shadow-tuning-reconciler"}]);
+    assert.deepEqual(await legacy(),original);
+    console.log("Workerd B4/B5 attribution, isolated dedicated sink, freeze and scheduled LKG rollback accepted");
+  }
+  try {
+    db = await mf.getD1Database("CONTROL_DB");
+    if (mode==="weekly") {
+      await weeklyTrial();
+      return;
+    }
+    const original = await v1();
+    const status = await call("shadow-retirement/status");
+    assert.equal(status.admission_enabled, false);
+    assert.equal(status.enabled_scopes, 0);
+    assert.equal(status.enabled_capabilities, 0);
+    assert.equal(status.shadow_drained, true);
+    assert.equal(status.shadow_retirement_rollback_safe, true);
+    assert.equal(await count("v2_shadow_enrollments"), 0);
+    assert.equal((await call("rollout-budget")).campaign_headroom_known,true);
+    const headroomRoute = "shadow-headroom-observations";
+    const initial = Date.now();
+    const headroom = {
+      campaign_id:fixture.enrollments[0].campaign.campaign_id,
+      account_scope_sha256_hex:headroomScope, observed_at_ms:initial, expires_at_ms:initial+600000,
+      account_wide:true,
+      remaining:Object.fromEntries([
+        "r2_class_a_ops","r2_class_b_ops","r2_standard_daily_peak_byte_days","worker_cpu_ms","worker_requests",
+        "do_requests","do_duration_gb_ms","d1_rows_read","d1_rows_written","d1_storage_byte_months",
+        "do_rows_read","do_rows_written","do_storage_byte_months","log_ingested_bytes","log_retained_byte_days",
+        "queue_ops","r2_egress_bytes"
+      ].map(meter=>[meter,1000]))
+    };
+    const key = "integrated-headroom-known";
+    await call(headroomRoute,headroom,key,401,approval);
+    await call(headroomRoute,headroom,key,409);
+    await reload(false,false,"malformed");
+    await call(headroomRoute,headroom,key,409);
+    await reload(false);
+    await call(headroomRoute,headroom,key,409); // Campaign does not exist yet.
+    assert.equal(await count("v2_shadow_headroom_observations"),0);
+    const activate = [];
+    for (const [index, enrollment] of fixture.enrollments.entries()) {
+      const n = index+1;
+      const createKey = `integrated-enrollment-${n}`;
+      const created = await call("shadow-enrollments:create",enrollment,createKey);
+      assert.deepEqual(await call("shadow-enrollments:create",enrollment,createKey),created);
+      await call("shadow-enrollments:create",{...enrollment,audit_reason:reason},createKey,409);
+      const previewBody = {enrollment_id:enrollment.enrollment_id,spec:fixture.specs[index]};
+      const preview = await call("shadow-enrollments:preview",previewBody);
+      assert.equal(preview.preview.expected_activation_seq,0);
+      const approvalBody = {...previewBody, preview_digest_hex:preview.preview_digest_hex,
+        approval_id:`local-approval-${n}`, expires_at_ms:Date.now()+3600000, audit_reason:reason};
+      await call("shadow-enrollments:approve",approvalBody,`integrated-approval-${n}`,401);
+      await call("shadow-enrollments:approve",approvalBody,`integrated-approval-${n}`,200,approval);
+      const request = {...previewBody, operation_id:`integrated-activation-${n}`,
+        approval_id:approvalBody.approval_id, preview_digest_hex:preview.preview_digest_hex,
+        expected_activation_seq:0,expected_policy_revision:0,audit_reason:reason};
+      await call("shadow-enrollments:activate",request,request.operation_id,409);
+      activate.push(request);
+    }
+    assert.equal(await count("v2_shadow_policy_activations"),0);
+    const heldCanary = await call("rollout-budget");
+    assert.equal(heldCanary.campaign_headroom_known,false);
+    assert.equal(heldCanary.admission,"held");
+    assert.deepEqual(await v1(),original);
+    await reload(true);
+    for (const [index, request] of activate.entries()) {
+      const n = index+1;
+      const activation = await call("shadow-enrollments:activate",request,request.operation_id);
+      assert.deepEqual(await call("shadow-enrollments:activate",request,request.operation_id),activation);
+      await call("shadow-enrollments:activate",{...request,audit_reason:"Changed immutable activation request"},request.operation_id,409);
+      const en = request.enrollment_id;
+      const beforeSeal = await call(`shadow-enrollments/${en}/status`);
+      assert.equal(beforeSeal.max_baseline_pairs,65536);
+      assert.equal(beforeSeal.captured_pair_count,index===0?null:0);
+      assert.equal(beforeSeal.sealed_at_ms,null);
+      await call("shadow-capabilities:update",{enrollment_id:en,activation_seq:1,expected_revision:0,
+        admission_enabled:true,audit_reason:reason},`integrated-capability-${n}`);
+      let after = 0;
+      for (let step=1; step<=41; step++) {
+        const body = {enrollment_id:en,after_ordinal:after,audit_reason:reason};
+        const key = `integrated-baseline-${n}-${step}`;
+        const result = await call("shadow-baseline:seal",body,key);
+        if (step===1) assert.deepEqual(await call("shadow-baseline:seal",body,key),result);
+        assert(result.after_ordinal>=after && result.after_ordinal<=after+256);
+        after=result.after_ordinal;
+        if (result.sealed) break;
+      }
+      assert.equal(after,index===0?5120:0);
+      const sealed = await call(`shadow-enrollments/${en}/status`);
+      assert(sealed.sealed_at_ms>0);
+      assert.equal(sealed.captured_pair_count,after);
+      assert.match(sealed.ordered_root_sha256_hex,/^[0-9a-f]{64}$/);
+      assert.equal(sealed.wave,1);
+      assert.equal(sealed.head_generation_seq,0);
+    }
+    assert.deepEqual(await v1(),original);
+    assert.equal(await count("v2_shadow_baseline_members"),5120);
+    assert.equal(await count("v2_shadow_baseline_pages"),20);
+    assert.equal(await count("v2_shadow_intake"),0);
+    // The materializer accepts the in-flight pair *after* activation,
+    // deliberately with an older acceptance time. No receipt is changed.
+    for (const receipt of fixture.receipts) {
+      const fields=Object.keys(receipt);
+      await db.batch([
+        db.prepare(`INSERT INTO task_materialization_receipts(${fields.join(",")}) VALUES(${fields.map(()=>"?").join(",")})`).bind(...Object.values(receipt)),
+        db.prepare("UPDATE materialization_obligations SET state='accepted',accepted_at_ms=? WHERE task_id=?").bind(receipt.accepted_at_ms,receipt.task_id),
+        db.prepare("UPDATE tasks SET state='verified' WHERE task_id=?").bind(receipt.task_id)
+      ]);
+    }
+    await tick();
+    const intake = await query("SELECT enrollment_id,receipt_key,intake_seq FROM v2_shadow_intake ORDER BY intake_seq");
+    assert.deepEqual(intake.map(r=>r.receipt_key).sort(),["a-late-1","a-late-2"]);
+    assert(intake[0].intake_seq<intake[1].intake_seq);
+    // Actually run the next finite scan cycle, respecting the live due
+    // cursor rather than altering a production scheduling predicate.
+    async function nextIntakeTick() {
+      const due = await query("SELECT max(next_due_at_ms) AS due FROM v2_shadow_due_cursors WHERE lane='intake'");
+      const wait = Math.max(0,due[0].due-Date.now()+250);
+      assert(wait<=65000);
+      await new Promise(resolve=>setTimeout(resolve,wait));
+      await tick();
+    }
+    await nextIntakeTick();
+    assert.deepEqual(await query("SELECT enrollment_id,receipt_key,intake_seq FROM v2_shadow_intake ORDER BY intake_seq"),intake);
+    const scans=await query("SELECT scan_cycle,keyset_cursor FROM v2_shadow_due_cursors WHERE lane='intake' ORDER BY enrollment_id");
+    assert.equal(scans[0].scan_cycle,0);
+    assert.equal(scans[0].keyset_cursor,"old-01-254");
+    assert(scans[1].scan_cycle>=2);
+    assert.deepEqual(await v1(),original);
+
+    for (const audit of fixture.audits) {
+      const row = {...audit, observed_at_ms:initial, recorded_at_ms:Date.now()-1000};
+      const fields = Object.keys(row);
+      await db.prepare(`INSERT INTO v2_shadow_keyring_audits(${fields.join(",")}) VALUES(${fields.map(()=>"?").join(",")})`)
+        .bind(...Object.values(row)).run();
+    }
+    async function assertHeadroom(open) {
+      const canary = await call("rollout-budget");
+      assert.equal(canary.campaign_headroom_known,open);
+      assert.equal(canary.admission,open?"open":"held",JSON.stringify(canary));
+      assert.equal(await count("v2_shadow_discretionary_health"),open?2:0);
+    }
+    await assertHeadroom(false);
+    await call(headroomRoute,{...headroom,account_scope_sha256_hex:digest("wrong account")},key,409);
+    await call(headroomRoute,{...headroom,campaign_id:"other-campaign"},key,409);
+    await call(headroomRoute,{...headroom,unexpected:true},key,400);
+    const receipt = await call(headroomRoute,headroom,key);
+    assert.equal(receipt.status,"known");
+    assert.equal(receipt.campaign_id,headroom.campaign_id);
+    assert.deepEqual(Object.keys(receipt).sort(),["campaign_id","expires_at_ms","observed_at_ms","sample_sha256_hex","status"]);
+    assert.deepEqual(await call(headroomRoute,headroom,key),receipt);
+    assert.deepEqual(await call(headroomRoute,headroom,"integrated-headroom-duplicate"),receipt);
+    assert.equal(await count("v2_shadow_headroom_observations"),1);
+    await call(headroomRoute,{...headroom,account_wide:false},key,409);
+    await assertHeadroom(true);
+
+    const expired = {...headroom,observed_at_ms:Date.now()-2000,expires_at_ms:Date.now()-1000};
+    assert.equal((await call(headroomRoute,expired,"integrated-headroom-expired")).status,"known");
+    await assertHeadroom(false);
+    const renewed = {...headroom,observed_at_ms:Date.now()-1000,expires_at_ms:Date.now()+600000};
+    await call(headroomRoute,renewed,"integrated-headroom-renewed");
+    await assertHeadroom(true);
+    const unknown = {...renewed,remaining:{}};
+    assert.equal((await call(headroomRoute,unknown,"integrated-headroom-unknown")).status,"unknown");
+    await assertHeadroom(false);
+    assert.deepEqual(await call(headroomRoute,headroom,key),receipt);
+    await assertHeadroom(false);
+
+    // An independently observed orchestration-owned hold is released
+    // only under exact scope/evidence/actor; replay is durable.
+    const en="enrollment-1", scope=digest("held member boundary"), hid="shadow-lane-"+digest("integrity lane");
+    await db.prepare("INSERT INTO v2_shadow_holds VALUES(?,?,'integrity',?,?,'local-fixture',?)").bind(hid,en,scope,Date.now()-1000,reason).run();
+    const release={enrollment_id:en,hold_id:hid,scope_digest_hex:scope,
+      evidence_sha256_hex:digest("independently verified recovery"),
+      actor:"control-api-token",audit_reason:reason};
+    await call("shadow-orchestration-holds:release",{...release,actor:"other-principal"},"integrated-release-0001",400);
+    await call("shadow-orchestration-holds:release",{...release,scope_digest_hex:digest("other scope")},"integrated-release-0001",409);
+    const accepted = await call("shadow-orchestration-holds:release",release,"integrated-release-0001");
+    assert.deepEqual(await call("shadow-orchestration-holds:release",release,"integrated-release-0001"),accepted);
+    await call("shadow-orchestration-holds:release",{...release,evidence_sha256_hex:digest("changed evidence")},"integrated-release-0001",409);
+    assert.equal((await query("SELECT count(*) AS n FROM audit_events WHERE action='shadow_orchestration_hold_released'"))[0].n,1);
+
+    // Present a different accepted attempt on the next baseline page.
+    // Cron must commit its hold even though the intake operation fails.
+    const drift = Object.entries(fixture.conflict).map(([table,row])=>{
+      const fields=Object.keys(row);
+      return db.prepare(`INSERT INTO ${table}(${fields.join(",")}) VALUES(${fields.map(()=>"?").join(",")})`).bind(...Object.values(row));
+    });
+    await db.batch([...drift,db.prepare("UPDATE tasks SET attempt_count=2 WHERE task_id='baseline-2'")]);
+    await nextIntakeTick();
+    const holds = await query("SELECT hold_id,enrollment_id,scope_digest_hex FROM v2_shadow_open_pair_holds");
+    assert.equal(holds.length,1);
+    assert.equal(holds[0].enrollment_id,en);
+    assert.equal(holds[0].hold_id,`pair-conflict:${en}:${holds[0].scope_digest_hex}:0`);
+    assert.equal((await query("SELECT keyset_cursor FROM v2_shadow_due_cursors WHERE lane='intake' AND enrollment_id=?",en))[0].keyset_cursor,scans[0].keyset_cursor);
+    assert.equal(await count("v2_shadow_intake"),2);
+    console.log("Workerd pairing drift persisted an integrity hold without advancing the intake cursor");
+
+    for(const n of [1,2]) {
+      await call("shadow-enrollments:pause",{enrollment_id:`enrollment-${n}`,activation_seq:1,
+        expected_revision:1,state:"paused",audit_reason:reason},`integrated-pause-${n}`);
+      await call("shadow-capabilities:update",{enrollment_id:`enrollment-${n}`,activation_seq:1,
+        expected_revision:1,admission_enabled:false,audit_reason:reason},`integrated-stop-${n}`);
+    }
+    await reload(false);
+    const armed=await call("shadow-retirement:transition",{
+      expected_epoch:0,expected_authority_sha256_hex:"0".repeat(64),
+      new_nonce_sha256_hex:digest("local exact armed fence nonce"),allowlist:[["enrollment-1",2]],audit_reason:reason
+    },"integrated-arm-0001");
+    assert.equal(armed.completed,true);
+    const armedFence=await call("shadow-retirement/status");
+    assert.equal(armedFence.state,"armed");
+    assert.equal(armedFence.epoch,1);
+    assert.equal(armedFence.enabled_scopes,1);
+    assert.equal(armedFence.started_retirements,0);
+    assert.equal(armedFence.pending_transitions,0);
+    const transition={expected_epoch:armedFence.epoch,expected_authority_sha256_hex:armedFence.external_fence_sha256_hex,
+      new_nonce_sha256_hex:digest("local exact disarmed fence nonce"),allowlist:[],audit_reason:reason};
+
+    await reload(false,true);
+    const tickStarted=Date.now();
+    await tick();
+    const readLock=async()=> (await query("SELECT lease_id,free_since_ms FROM v2_shadow_retirement_lock"))[0];
+    const lock=await readLock();
+    assert.equal(lock.lease_id,null);
+    assert(lock.free_since_ms>=tickStarted);
+    const pending=await call("shadow-retirement:transition",transition,"integrated-disarm-0001",409);
+    assert.equal(pending.error.code,"shadow_fence_pending");
+
+    await reload(false);
+    await tick();
+    assert.deepEqual(await readLock(),lock);
+    const drain=Math.max(0,lock.free_since_ms+120250-Date.now());
+    assert(drain<=125000);
+    await new Promise(resolve=>setTimeout(resolve,drain));
+    await tick();
+    assert.deepEqual(await readLock(),lock);
+    const disarmed=await call("shadow-retirement:transition",transition,"integrated-disarm-0001");
+    assert.equal(disarmed.completed,true);
+    assert.deepEqual(await call("shadow-retirement:transition",transition,"integrated-disarm-0001"),disarmed);
+    const fence=await call("shadow-retirement/status");
+    assert.equal(fence.epoch,2);
+    assert.equal(fence.state,"disarmed");
+    assert.equal(fence.enabled_scopes,0);
+    assert.equal(fence.started_retirements,0);
+    assert.equal(fence.pending_transitions,0);
+    assert.equal(fence.shadow_retirement_rollback_safe,true);
+    assert.equal(fence.shadow_drained,true);
+    assert.deepEqual(await v1(),original);
+    console.log("Workerd Wave 1 default-off, exact approval/activation, skewed two-stream intake/Cron, replay, HTTP headroom gating, hold release and armed-to-disarmed lock drain accepted");
+  } finally { await mf.dispose(); }
+}
+(mode.endsWith("init")?init():run()).catch(error=>{console.error(error);process.exitCode=1;});
+JS
+
+prepare_database() {
+  local name="$1" persist="$2" init="$3"
+  local -a dbs
+  timeout -k 5s 90s node "$state/acceptance.cjs" "$root" "$state" "$init"
+  mapfile -t dbs < <(find "$state/$persist/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+  test "${#dbs[@]}" = 1
+  python3 - "$state/$name.sqlite" "${dbs[0]}" <<'PYD1'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as src, sqlite3.connect(sys.argv[2]) as dest:
+    assert dest.execute("SELECT name FROM sqlite_master WHERE name='probe_init'").fetchone()==("probe_init",)
+    src.backup(dest)
+    assert dest.execute("PRAGMA quick_check").fetchone()==("ok",)
+    dest.commit()
+    dest.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+PYD1
+}
+
+python3 - "$state" <<'WEEKLY'
+# Use the owner's real committed windows at shared pressure, before loss.
+# Align their synthetic clock with the start of the last closed UTC week.
+import json, sqlite3, sys, time
+from pathlib import Path
+out = Path(sys.argv[1])
+fixture = Path("ops/check-v2-dual-run-sqlite").resolve()
+source = fixture.read_text().split("# This window qualified before",1)[0]
+day = 86400000
+end = int(time.time()*1000)//day*day
+start = end-7*day
+thresholds = dict(baseline_cpu_ms_per_mib=5.5, baseline_usd_per_tib=0.35,
+    cpu_warn_multiplier=1.35, cpu_critical_multiplier=1.75, usd_warn_multiplier=1.35,
+    usd_critical_multiplier=1.95, allowance_burn_warn_ratio=0.7, allowance_burn_critical_ratio=0.9,
+    rate_429_warn_ratio=0.02, rate_429_critical_ratio=0.1, wasted_byte_warn_ratio=0.05,
+    wasted_byte_critical_ratio=0.15)
+hook = 'source = (ROOT / "ops/check-v2-phase1-canary-sqlite").read_text()'
+source = source.replace(hook,hook+'\n    source = source.replace("else 1_800_000_000_000", "else "+str(week_start))')
+source = source.replace('h("baseline")','h(compact(thresholds))')
+ns = dict(__file__=str(fixture), thresholds=thresholds, week_start=start)
+exec(compile(source,str(fixture),"exec"),ns)
+db, h, compact = (ns[k] for k in ("db","h","compact"))
+en = ns["enrollment"](1)
+policy, envelope, sink = ns["one"]("SELECT policy_content_digest_hex,allowed_envelope_digest_hex,sink_id FROM v2_shadow_policy_activations WHERE enrollment_id=?", en)
+scope = dict(enrollment_id=en,activation_seq=1,release_digest_hex=h("release"),
+    policy_content_digest_hex=policy,profile_digest_hex=h("profile"),baseline_sha256_hex=h(compact(thresholds)))
+target = dict(scope_kind="dedicated_sink",scope_id=sink,enrollment_id=en,activation_seq=1,
+    allowed_envelope_digest_hex=envelope)
+useful = sum(ns["encoded"](p) for p in ns["sizes_a"].values())
+db.commit()
+with sqlite3.connect(out/"weekly.sqlite") as dest:
+    db.backup(dest)
+(out/"weekly.json").write_text(compact(dict(pin=dict(scope=scope,thresholds=thresholds),
+    target=target,meters=sorted(ns["METERS"]),start=start,end=end,useful=useful)))
+WEEKLY
+prepare_database weekly weekly-persist weekly-init
+timeout -k 5s 120s node "$state/acceptance.cjs" "$root" "$state" weekly
+
+prepare_database populated persist init
+timeout -k 5s 360s node "$state/acceptance.cjs" "$root" "$state" run
+
+# The existing populated-upgrade SQL fixture drives the real Worker CAS
+# statements for the competing head, cap, stale stage, missing-source
+# abandon/re-reserve and live preemption while frozen. The fence harness
+# then exercises local Workerd R2 HEAD/CAS/deletion with the separate
+# earlier-loss pressure, target-only qualification/scrub, absent orphan,
+# canary fairness and rollback/reconcile cases.
+ops/check-v2-phase1-generation-worker
+# Require P2-09 before running the enabled per-object early-retirement case.
+# The repair harness reuses this adapter for real scheduled slot preemption,
+# charged-target release, revision fencing and gap-free replacement.
+ops/check-v2-dual-run-repair-worker
+ops/check-v2-phase1-fence-worker
+echo "V2 Waves 1 and 2 integrated local acceptance passed"

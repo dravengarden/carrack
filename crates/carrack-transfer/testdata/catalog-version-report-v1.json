@@ -1,0 +1,32 @@
+{
+  "discovery_run_id": "run_catalog_0001",
+  "generation": 1,
+  "sequence": 2,
+  "predecessor_sequence": 1,
+  "predecessor_state_root_hex": "abababababababababababababababababababababababababababababababab",
+  "state_root_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "object_count": 11,
+  "total_source_bytes": 110,
+  "added_count": 1,
+  "updated_count": 0,
+  "deleted_count": 0,
+  "observed_at_ms": 1774416000000,
+  "snapshot": {
+    "artifact_id": "artifact_snapshot_0002",
+    "storage_pool_id": "pool_r2_apac_tokyo_01",
+    "object_key": "catalogs/source/snapshots/2.jsonl.zst",
+    "object_generation": "generation-2",
+    "schema_id": "carrack-source-catalog-snapshot/v1",
+    "compressed_bytes": 100,
+    "artifact_sha256_hex": "abababababababababababababababababababababababababababababababab"
+  },
+  "delta": {
+    "artifact_id": "artifact_delta_0001_0002",
+    "storage_pool_id": "pool_r2_apac_tokyo_01",
+    "object_key": "catalogs/source/deltas/1-2.jsonl.zst",
+    "object_generation": "generation-2",
+    "schema_id": "carrack-source-catalog-delta/v1",
+    "compressed_bytes": 10,
+    "artifact_sha256_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+  }
+}

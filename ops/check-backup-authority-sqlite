@@ -1,0 +1,1802 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temporary="$(mktemp -d)"
+database="$temporary/control.sqlite"
+upgrade_database="$temporary/upgrade.sqlite"
+lineage_database="$temporary/recovery-lineage.sqlite"
+trap 'rm -rf -- "$temporary"' EXIT
+
+migration_0087="$repo_root/apps/control-worker/migrations/0087_incremental_backup_replicas.sql"
+rg -q '^PRAGMA defer_foreign_keys = ON;$' "$migration_0087"
+rg -q '^PRAGMA defer_foreign_keys = OFF;$' "$migration_0087"
+if rg -q '^PRAGMA foreign_keys = OFF;$' "$migration_0087"; then
+  echo "D1 migrations cannot disable foreign-key enforcement" >&2
+  exit 1
+fi
+
+apply_migration() {
+  local target=$1
+  local migration=$2
+  case $(basename "$migration") in
+  0087_incremental_backup_replicas.sql | \
+    0088_incremental_backup_authority.sql | \
+    0089_incremental_backup_content_guards.sql | \
+    0090_incremental_backup_predecessor_guards.sql | \
+    0091_incremental_backup_finalization.sql | \
+    0092_incremental_backup_authority_view.sql | \
+    0094_backup_vfs_projection.sql | \
+    0095_generic_cloud_drive_recovery_catalog.sql | \
+    0096_generic_transfer_bindings.sql)
+    sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$target" <<SQL
+.bail on
+BEGIN;
+.read $migration
+COMMIT;
+SQL
+    ;;
+  *)
+    sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$target" <"$migration"
+    ;;
+  esac
+}
+
+for migration in "$repo_root"/apps/control-worker/migrations/*.sql; do
+  if [[ "$(basename "$migration")" == 0082_* ]]; then
+    break
+  fi
+  apply_migration "$upgrade_database" "$migration"
+done
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$upgrade_database" <<'SQL'
+INSERT INTO sources VALUES (
+  'source-upgrade-check', 'upgrade-check', 'fixture', 'active', 1, 1
+);
+INSERT INTO datasets VALUES (
+  'dataset-upgrade-check', 'source-upgrade-check', 'upgrade-check', 'hawk',
+  '{}', 1, 'active', 1, 1
+);
+INSERT INTO tasks (
+  task_id, task_kind, task_schema, source, dataset, source_region,
+  observation_id, member_set_root_hex, member_count, source_bytes,
+  destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+  not_before_ms, deadline_ms, state, selected_executor_id,
+  selected_executor_generation, placement_plan_digest_hex,
+  lease_token_hash_hex, lease_expires_at_ms, attempt_count, idempotency_key,
+  created_by, audit_reason, created_at_ms, updated_at_ms
+) VALUES
+  (
+    'task-raw-transfer-upgrade-check-1', 'catalog.raw_transfer', 1, 'fixture',
+    'dataset-upgrade-check', 'hawk', 'upgrade-check-1', printf('%064d', 1),
+    1, 60, 60, 60, 1000, 1, 1000, 'committed', NULL, NULL, NULL, NULL, NULL,
+    0, 'raw-transfer-upgrade-check-1', 'control',
+    'Preserve raw transfer spec during backup schema upgrade', 1, 1
+  ),
+  (
+    'task-raw-transfer-upgrade-check-2', 'catalog.raw_transfer', 1, 'fixture',
+    'dataset-upgrade-check', 'hawk', 'upgrade-check-2', printf('%064d', 2),
+    1, 60, 60, 60, 1000, 1, 1000, 'committed', NULL, NULL, NULL, NULL, NULL,
+    0, 'raw-transfer-upgrade-check-2', 'control',
+    'Preserve repeated raw transfer digest during backup schema upgrade', 1, 1
+  );
+INSERT INTO task_specs VALUES
+  ('task-raw-transfer-upgrade-check-1', 'catalog.raw_transfer', 1, '{}',
+   printf('%064d', 3)),
+  ('task-raw-transfer-upgrade-check-2', 'catalog.raw_transfer', 1, '{}',
+   printf('%064d', 3));
+INSERT INTO artifacts VALUES (
+  'artifact-upgrade-check', 'fixture', 'upgrade/member.bin', 'fixture', 60,
+  printf('%064d', 4), 1
+);
+INSERT INTO artifacts VALUES (
+  'artifact-upgrade-check-2', 'fixture', 'upgrade/member-2.bin', 'fixture', 60,
+  printf('%064d', 4), 1
+);
+INSERT INTO artifact_datasets VALUES (
+  'artifact-upgrade-check', 'dataset-upgrade-check', 1
+);
+INSERT INTO artifact_datasets VALUES (
+  'artifact-upgrade-check-2', 'dataset-upgrade-check', 1
+);
+INSERT INTO artifact_copies (
+  artifact_copy_id, artifact_id, storage_pool_id, object_key, source_region,
+  collector_id, stored_bytes, stored_sha256_hex, verification_state,
+  created_at_ms
+) VALUES (
+  'copy-upgrade-check', 'artifact-upgrade-check', 'pool_r2_apac_tokyo_01',
+  'upgrade/member.bin', 'hawk', 'fixture', 60, printf('%064d', 4),
+  'verified', 1
+);
+INSERT INTO artifact_copies (
+  artifact_copy_id, artifact_id, storage_pool_id, object_key, source_region,
+  collector_id, stored_bytes, stored_sha256_hex, verification_state,
+  created_at_ms
+) VALUES (
+  'copy-upgrade-check-2', 'artifact-upgrade-check-2',
+  'pool_r2_apac_tokyo_01', 'upgrade/member-2.bin', 'hawk', 'fixture', 60,
+  printf('%064d', 4), 'verified', 1
+);
+INSERT INTO executors (
+  executor_id, name, kind, provider, source_region, failure_domain, generation,
+  status, capabilities_digest_hex, last_observed_at_ms, created_at_ms,
+  updated_at_ms
+) VALUES (
+  'executor-upgrade-check', 'executor-upgrade-check', 'hawk', 'local', 'hawk',
+  'hawk-zfs', 1, 'ready', printf('%064d', 5), 1, 1, 1
+);
+INSERT INTO hawk_materialization_receipts VALUES (
+  'materialization-upgrade-check', 'artifact-upgrade-check',
+  'copy-upgrade-check', 'task-raw-transfer-upgrade-check-1',
+  'executor-upgrade-check', 1, 'upgrade/member.bin', 60, printf('%064d', 4),
+  2, 1, printf('%064d', 6), 'accepted', 2
+);
+INSERT INTO hawk_materialization_receipts VALUES (
+  'materialization-upgrade-check-2', 'artifact-upgrade-check-2',
+  'copy-upgrade-check-2', 'task-raw-transfer-upgrade-check-2',
+  'executor-upgrade-check', 1, 'upgrade/member-2.bin', 60,
+  printf('%064d', 4), 2, 1, printf('%064d', 6), 'accepted', 2
+);
+INSERT INTO backup_policies VALUES (
+  'policy-upgrade-check', 'dataset-upgrade-check', 1, 1, 1, 1,
+  3600000, 600000, 'active', 2
+);
+INSERT INTO backup_sets VALUES (
+  'set-upgrade-check', 'materialization-upgrade-check', 'tank/carrack',
+  'upgrade-check', '987654321', printf('%064d', 4), printf('%064d', 7),
+  'verified', 2
+);
+INSERT INTO backup_set_members VALUES (
+  'set-upgrade-check', 'artifact-upgrade-check'
+);
+SQL
+
+for migration in \
+  "$repo_root/apps/control-worker/migrations/0082_backup_publish_task_specs.sql" \
+  "$repo_root/apps/control-worker/migrations/0083_sui_checkpoint_batch_materialization.sql" \
+  "$repo_root/apps/control-worker/migrations/0084_backup_authority_split.sql" \
+  "$repo_root/apps/control-worker/migrations/0085_backup_publish_evidence.sql" \
+  "$repo_root/apps/control-worker/migrations/0086_backup_live_authority.sql" \
+  "$repo_root/apps/control-worker/migrations/0087_incremental_backup_replicas.sql" \
+  "$repo_root/apps/control-worker/migrations/0088_incremental_backup_authority.sql" \
+  "$repo_root/apps/control-worker/migrations/0089_incremental_backup_content_guards.sql" \
+  "$repo_root/apps/control-worker/migrations/0090_incremental_backup_predecessor_guards.sql" \
+  "$repo_root/apps/control-worker/migrations/0091_incremental_backup_finalization.sql" \
+  "$repo_root/apps/control-worker/migrations/0092_incremental_backup_authority_view.sql" \
+  "$repo_root/apps/control-worker/migrations/0093_allowance_hot_path_indexes.sql" \
+  "$repo_root/apps/control-worker/migrations/0094_backup_vfs_projection.sql"; do
+  apply_migration "$upgrade_database" "$migration"
+done
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$upgrade_database" <<'SQL'
+INSERT INTO backup_destination_observations (
+  backup_destination_observation_id, backup_destination_id,
+  destination_generation, adapter_kind, adapter_version,
+  account_identity_digest_hex, drive_id, root_folder_id,
+  root_identity_digest_hex, capability_digest_hex, authorization_state,
+  access_token_refreshed_at_ms, refresh_expires_at_ms, last_probe_at_ms,
+  last_failure_class, credential_revision_digest_hex, observer_executor_id,
+  observer_executor_generation, request_sha256_hex, observed_at_ms,
+  expires_at_ms
+) VALUES (
+  'destination-observation-upgrade-check', 'aliyun-upgrade-check', 'generation-1',
+  'aliyun-drive-open', 'aliyun-open/v1', printf('%064d', 20),
+  'upgrade-drive', 'upgrade-root', printf('%064d', 21), printf('%064d', 22),
+  'healthy', 10, 1000, 10, NULL, printf('%064d', 23),
+  'executor-upgrade-check', 1, printf('%064d', 24), 10, 910
+);
+INSERT INTO backup_destinations (
+  backup_destination_id, destination_generation, adapter_kind, failure_domain,
+  account_identity_digest_hex, drive_id, root_folder_id,
+  root_identity_digest_hex, capability_digest_hex, status, created_at_ms,
+  updated_at_ms
+) VALUES (
+  'aliyun-upgrade-check', 'generation-1', 'aliyun-drive-open',
+  'aliyun-upgrade-domain', printf('%064d', 20), 'upgrade-drive',
+  'upgrade-root', printf('%064d', 21), printf('%064d', 22), 'active', 10, 10
+);
+INSERT INTO backup_destination_contract_bindings (
+  backup_destination_id, destination_generation, adapter_kind, adapter_version,
+  capability_digest_hex, bound_by_executor_id, bound_by_executor_generation,
+  bound_at_ms
+) VALUES (
+  'aliyun-upgrade-check', 'generation-1', 'aliyun-drive-open', 'aliyun-open/v1',
+  printf('%064d', 22), 'executor-upgrade-check', 1, 10
+);
+SQL
+
+apply_migration "$upgrade_database" \
+  "$repo_root/apps/control-worker/migrations/0095_generic_cloud_drive_recovery_catalog.sql"
+apply_migration "$upgrade_database" \
+  "$repo_root/apps/control-worker/migrations/0096_generic_transfer_bindings.sql"
+
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT COUNT(*) FROM task_specs WHERE spec_kind = 'catalog.raw_transfer' AND spec_sha256_hex = printf('%064d', 3);")" = "2"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT authority_kind || ':' || artifact_id || ':' || artifact_copy_id FROM hawk_materialization_receipts WHERE materialization_receipt_id = 'materialization-upgrade-check';")" = \
+  "legacy_artifact:artifact-upgrade-check:copy-upgrade-check"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT COUNT(*) FROM hawk_materialization_receipts WHERE authority_kind = 'legacy_artifact' AND receipt_digest_hex = printf('%064d', 6);")" = "2"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT source_authority_kind || ':' || COALESCE(dataset_id, 'null') FROM backup_sets WHERE backup_set_id = 'set-upgrade-check';")" = \
+  "legacy_artifact:null"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT policy_purpose FROM backup_policies WHERE backup_policy_id = 'policy-upgrade-check';")" = \
+  "retention"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT COUNT(*) FROM sqlite_schema WHERE sql LIKE '%legacy_contract_schema%';")" = "0"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT observation.adapter_kind || ':' || observation.adapter_version || ':' || binding.adapter_kind || ':' || binding.adapter_version FROM backup_destination_observations observation JOIN backup_destination_contract_bindings binding USING (backup_destination_id, destination_generation) WHERE observation.backup_destination_id = 'aliyun-upgrade-check';")" = \
+  "aliyun-drive-open:aliyun-open/v1:aliyun-drive-open:aliyun-open/v1"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('backup_destination_observation_transfer_bindings', 'backup_destination_transfer_bindings', 'backup_replica_transfer_bindings');")" = "3"
+test "$(sqlite3 "$upgrade_database" \
+  "SELECT instr(sql, 'carrack-backup-replica-content-plan/v4') > 0 FROM sqlite_schema WHERE type = 'table' AND name = 'backup_replica_plans';")" = "1"
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$upgrade_database" \
+  "UPDATE backup_destination_observations SET adapter_version = 'aliyun-open/v2' WHERE backup_destination_id = 'aliyun-upgrade-check';" 2>/dev/null; then
+  echo "destination observation became mutable during generic driver upgrade" >&2
+  exit 1
+fi
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$upgrade_database" \
+  "UPDATE backup_destination_contract_bindings SET adapter_version = 'aliyun-open/v2' WHERE backup_destination_id = 'aliyun-upgrade-check';" 2>/dev/null; then
+  echo "destination contract became mutable during generic driver upgrade" >&2
+  exit 1
+fi
+test -z "$(sqlite3 "$upgrade_database" 'PRAGMA foreign_key_check;')"
+
+# Exercise the Phase 1 migration as an upgrade of a nonempty V1 database.
+# Keep the existing publication/lease fixtures and their authority objects
+# intact through 0124, then apply the new V2 migrations immediately before
+# the V1 publication/lease regression cases below.
+phase1_migrations=()
+for migration in "$repo_root"/apps/control-worker/migrations/*.sql; do
+  name=$(basename "$migration")
+  if (( 10#${name:0:4} > 125 )); then
+    continue
+  elif (( 10#${name:0:4} > 124 )); then
+    phase1_migrations+=("$migration")
+  else
+    apply_migration "$database" "$migration"
+  fi
+done
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO sources VALUES (
+  'source-backup-check', 'backup-check', 'fixture', 'active', 1, 1
+);
+INSERT INTO datasets VALUES (
+  'dataset-backup-check', 'source-backup-check', 'backup-check', 'hawk',
+  '{}', 1, 'active', 1, 1
+);
+INSERT INTO artifacts VALUES (
+  'artifact-backup-check', 'fixture', 'member.bin', 'fixture', 60,
+  printf('%064d', 6), 1
+);
+INSERT INTO artifact_datasets VALUES (
+  'artifact-backup-check', 'dataset-backup-check', 1
+);
+INSERT INTO artifact_copies (
+  artifact_copy_id, artifact_id, storage_pool_id, object_key, source_region,
+  collector_id, stored_bytes, stored_sha256_hex, verification_state,
+  created_at_ms
+) VALUES (
+  'copy-backup-check', 'artifact-backup-check', 'pool_r2_apac_tokyo_01',
+  'fixture/member.bin', 'hawk', 'fixture', 60, printf('%064d', 6),
+  'verified', 1
+);
+INSERT INTO executors (
+  executor_id, name, kind, provider, source_region, failure_domain, generation,
+  status, capabilities_digest_hex, last_observed_at_ms, created_at_ms,
+  updated_at_ms
+) VALUES (
+  'executor-backup-check', 'executor-backup-check', 'hawk', 'local', 'hawk',
+  'hawk-zfs', 1, 'ready', printf('%064d', 30), 1, 1, 1
+);
+INSERT INTO tasks (
+  task_id, task_kind, task_schema, source, dataset, source_region,
+  observation_id, member_set_root_hex, member_count, source_bytes,
+  destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+  not_before_ms, deadline_ms, state, selected_executor_id,
+  selected_executor_generation, placement_plan_digest_hex,
+  lease_token_hash_hex, lease_expires_at_ms, attempt_count, idempotency_key,
+  created_by, audit_reason, created_at_ms, updated_at_ms
+) VALUES
+  (
+    'task-materialize-check', 'catalog.raw_transfer', 1, 'fixture',
+    'dataset-backup-check', 'hawk', 'materialization-check', printf('%064d', 6),
+    1, 60, 60, 60, 1000, 1, 1000, 'committed', 'executor-backup-check', 1,
+    NULL, NULL, NULL, 1, 'materialize-backup-check', 'control',
+    'Materialize backup authority fixture', 1, 1
+  ),
+  (
+    'task-publish-check', 'hawk.backup.publish', 1, 'set-backup-check',
+    'aliyun-backup-check', 'generation-1', 'plan-backup-check', printf('%064d', 12),
+    5, 60, 60, 60, 1000, 1, 1000, 'committed', 'executor-backup-check', 1,
+    printf('%064d', 1), NULL, NULL, 1, 'publish-backup-check', 'control',
+    'Publish exact backup authority fixture', 1, 1
+  );
+INSERT INTO task_attempts (
+  task_id, attempt, executor_id, executor_generation, lease_token_hash_hex,
+  leased_at_ms, lease_expires_at_ms, started_at_ms, finished_at_ms, outcome,
+  receipt_digest_hex
+) VALUES (
+  'task-materialize-check', 1, 'executor-backup-check', 1,
+  printf('%064d', 34), 1, 100, 2, 3, 'succeeded', printf('%064d', 35)
+);
+INSERT INTO task_attempt_results (
+  task_id, attempt, executor_id, executor_generation, outcome,
+  receipt_digest_hex, report_schema, report_json, report_sha256_hex,
+  reported_at_ms
+) VALUES (
+  'task-materialize-check', 1, 'executor-backup-check', 1, 'succeeded',
+  printf('%064d', 35), 'fixture-materialization-result/v1', '{}',
+  printf('%064d', 36), 3
+);
+INSERT INTO task_materialization_receipts (
+  task_id, attempt, hawk_executor_id, hawk_executor_generation,
+  receipt_schema, upload_set_bucket, upload_set_object_key, upload_set_bytes,
+  upload_set_sha256_hex, segment_count, materialized_bytes,
+  local_logical_path, receipt_sha256_hex, accepted_at_ms
+) VALUES (
+  'task-materialize-check', 1, 'executor-backup-check', 1,
+  'carrack-materialization-receipt/v1', 'fixture-bucket',
+  'fixture/upload-set.json', 10, printf('%064d', 33), 1, 60,
+  'fixture/member.bin', printf('%064d', 31), 4
+);
+INSERT INTO hawk_materialization_receipts (
+  materialization_receipt_id, authority_kind, artifact_id, artifact_copy_id,
+  task_id, source_attempt, hawk_executor_id, hawk_executor_generation,
+  local_logical_path, body_bytes, body_sha256_hex,
+  final_rehash_verified_at_ms, receipt_schema, receipt_schema_name,
+  receipt_digest_hex, state, accepted_at_ms
+) VALUES (
+  'materialization-backup-check', 'task_materialization', NULL, NULL,
+  'task-materialize-check', 1, 'executor-backup-check', 1,
+  'fixture/member.bin', 60, NULL, 4, NULL,
+  'carrack-materialization-receipt/v1', printf('%064d', 31), 'accepted', 4
+);
+INSERT INTO backup_policies (
+  backup_policy_id, dataset_id, policy_generation, required_replicas,
+  required_failure_domains, require_remote_readback,
+  object_observation_max_age_ms, safety_delay_ms, status, created_at_ms,
+  policy_purpose
+) VALUES (
+  'policy-backup-check', 'dataset-backup-check', 1, 1, 1, 1,
+  100000, 1000, 'active', 1, 'publication_only'
+);
+INSERT INTO backup_sets (
+  backup_set_id, materialization_receipt_id, zfs_dataset, zfs_snapshot,
+  zfs_snapshot_guid, artifact_membership_root_hex, pack_manifest_root_hex,
+  state, created_at_ms, dataset_id, source_authority_kind
+) VALUES (
+  'set-backup-check', 'materialization-backup-check', 'tank/carrack',
+  'backup-check', '123456789', printf('%064d', 6), printf('%064d', 32),
+  'verified', 4, 'dataset-backup-check', 'task_materialization'
+);
+INSERT INTO hawk_materialization_receipts (
+  materialization_receipt_id, authority_kind, artifact_id, artifact_copy_id,
+  task_id, source_attempt, hawk_executor_id, hawk_executor_generation,
+  local_logical_path, body_bytes, body_sha256_hex,
+  final_rehash_verified_at_ms, receipt_schema, receipt_schema_name,
+  receipt_digest_hex, state, accepted_at_ms
+) VALUES (
+  'legacy-materialization-backup-check', 'legacy_artifact',
+  'artifact-backup-check', 'copy-backup-check', 'task-materialize-check', NULL,
+  'executor-backup-check', 1, 'fixture/member.bin', 60, printf('%064d', 6),
+  4, 1, NULL, printf('%064d', 38), 'accepted', 4
+);
+INSERT INTO backup_sets (
+  backup_set_id, materialization_receipt_id, zfs_dataset, zfs_snapshot,
+  zfs_snapshot_guid, artifact_membership_root_hex, pack_manifest_root_hex,
+  state, created_at_ms
+) VALUES (
+  'legacy-set-backup-check', 'legacy-materialization-backup-check',
+  'tank/carrack', 'legacy-backup-check', '987654321', printf('%064d', 6),
+  printf('%064d', 39), 'verified', 4
+);
+INSERT INTO backup_set_materialization_sources VALUES (
+  'set-backup-check', 'materialization-backup-check',
+  'task-materialize-check', 1, printf('%064d', 6), printf('%064d', 37),
+  'executor-backup-check', 1, 4
+);
+INSERT INTO backup_set_source_manifests VALUES (
+  'set-backup-check', 'fixture-member-manifest/v1', printf('%064d', 5),
+  printf('%064d', 6), 1, 60, 'executor-backup-check', 1, 3
+);
+INSERT INTO backup_set_logical_indexes VALUES (
+  'set-backup-check', 'carrack-backup-logical-index-root/v1',
+  printf('%064d', 7), printf('%064d', 8), printf('%064d', 9),
+  printf('%064d', 83), 'carrack-backup-index-writer/v1', 1, 60,
+  'executor-backup-check', 1, 4
+);
+INSERT INTO backup_replicas VALUES (
+  'legacy-replica-backup-check', 'set-backup-check', 'legacy-provider',
+  'legacy-failure-domain', printf('%064d', 80), 60, printf('%064d', 81),
+  'verified', 4, 4, 4, printf('%064d', 82)
+);
+INSERT INTO backup_destination_observations (
+  backup_destination_observation_id, backup_destination_id,
+  destination_generation, adapter_kind, adapter_version,
+  account_identity_digest_hex, drive_id, root_folder_id,
+  root_identity_digest_hex, capability_digest_hex, authorization_state,
+  access_token_refreshed_at_ms, refresh_expires_at_ms, last_probe_at_ms,
+  last_failure_class, credential_revision_digest_hex, observer_executor_id,
+  observer_executor_generation, request_sha256_hex, observed_at_ms,
+  expires_at_ms
+) VALUES (
+  'destination-observation-backup-check', 'aliyun-backup-check', 'generation-1',
+  'aliyun-drive-open', 'aliyun-open/v1', printf('%064d', 2),
+  'resource-drive', 'root-folder', printf('%064d', 3), printf('%064d', 4),
+  'healthy', 10, 1000, 10, NULL, printf('%064d', 90),
+  'executor-backup-check', 1, printf('%064d', 94), 10, 910
+);
+INSERT INTO backup_destinations (
+  backup_destination_id, destination_generation, adapter_kind, failure_domain,
+  account_identity_digest_hex, drive_id, root_folder_id,
+  root_identity_digest_hex, capability_digest_hex, status, created_at_ms,
+  updated_at_ms
+) VALUES (
+  'aliyun-backup-check', 'generation-1', 'aliyun-drive-open', 'aliyun-account-1',
+  printf('%064d', 2), 'resource-drive', 'root-folder', printf('%064d', 3),
+  printf('%064d', 4), 'active', 1, 1
+);
+INSERT INTO backup_destination_contract_bindings (
+  backup_destination_id, destination_generation, adapter_kind, adapter_version,
+  capability_digest_hex, bound_by_executor_id, bound_by_executor_generation,
+  bound_at_ms
+) VALUES (
+  'aliyun-backup-check', 'generation-1', 'aliyun-drive-open', 'aliyun-open/v1',
+  printf('%064d', 4), 'executor-backup-check', 1, 2
+);
+INSERT INTO backup_destination_observation_transfer_bindings (
+  backup_destination_observation_id, backup_destination_id,
+  destination_generation, endpoint_binding_json,
+  endpoint_binding_digest_hex, capability_generation,
+  driver_descriptor_digest_hex, storage_pool_binding_digest_hex,
+  driver_profile_digest_hex
+) VALUES (
+  'destination-observation-backup-check', 'aliyun-backup-check',
+  'generation-1',
+  '{"schema":"carrack-transfer-endpoint-binding/v1"}',
+  printf('%064d', 120), 'aliyun-live-canary-20260809/v1',
+  printf('%064d', 121), printf('%064d', 122), printf('%064d', 123)
+);
+INSERT INTO backup_destination_transfer_bindings (
+  backup_destination_id, destination_generation,
+  backup_destination_observation_id, endpoint_binding_json,
+  endpoint_binding_digest_hex, capability_generation,
+  driver_descriptor_digest_hex, storage_pool_binding_digest_hex,
+  driver_profile_digest_hex, failure_domain, bound_at_ms
+) VALUES (
+  'aliyun-backup-check', 'generation-1',
+  'destination-observation-backup-check',
+  '{"schema":"carrack-transfer-endpoint-binding/v1"}',
+  printf('%064d', 120), 'aliyun-live-canary-20260809/v1',
+  printf('%064d', 121), printf('%064d', 122), printf('%064d', 123),
+  'aliyun-account-1', 10
+);
+INSERT INTO backup_destination_observations (
+  backup_destination_observation_id, backup_destination_id,
+  destination_generation, adapter_kind, adapter_version,
+  account_identity_digest_hex, drive_id, root_folder_id,
+  root_identity_digest_hex, capability_digest_hex, authorization_state,
+  access_token_refreshed_at_ms, refresh_expires_at_ms, last_probe_at_ms,
+  last_failure_class, credential_revision_digest_hex, observer_executor_id,
+  observer_executor_generation, request_sha256_hex, observed_at_ms,
+  expires_at_ms
+) VALUES (
+  'destination-observation-tianyi-check', 'tianyi-backup-check', 'generation-1',
+  'tianyi-cloud', 'tianyi-open/v1', printf('%064d', 112),
+  'tianyi-drive', 'tianyi-root', printf('%064d', 113), printf('%064d', 114),
+  'healthy', 10, 1000, 10, NULL, printf('%064d', 115),
+  'executor-backup-check', 1, printf('%064d', 116), 10, 910
+);
+INSERT INTO backup_destinations (
+  backup_destination_id, destination_generation, adapter_kind, failure_domain,
+  account_identity_digest_hex, drive_id, root_folder_id,
+  root_identity_digest_hex, capability_digest_hex, status, created_at_ms,
+  updated_at_ms
+) VALUES (
+  'tianyi-backup-check', 'generation-1', 'tianyi-cloud', 'tianyi-account-1',
+  printf('%064d', 112), 'tianyi-drive', 'tianyi-root', printf('%064d', 113),
+  printf('%064d', 114), 'active', 1, 1
+);
+INSERT INTO backup_destination_contract_bindings (
+  backup_destination_id, destination_generation, adapter_kind, adapter_version,
+  capability_digest_hex, bound_by_executor_id, bound_by_executor_generation,
+  bound_at_ms
+) VALUES (
+  'tianyi-backup-check', 'generation-1', 'tianyi-cloud', 'tianyi-open/v1',
+  printf('%064d', 114), 'executor-backup-check', 1, 2
+);
+INSERT INTO backup_credential_observations (
+  backup_credential_observation_id, backup_destination_id,
+  destination_generation, authorization_state, access_token_refreshed_at_ms,
+  refresh_expires_at_ms, last_probe_at_ms, last_failure_class,
+  credential_revision_digest_hex, observed_at_ms,
+  observer_executor_id, observer_executor_generation
+) VALUES (
+  'credential-backup-check-healthy-1', 'aliyun-backup-check', 'generation-1',
+  'healthy', 10, 1000, 10, NULL, printf('%064d', 90), 10,
+  'executor-backup-check', 1
+);
+INSERT INTO backup_destination_activations (
+  idempotency_key, request_sha256_hex, backup_destination_observation_id,
+  backup_destination_id, destination_generation, response_json, activated_at_ms
+) VALUES (
+  'destination-activation-backup-check', printf('%064d', 95),
+  'destination-observation-backup-check', 'aliyun-backup-check',
+  'generation-1', '{}', 10
+);
+INSERT INTO task_specs VALUES (
+  'task-publish-check', 'hawk.backup.publish', 1, '{}', printf('%064d', 1)
+);
+INSERT INTO backup_replica_plans (
+  backup_replica_plan_id, contract_schema, contract_digest_hex, backup_set_id,
+  materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+  backup_destination_id, destination_generation,
+  destination_account_identity_digest_hex,
+  destination_root_identity_digest_hex, destination_capability_digest_hex,
+  accepted_member_manifest_digest_hex, source_membership_root_hex,
+  layout_registry_root_hex, logical_index_root_hex, logical_manifest_root_hex,
+  logical_index_policy_digest_hex,
+  replica_index_reservation_bytes,
+  physical_plan_digest_hex, physical_policy_digest_hex,
+  content_manifest_root_hex, member_count, total_logical_bytes,
+  content_object_count, total_stored_bytes, adapter_kind, adapter_version,
+  physical_planner_revision, packer_revision, content_verification_level,
+  restore_drill_required, verification_policy_revision, state,
+  prepared_by_executor_id, prepared_by_executor_generation, prepared_at_ms,
+  accepted_at_ms, rejection_reason
+) VALUES (
+  'plan-backup-check', 'carrack-backup-replica-content-plan/v3',
+  printf('%064d', 1), 'set-backup-check', 'materialization-backup-check',
+  '123456789', 'policy-backup-check', 'aliyun-backup-check', 'generation-1',
+  printf('%064d', 2), printf('%064d', 3), printf('%064d', 4),
+  printf('%064d', 5), printf('%064d', 6), printf('%064d', 7),
+  printf('%064d', 8), printf('%064d', 9), printf('%064d', 83), 4096, printf('%064d', 10),
+  printf('%064d', 11), printf('%064d', 12), 1, 60, 5, 60,
+  'aliyun-drive-open', 'aliyun-open/v1', 'carrack-physical-planner/v3',
+  'carrack-raw-pack/v2', 'full_readback', 0,
+  'aliyun-full-readback/v1', 'prepared',
+  'executor-backup-check', 1, 10, NULL, NULL
+);
+INSERT INTO backup_replica_plan_objects VALUES
+  ('plan-backup-check', 0, 'pack', 'pack-0', printf('%064d', 20), 10),
+  ('plan-backup-check', 1, 'logical_manifest', 'manifest-0', printf('%064d', 21), 11),
+  ('plan-backup-check', 2, 'logical_list', 'list-0', printf('%064d', 22), 12),
+  ('plan-backup-check', 3, 'logical_root', 'logical-root', printf('%064d', 8), 13);
+SQL
+
+v4_contract_schema="$(
+  sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+.bail on
+BEGIN;
+DROP TRIGGER backup_replica_plans_immutable_fields;
+UPDATE backup_replica_plans
+   SET contract_schema = 'carrack-backup-replica-content-plan/v4'
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SELECT contract_schema
+  FROM backup_replica_plans
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+ROLLBACK;
+SQL
+)"
+test "$v4_contract_schema" = "carrack-backup-replica-content-plan/v4"
+
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM artifact_copies c JOIN artifact_datasets ad ON ad.artifact_id = c.artifact_id JOIN backup_policies p ON p.dataset_id = ad.dataset_id AND p.policy_purpose = 'retention' AND p.status = 'active' WHERE c.artifact_copy_id = 'copy-backup-check';")" = "0"
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_policies
+   SET policy_purpose = 'retention'
+ WHERE backup_policy_id = 'policy-backup-check';
+SQL
+then
+  echo "publication-only policy changed purpose after activation" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO backup_set_source_manifests VALUES (
+  'legacy-set-backup-check', 'fixture-member-manifest/v1', printf('%064d', 5),
+  printf('%064d', 6), 1, 60, 'executor-backup-check', 1, 5
+);
+SQL
+then
+  echo "legacy artifact authority entered the live source-manifest chain" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO backup_credential_observations (
+  backup_credential_observation_id, backup_destination_id,
+  destination_generation, authorization_state, access_token_refreshed_at_ms,
+  refresh_expires_at_ms, last_probe_at_ms, last_failure_class,
+  credential_revision_digest_hex, observed_at_ms,
+  observer_executor_id, observer_executor_generation
+) VALUES (
+  'credential-backup-check-wrong-observer', 'aliyun-backup-check', 'generation-1',
+  'healthy', 11, 1000, 11, NULL, printf('%064d', 93), 11,
+  'executor-backup-check', 2
+);
+SQL
+then
+  echo "credential observation accepted a non-live Hawk generation" >&2
+  exit 1
+fi
+
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_verified_replica_authority;")" = "0"
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_replica_plans
+   SET contract_schema = 'carrack-backup-replica-content-plan/v2'
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SQL
+then
+  echo "replica plan contract schema was rewritten in place" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_destination_contract_bindings
+   SET adapter_version = 'forged-adapter/v2'
+ WHERE backup_destination_id = 'aliyun-backup-check'
+   AND destination_generation = 'generation-1';
+SQL
+then
+  echo "destination adapter contract was rewritten in place" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_set_logical_indexes
+   SET logical_index_root_hex = printf('%064d', 84)
+ WHERE backup_set_id = 'set-backup-check';
+SQL
+then
+  echo "accepted logical index authority was rewritten in place" >&2
+  exit 1
+fi
+
+# Prove the shared task/placement geometry accepts a distinct V2 staging
+# kind without rebuilding task_specs or modifying any V1 authority object.
+# These rows are disposable and are not part of the subsequent V1 fixture.
+sqlite3 -bail -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+SAVEPOINT v2_stage_shared_task_probe;
+INSERT INTO tasks (
+  task_id, task_kind, task_schema, source, dataset, source_region,
+  observation_id, member_set_root_hex, member_count, source_bytes,
+  destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+  not_before_ms, deadline_ms, state, selected_executor_id,
+  selected_executor_generation, placement_plan_digest_hex,
+  frozen_plan_digest_hex, idempotency_key, created_by, audit_reason,
+  created_at_ms, updated_at_ms
+) VALUES (
+  'task-v2-stage-contract', 'v2.stage', 1, 'local-v2-test',
+  'canary-v2-google-001', 'apac', 'local-generation', printf('%064d', 1),
+  1, 4096, 4096, 4096, 172800000, 1, 172800001, 'pending',
+  'executor-backup-check', 1, printf('%064d', 2), printf('%064d', 2),
+  'v2-stage-contract', 'local-test', 'Isolated V2 staging schema probe', 1, 1
+);
+INSERT INTO placement_plans (
+  placement_plan_id, task_id, planner_revision, input_digest_hex,
+  selected_executor_id, selected_executor_generation, allowance_reservation_id,
+  allowance_requirement, decision, explanation_json, created_at_ms, expires_at_ms
+) VALUES (
+  'placement-v2-stage-contract', 'task-v2-stage-contract', 'v2-phase1',
+  printf('%064d', 2), 'executor-backup-check', 1, NULL, 'none',
+  'selected', '{}', 1, 172800001
+);
+UPDATE tasks SET state = 'leased', attempt_count = 1,
+  lease_token_hash_hex = printf('%064d', 3), lease_expires_at_ms = 120001
+ WHERE task_id = 'task-v2-stage-contract';
+INSERT INTO task_attempts (
+  task_id, attempt, executor_id, executor_generation, lease_token_hash_hex,
+  leased_at_ms, lease_expires_at_ms
+) VALUES ('task-v2-stage-contract', 1, 'executor-backup-check', 1,
+  printf('%064d', 3), 1, 120001);
+UPDATE tasks SET lease_expires_at_ms = 180001 WHERE task_id = 'task-v2-stage-contract';
+ROLLBACK TO v2_stage_shared_task_probe;
+RELEASE v2_stage_shared_task_probe;
+SQL
+
+# Compare the original sqlite_master SQL by identity, not by query success.
+# New V2 tables/triggers are allowed; the one existing V2 cost-rollup table
+# may gain columns. No existing task, lease, publication, or other V1
+# schema object may be removed or rewritten, even if equivalent SQL works.
+python3 - "$database" "$temporary/pre-phase1-schema.json" <<'PY'
+import json
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    schema = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    specs = db.execute("SELECT * FROM task_specs ORDER BY task_id").fetchall()
+    assert specs, "upgrade must exercise a nonempty V1 task_specs table"
+    with open(sys.argv[2], "w", encoding="utf-8") as output:
+        json.dump({"schema": schema, "specs": specs}, output)
+PY
+for migration in "${phase1_migrations[@]}"; do
+  apply_migration "$database" "$migration"
+done
+python3 - "$database" "$temporary/pre-phase1-schema.json" <<'PY'
+import json
+import sqlite3
+import sys
+
+with open(sys.argv[2], encoding="utf-8") as source:
+    before = json.load(source)
+with sqlite3.connect(sys.argv[1]) as db:
+    after = {(kind, name): (table, sql) for kind,name,table,sql in db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master")}
+    for kind, name, table, sql in before["schema"]:
+        if (kind, name) == ("table", "v2_cf_cost_perf_rollups"):
+            continue  # F4 permits extending this existing V2-only rollup.
+        assert after.get((kind, name)) == (table, sql), f"Phase 1 rewrote existing schema object {kind} {name}"
+    actual = db.execute("SELECT * FROM task_specs ORDER BY task_id").fetchall()
+    assert [list(row) for row in actual] == before["specs"], "Phase 1 changed V1 task_specs rows"
+    assert not db.execute("PRAGMA foreign_key_check").fetchall()
+print("Phase 1 shared tasks/placement accepted; existing V1 schema and task_specs rows unchanged")
+PY
+
+# Apply future shadow migrations against the populated exact 0125 schema.
+# Only additive objects (including isolated guards) may appear; do not read
+# or dump historical encryption-key rows.
+python3 - "$database" "$repo_root" <<'PY_SHADOW'
+import sqlite3
+import sys
+from pathlib import Path
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("PRAGMA foreign_keys=ON")
+    db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+    original = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    before = db.execute("SELECT * FROM task_specs ORDER BY task_id").fetchall()
+    for migration in sorted((Path(sys.argv[2]) / "apps/control-worker/migrations").glob("*.sql")):
+        if int(migration.name[:4]) > 125:
+            db.executescript(migration.read_text())
+    actual = {(kind,name):(table,sql) for kind,name,table,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master")}
+    for kind,name,table,sql in original:
+        assert actual.get((kind,name)) == (table,sql), f"Shadow migration rewrote legacy object {kind} {name}"
+    assert before == db.execute("SELECT * FROM task_specs ORDER BY task_id").fetchall()
+    assert not db.execute("PRAGMA foreign_key_check").fetchall()
+PY_SHADOW
+
+# A positive authorization regression and all existing negative publication,
+# lease, and credential-health cases now execute against the upgraded schema.
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE tasks
+   SET state = 'leased', lease_expires_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+SQL
+then
+  echo "generic publish task leased without typed authority" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_replica_plans
+   SET state = 'accepted', accepted_at_ms = 20
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SQL
+then
+  echo "incomplete replica plan was accepted" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_replica_plan_objects VALUES (
+  'plan-backup-check', 4, 'physical_plan', 'physical-plan',
+  printf('%064d', 10), 14
+);
+UPDATE backup_destinations
+   SET status = 'quarantined', updated_at_ms = 19
+ WHERE backup_destination_id = 'aliyun-backup-check'
+   AND destination_generation = 'generation-1';
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_replica_plans
+   SET state = 'accepted', accepted_at_ms = 20
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SQL
+then
+  echo "replica plan was accepted against a quarantined destination" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE backup_destinations
+   SET status = 'active', updated_at_ms = 20
+ WHERE backup_destination_id = 'aliyun-backup-check'
+   AND destination_generation = 'generation-1';
+UPDATE backup_replica_plans
+   SET state = 'accepted', accepted_at_ms = 20
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO backup_replica_publish_tasks VALUES (
+  'task-publish-check', 'plan-backup-check', 20
+);
+SQL
+then
+  echo "generic publish task was admitted without an immutable transfer binding" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_replica_transfer_bindings (
+  backup_replica_plan_id, transfer_binding_json,
+  transfer_binding_digest_hex, destination_endpoint_binding_digest_hex,
+  credential_revision_digest_hex, admitted_at_ms
+) VALUES (
+  'plan-backup-check', '{"schema":"carrack-transfer-binding/v1"}',
+  printf('%064d', 124), printf('%064d', 120), printf('%064d', 90), 20
+);
+INSERT INTO backup_replica_publish_tasks VALUES (
+  'task-publish-check', 'plan-backup-check', 20
+);
+SQL
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE tasks
+   SET dataset = 'wrong-destination'
+ WHERE task_id = 'task-publish-check';
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE tasks
+   SET state = 'leased', lease_expires_at_ms = 40, updated_at_ms = 20
+ WHERE task_id = 'task-publish-check';
+SQL
+then
+  echo "publish task leased with mismatched generic destination identity" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE tasks
+   SET dataset = 'aliyun-backup-check'
+ WHERE task_id = 'task-publish-check';
+UPDATE tasks
+   SET state = 'leased', lease_expires_at_ms = 40, updated_at_ms = 20
+ WHERE task_id = 'task-publish-check';
+SAVEPOINT v1_publish_renew_probe;
+UPDATE tasks
+   SET lease_expires_at_ms = 41, updated_at_ms = 21
+ WHERE task_id = 'task-publish-check';
+ROLLBACK TO v1_publish_renew_probe;
+RELEASE v1_publish_renew_probe;
+INSERT INTO task_attempts (
+  task_id, attempt, executor_id, executor_generation, lease_token_hash_hex,
+  leased_at_ms, lease_expires_at_ms, started_at_ms, finished_at_ms, outcome,
+  receipt_digest_hex
+) VALUES (
+  'task-publish-check', 1, 'executor-backup-check', 1, printf('%064d', 40),
+  20, 40, 21, NULL, NULL, NULL
+);
+WITH body(page_json) AS (
+  SELECT json_object(
+    'schema', 'carrack-backup-content-receipt-page/v1',
+    'contract_digest', printf('%064d', 1),
+    'page_sequence', 0,
+    'first_object_sequence', 0,
+    'receipts', json_array(
+      json_object(
+        'object_sequence', 0, 'remote_object_id', 'remote-0',
+        'provider_version', 'provider-version-0',
+        'remote_identity_digest', printf('%064d', 50),
+        'object_bytes', 10, 'part_size_bytes', 10, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 51),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 10, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 20),
+          'evidence_root', printf('%064d', 60)
+        )
+      ),
+      json_object(
+        'object_sequence', 1, 'remote_object_id', 'remote-1',
+        'provider_version', 'provider-version-1',
+        'remote_identity_digest', printf('%064d', 52),
+        'object_bytes', 11, 'part_size_bytes', 11, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 53),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 11, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 21),
+          'evidence_root', printf('%064d', 61)
+        )
+      ),
+      json_object(
+        'object_sequence', 2, 'remote_object_id', 'remote-2',
+        'provider_version', 'provider-version-2',
+        'remote_identity_digest', printf('%064d', 54),
+        'object_bytes', 12, 'part_size_bytes', 12, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 55),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 12, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 22),
+          'evidence_root', printf('%064d', 62)
+        )
+      ),
+      json_object(
+        'object_sequence', 3, 'remote_object_id', 'remote-3',
+        'provider_version', 'provider-version-3',
+        'remote_identity_digest', printf('%064d', 56),
+        'object_bytes', 13, 'part_size_bytes', 13, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 57),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 13, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 8),
+          'evidence_root', printf('%064d', 63)
+        )
+      ),
+      json_object(
+        'object_sequence', 4, 'remote_object_id', 'remote-4',
+        'provider_version', 'provider-version-4',
+        'remote_identity_digest', printf('%064d', 58),
+        'object_bytes', 14, 'part_size_bytes', 14, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 59),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 14, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 10),
+          'evidence_root', printf('%064d', 64)
+        )
+      )
+    )
+  )
+)
+INSERT INTO backup_publish_content_receipt_pages
+  (task_id, attempt, page_sequence, executor_id, executor_generation,
+   lease_token_hash_hex, contract_digest_hex, first_object_sequence,
+   last_object_sequence, receipt_count, page_sha256_hex, page_bytes,
+   page_json, request_digest_hex, staged_at_ms)
+SELECT 'task-publish-check', 1, 0, 'executor-backup-check', 1,
+       printf('%064d', 40), printf('%064d', 1), 0, 4, 5,
+       printf('%064d', 90), length(CAST(page_json AS BLOB)), page_json,
+       printf('%064d', 91), 22
+  FROM body;
+WITH body(page_json) AS (
+  SELECT json_object(
+    'schema', 'carrack-backup-replica-manifest-list-page/v1',
+    'contract_digest', printf('%064d', 1), 'sequence', 0,
+    'first_shard_sequence', 0,
+    'shards', json_array(json_object('fixture', 'cryptographically-admitted'))
+  )
+)
+INSERT INTO backup_publish_replica_index_pages
+  (task_id, attempt, page_sequence, executor_id, executor_generation,
+   lease_token_hash_hex, contract_digest_hex, page_sha256_hex, page_bytes,
+   shard_count, member_count, total_logical_bytes, page_json,
+   request_digest_hex, staged_at_ms)
+SELECT 'task-publish-check', 1, 0, 'executor-backup-check', 1,
+       printf('%064d', 40), printf('%064d', 1), printf('%064d', 92),
+       length(CAST(page_json AS BLOB)), 1, 1, 60, page_json,
+       printf('%064d', 93), 22
+  FROM body;
+WITH body(page_json) AS (
+  SELECT json_object(
+    'schema', 'carrack-backup-replica-index-receipt-page/v1',
+    'contract_digest', printf('%064d', 1), 'page_sequence', 0,
+    'receipts', json_array(
+      json_object(
+        'kind', 'location_manifest', 'plan_identity', 'manifest-0',
+        'stored_sha256', printf('%064d', 71), 'stored_bytes', 15,
+        'remote_object_id', 'remote-index-manifest',
+        'provider_version', 'provider-version-index-manifest',
+        'remote_identity_digest', printf('%064d', 74),
+        'part_size_bytes', 15, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 87),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 15, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 71),
+          'evidence_root', printf('%064d', 84)
+        )
+      ),
+      json_object(
+        'kind', 'location_list', 'plan_identity', 'list-0',
+        'stored_sha256', printf('%064d', 71), 'stored_bytes', 16,
+        'remote_object_id', 'remote-index-list',
+        'provider_version', 'provider-version-index-list',
+        'remote_identity_digest', printf('%064d', 75),
+        'part_size_bytes', 16, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 88),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 16, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 71),
+          'evidence_root', printf('%064d', 85)
+        )
+      ),
+      json_object(
+        'kind', 'replica_root', 'plan_identity', 'replica-root',
+        'stored_sha256', printf('%064d', 70), 'stored_bytes', 17,
+        'remote_object_id', 'remote-index-root',
+        'provider_version', 'provider-version-index-root',
+        'remote_identity_digest', printf('%064d', 76),
+        'part_size_bytes', 17, 'parts_uploaded', 1,
+        'ordered_part_receipts_digest', printf('%064d', 89),
+        'verification', json_object(
+          'level', 'full_readback', 'verified_bytes', 17, 'sample_count', 1,
+          'full_readback_sha256', printf('%064d', 70),
+          'evidence_root', printf('%064d', 86)
+        )
+      )
+    )
+  )
+)
+INSERT INTO backup_publish_replica_index_receipt_pages
+  (task_id, attempt, page_sequence, executor_id, executor_generation,
+   lease_token_hash_hex, contract_digest_hex, receipt_count,
+   page_sha256_hex, page_bytes, page_json, request_digest_hex, staged_at_ms)
+SELECT 'task-publish-check', 1, 0, 'executor-backup-check', 1,
+       printf('%064d', 40), printf('%064d', 1), 3, printf('%064d', 94),
+       length(CAST(page_json AS BLOB)), page_json, printf('%064d', 95), 22
+  FROM body;
+WITH body(shell_json) AS (
+  SELECT json_object(
+    'schema', 'carrack-backup-replica-index-root-shell/v1',
+    'physical_location_root', printf('%064d', 71),
+    'remote_identity_root', printf('%064d', 72),
+    'content_object_count', 1, 'total_stored_bytes', 10,
+    'page_count', 1, 'shard_count', 1
+  )
+)
+INSERT INTO backup_publish_replica_root_shells
+  (task_id, attempt, executor_id, executor_generation,
+   lease_token_hash_hex, contract_digest_hex, page_count, shard_count,
+   shell_json, request_digest_hex, staged_at_ms)
+SELECT 'task-publish-check', 1, 'executor-backup-check', 1,
+       printf('%064d', 40), printf('%064d', 1), 1, 1, shell_json,
+       printf('%064d', 96), 22
+  FROM body;
+
+INSERT INTO backup_publish_vfs_evidence_pages (
+  task_id, attempt, page_sequence, executor_id, executor_generation,
+  lease_token_hash_hex, contract_digest_hex, archive_root_sha256_hex,
+  artifact_count, page_sha256_hex, page_bytes, request_digest_hex, staged_at_ms
+) VALUES (
+  'task-publish-check', 1, 0, 'executor-backup-check', 1,
+  printf('%064d', 40), printf('%064d', 1), printf('%064d', 101),
+  4, printf('%064d', 108), 4096, printf('%064d', 109), 22
+);
+WITH artifacts(
+  artifact_kind, artifact_sha256_hex, directory_id, logical_path,
+  artifact_sequence, artifact_json
+) AS (
+  VALUES
+    (
+      'archive_root', printf('%064d', 101), NULL, NULL, NULL,
+      json_object(
+        'schema', 'carrack-backup-vfs-archive-root/v1',
+        'archive_id', 'dataset-backup-check',
+        'backup_set_id', 'set-backup-check',
+        'generation_id', printf('%064d', 1),
+        'logical_index_root_sha256', printf('%064d', 8),
+        'source_membership_root_sha256', printf('%064d', 6),
+        'predecessor_root_sha256', NULL,
+        'policy_digest', printf('%064d', 110),
+        'policy', json_object(
+          'schema', 'carrack-backup-vfs-policy/v1',
+          'maximum_entries_per_page', 256,
+          'maximum_entry_page_bytes', 49152,
+          'maximum_pages_per_index', 128
+        ),
+        'writer_revision', 'carrack-backup-vfs-writer/v1',
+        'root_directory_id', printf('%064d', 100),
+        'root_directory_manifest_sha256', printf('%064d', 102),
+        'directory_manifest_set_root', printf('%064d', 105),
+        'page_index_set_root', printf('%064d', 106),
+        'entry_page_set_root', printf('%064d', 107),
+        'directory_count', 1, 'page_index_count', 1,
+        'entry_page_count', 1, 'file_count', 1,
+        'total_logical_bytes', 60
+      )
+    ),
+    (
+      'directory_manifest', printf('%064d', 102), printf('%064d', 100),
+      '', NULL,
+      json_object(
+        'schema', 'carrack-backup-vfs-directory-manifest/v1',
+        'archive_id', 'dataset-backup-check',
+        'backup_set_id', 'set-backup-check',
+        'generation_id', printf('%064d', 1),
+        'directory_id', printf('%064d', 100), 'logical_path', '',
+        'page_index_root', printf('%064d', 111), 'entry_count', 1,
+        'immediate_file_count', 1, 'immediate_directory_count', 0,
+        'recursive_file_count', 1, 'recursive_directory_count', 0,
+        'recursive_logical_bytes', 60, 'entry_page_count', 1,
+        'page_indexes', json_array()
+      )
+    ),
+    (
+      'page_index', printf('%064d', 103), printf('%064d', 100), NULL, 0,
+      json_object(
+        'schema', 'carrack-backup-vfs-page-index/v1',
+        'directory_id', printf('%064d', 100), 'sequence', 0,
+        'pages', json_array()
+      )
+    ),
+    (
+      'entry_page', printf('%064d', 104), printf('%064d', 100), NULL, 0,
+      json_object(
+        'schema', 'carrack-backup-vfs-entry-page/v1',
+        'directory_id', printf('%064d', 100), 'sequence', 0,
+        'entries', json_array()
+      )
+    )
+)
+INSERT INTO backup_publish_vfs_artifacts (
+  task_id, attempt, page_sequence, artifact_kind, artifact_sha256_hex,
+  directory_id, logical_path, artifact_sequence, artifact_bytes, artifact_json
+)
+SELECT 'task-publish-check', 1, 0, artifact_kind, artifact_sha256_hex,
+       directory_id, logical_path, artifact_sequence,
+       length(CAST(artifact_json AS BLOB)), artifact_json
+  FROM artifacts;
+
+UPDATE task_attempts
+   SET finished_at_ms = 30, outcome = 'succeeded',
+       receipt_digest_hex = printf('%064d', 41)
+ WHERE task_id = 'task-publish-check' AND attempt = 1;
+UPDATE tasks
+   SET state = 'committed', lease_expires_at_ms = NULL, updated_at_ms = 21
+ WHERE task_id = 'task-publish-check';
+INSERT INTO task_attempt_results VALUES (
+  'task-publish-check', 1, 'executor-backup-check', 1, 'succeeded',
+  printf('%064d', 41), 'carrack-backup-replica-publish-result/v1',
+  json_object(
+    'schema', 'carrack-backup-replica-publish-result/v1',
+    'contract_digest', printf('%064d', 1),
+    'content_receipt_manifest_root', printf('%064d', 77),
+    'content_receipt_page_count', 1, 'content_receipt_count', 5,
+    'replica_index_root_sha256', printf('%064d', 70),
+    'replica_index_receipt_manifest_root', printf('%064d', 78),
+    'replica_index_receipt_count', 3
+  ),
+  printf('%064d', 42), 30
+);
+SQL
+
+recovery_without_vfs_projection="$({
+  sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+SELECT
+  (SELECT COUNT(*) FROM backup_verified_replica_authority
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COUNT(*) FROM backup_verified_vfs_generations
+    WHERE backup_replica_plan_id = 'plan-backup-check');
+ROLLBACK;
+SQL
+} 2>/dev/null)"
+test "$recovery_without_vfs_projection" = "1:0"
+
+partial_vfs_cleanup="$({
+  sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+DELETE FROM backup_publish_vfs_artifacts
+ WHERE task_id = 'task-publish-check' AND attempt = 1;
+DELETE FROM backup_publish_vfs_evidence_pages
+ WHERE task_id = 'task-publish-check' AND attempt = 1;
+SELECT
+  (SELECT COUNT(*) FROM backup_publish_vfs_artifacts
+    WHERE task_id = 'task-publish-check' AND attempt = 1) || ':' ||
+  (SELECT COUNT(*) FROM backup_publish_vfs_evidence_pages
+    WHERE task_id = 'task-publish-check' AND attempt = 1);
+ROLLBACK;
+SQL
+} 2>/dev/null)"
+test "$partial_vfs_cleanup" = "0:0"
+
+finalization_state="$({
+  sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+INSERT INTO backup_vfs_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', printf('%064d', 101),
+  printf('%064d', 100), printf('%064d', 102), printf('%064d', 105),
+  printf('%064d', 106), printf('%064d', 107), 1, 1, 1, 1, 60, 30
+);
+UPDATE backup_destinations
+   SET status = 'quarantined', updated_at_ms = 31
+ WHERE backup_destination_id = 'aliyun-backup-check'
+   AND destination_generation = 'generation-1';
+SELECT
+  (SELECT COUNT(*) FROM backup_publish_finalizations) || ':' ||
+  (SELECT COUNT(*) FROM backup_content_receipts WHERE state = 'verified') || ':' ||
+  (SELECT COUNT(*) FROM backup_verification_receipts) || ':' ||
+  (SELECT COUNT(*) FROM backup_replica_index_receipts WHERE state = 'verified') || ':' ||
+  (SELECT COUNT(*) FROM backup_replica_publications WHERE state = 'verified') || ':' ||
+  (SELECT COUNT(*) FROM backup_verified_replica_authority) || ':' ||
+  (SELECT COUNT(*) FROM backup_replica_content_authority
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COALESCE(SUM(stored_bytes), 0)
+     FROM backup_replica_content_authority
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COUNT(*) FROM backup_verified_vfs_generations) || ':' ||
+  (SELECT COUNT(*) FROM backup_recovery_generations
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COUNT(*) FROM backup_archive_recovery_heads
+    WHERE archive_id = 'dataset-backup-check'
+      AND backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COUNT(*) FROM backup_browseable_vfs_generations
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT destination.status || ':' ||
+          COALESCE(credential.authorization_state, 'unknown') || ':' ||
+          COALESCE(credential.observed_at_ms, 0)
+     FROM backup_browseable_vfs_generations generation
+     JOIN backup_destinations destination
+       ON destination.backup_destination_id = generation.backup_destination_id
+      AND destination.destination_generation = generation.destination_generation
+LEFT JOIN backup_credential_observations credential
+       ON credential.backup_credential_observation_id = (
+          SELECT newest.backup_credential_observation_id
+            FROM backup_credential_observations newest
+           WHERE newest.backup_destination_id = generation.backup_destination_id
+             AND newest.destination_generation = generation.destination_generation
+           ORDER BY newest.observed_at_ms DESC,
+                    newest.backup_credential_observation_id DESC
+           LIMIT 1
+       )
+    WHERE generation.backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COUNT(*) FROM backup_recovery_generation_evidence
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT COUNT(*) FROM backup_live_recovery_generation_candidates
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT json_extract(archive_root_json, '$.archive_id')
+     FROM backup_recovery_generations
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT codec_suite FROM backup_recovery_generations
+    WHERE backup_replica_plan_id = 'plan-backup-check') || ':' ||
+  (SELECT state FROM tasks WHERE task_id = 'task-publish-check');
+ROLLBACK;
+SQL
+} 2>/dev/null)"
+test "$finalization_state" = "1:5:5:3:1:0:1:10:1:1:1:1:quarantined:healthy:10:1:0:dataset-backup-check:plaintext/v1:verified"
+
+# Isolate recovery-head ordering from the much larger publication fixture. The
+# copied catalog first commits one genuine complete generation. Synthetic rows
+# then exercise only the head triggers with foreign keys and the live-candidate
+# trigger disabled: an accepted direct successor has an intentionally older
+# verification timestamp, while a late branch and independent re-upload have
+# newer timestamps. Only the direct successor may become the archive head.
+cp -- "$database" "$lineage_database"
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$lineage_database" <<'SQL'
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+INSERT INTO backup_vfs_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', printf('%064d', 101),
+  printf('%064d', 100), printf('%064d', 102), printf('%064d', 105),
+  printf('%064d', 106), printf('%064d', 107), 1, 1, 1, 1, 60, 30
+);
+COMMIT;
+SQL
+
+lineage_head_state="$({
+  sqlite3 -cmd 'PRAGMA foreign_keys=OFF' "$lineage_database" <<'SQL'
+.bail on
+BEGIN;
+DROP TRIGGER backup_recovery_generations_require_exact_candidate;
+DROP TRIGGER backup_replica_plan_predecessors_require_verified_authority;
+INSERT INTO backup_replica_plan_predecessors VALUES (
+  'plan-lineage-successor', 'plan-backup-check', 'set-backup-check',
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 8),
+  printf('%064d', 70), 'generation-1', printf('%064d', 72), 1, 60, 1, 10
+);
+INSERT INTO backup_recovery_generations
+SELECT 'plan-lineage-successor', archive_id, backup_set_id,
+       'task-lineage-successor', 1, contract_digest_hex,
+       backup_destination_id, destination_generation, failure_domain,
+       adapter_kind, adapter_version, capability_digest_hex, 1,
+       result_receipt_digest_hex, content_receipt_manifest_root_hex,
+       replica_index_receipt_manifest_root_hex, replica_root_hex,
+       remote_identity_root_hex, source_membership_root_hex,
+       logical_index_root_hex, logical_manifest_root_hex,
+       content_manifest_root_hex, archive_root_sha256_hex, archive_root_json,
+       root_directory_id, root_directory_manifest_sha256_hex,
+       directory_count, page_index_count, entry_page_count, file_count,
+       total_logical_bytes, replica_content_object_count,
+       replica_total_stored_bytes, codec_suite, key_epoch_digest_hex, 29
+  FROM backup_recovery_generations
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+INSERT INTO backup_replica_plan_predecessors VALUES (
+  'plan-lineage-late-branch', 'plan-backup-check', 'set-backup-check',
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 8),
+  printf('%064d', 70), 'generation-1', printf('%064d', 72), 1, 60, 1, 10
+);
+INSERT INTO backup_recovery_generations
+SELECT 'plan-lineage-late-branch', archive_id, backup_set_id,
+       'task-lineage-late-branch', 1, contract_digest_hex,
+       backup_destination_id, destination_generation, failure_domain,
+       adapter_kind, adapter_version, capability_digest_hex, 999,
+       result_receipt_digest_hex, content_receipt_manifest_root_hex,
+       replica_index_receipt_manifest_root_hex, replica_root_hex,
+       remote_identity_root_hex, source_membership_root_hex,
+       logical_index_root_hex, logical_manifest_root_hex,
+       content_manifest_root_hex, archive_root_sha256_hex, archive_root_json,
+       root_directory_id, root_directory_manifest_sha256_hex,
+       directory_count, page_index_count, entry_page_count, file_count,
+       total_logical_bytes, replica_content_object_count,
+       replica_total_stored_bytes, codec_suite, key_epoch_digest_hex, 999
+  FROM backup_recovery_generations
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+INSERT INTO backup_recovery_generations
+SELECT 'plan-lineage-independent', archive_id, backup_set_id,
+       'task-lineage-independent', 1, contract_digest_hex,
+       backup_destination_id, destination_generation, failure_domain,
+       adapter_kind, adapter_version, capability_digest_hex, 1000,
+       result_receipt_digest_hex, content_receipt_manifest_root_hex,
+       replica_index_receipt_manifest_root_hex, replica_root_hex,
+       remote_identity_root_hex, source_membership_root_hex,
+       logical_index_root_hex, logical_manifest_root_hex,
+       content_manifest_root_hex, archive_root_sha256_hex, archive_root_json,
+       root_directory_id, root_directory_manifest_sha256_hex,
+       directory_count, page_index_count, entry_page_count, file_count,
+       total_logical_bytes, replica_content_object_count,
+       replica_total_stored_bytes, codec_suite, key_epoch_digest_hex, 1000
+  FROM backup_recovery_generations
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SELECT backup_replica_plan_id || ':' || revision
+  FROM backup_archive_recovery_heads
+ WHERE archive_id = 'dataset-backup-check';
+COMMIT;
+SQL
+} 2>/dev/null)"
+test "$lineage_head_state" = "plan-lineage-successor:2"
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$lineage_database" <<'SQL' 2>/dev/null
+UPDATE backup_archive_recovery_heads
+   SET backup_replica_plan_id = 'plan-lineage-independent',
+       revision = revision + 1
+ WHERE archive_id = 'dataset-backup-check';
+SQL
+then
+  echo "recovery head accepted an independent late re-upload" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+.bail on
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+INSERT INTO backup_vfs_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', printf('%064d', 101),
+  printf('%064d', 100), printf('%064d', 102), printf('%064d', 105),
+  printf('%064d', 106), printf('%064d', 107), 1, 1, 1, 1, 60, 30
+);
+INSERT INTO backup_vfs_projection_retirements VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'dataset-backup-check',
+  printf('%064d', 101), printf('%064d', 105), printf('%064d', 106),
+  printf('%064d', 107), 4, 1, 30, 'plan-backup-check',
+  'carrack-backup-vfs-projection-retention/v1', 31
+);
+COMMIT;
+SQL
+then
+  echo "VFS projection retirement accepted without 30 newer generations" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+.bail on
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+INSERT INTO backup_vfs_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', printf('%064d', 101),
+  printf('%064d', 100), printf('%064d', 102), printf('%064d', 105),
+  printf('%064d', 106), printf('%064d', 107), 1, 1, 1, 1, 60, 30
+);
+DELETE FROM backup_publish_vfs_artifacts
+ WHERE task_id = 'task-publish-check' AND attempt = 1;
+COMMIT;
+SQL
+then
+  echo "finalized VFS projection was deleted without retirement authority" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+.bail on
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+INSERT INTO backup_vfs_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', printf('%064d', 101),
+  printf('%064d', 100), printf('%064d', 102), printf('%064d', 105),
+  printf('%064d', 106), printf('%064d', 199), 1, 1, 1, 1, 60, 30
+);
+COMMIT;
+SQL
+then
+  echo "VFS finalization accepted a root field that disagreed with evidence" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+.bail on
+BEGIN;
+UPDATE tasks
+   SET state = 'output_uploaded', updated_at_ms = 30
+ WHERE task_id = 'task-publish-check';
+INSERT INTO backup_publish_finalizations VALUES (
+  'task-publish-check', 1, 'plan-backup-check', 'executor-backup-check', 1,
+  printf('%064d', 1), printf('%064d', 41), printf('%064d', 79),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 77),
+  1, 5, printf('%064d', 78), 3, 30
+);
+COMMIT;
+SQL
+then
+  echo "publish finalization accepted a root that disagreed with the result" >&2
+  exit 1
+fi
+
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_publish_finalizations;")" = "0"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_content_receipts;")" = "0"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_replica_content_authority;")" = "0"
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_replica_attempts VALUES (
+  'task-publish-check', 1, 'executor-backup-check', 1, 20, 40, 30,
+  'succeeded', NULL
+);
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+DELETE FROM backup_replica_publish_tasks
+ WHERE task_id = 'task-publish-check';
+SQL
+then
+  echo "accepted replica publish binding was deleted" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+DELETE FROM backup_replica_plans
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+SQL
+then
+  echo "accepted replica plan was deleted" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_credential_observations (
+  backup_credential_observation_id, backup_destination_id,
+  destination_generation, authorization_state, access_token_refreshed_at_ms,
+  refresh_expires_at_ms, last_probe_at_ms, last_failure_class,
+  credential_revision_digest_hex, observed_at_ms,
+  observer_executor_id, observer_executor_generation
+) VALUES (
+  'credential-backup-check-revoked', 'aliyun-backup-check', 'generation-1',
+  'reauthorization_required', 10, 49, 50, 'credential_expired',
+  printf('%064d', 91), 50, 'executor-backup-check', 1
+);
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+DELETE FROM backup_credential_observations
+ WHERE backup_credential_observation_id = 'credential-backup-check-revoked';
+SQL
+then
+  echo "revoked credential authority was deleted to reveal an older healthy row" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE tasks
+   SET state = 'leased', lease_expires_at_ms = 70, updated_at_ms = 51
+ WHERE task_id = 'task-publish-check';
+SQL
+then
+  echo "publish task leased after credential authority was revoked" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_credential_observations (
+  backup_credential_observation_id, backup_destination_id,
+  destination_generation, authorization_state, access_token_refreshed_at_ms,
+  refresh_expires_at_ms, last_probe_at_ms, last_failure_class,
+  credential_revision_digest_hex, observed_at_ms,
+  observer_executor_id, observer_executor_generation
+) VALUES (
+  'credential-backup-check-healthy-2', 'aliyun-backup-check', 'generation-1',
+  'healthy', 52, 1000, 52, NULL, printf('%064d', 92), 52,
+  'executor-backup-check', 1
+);
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO backup_content_receipts VALUES (
+  'receipt-wrong-key', 'plan-backup-check', 0, 'task-publish-check', 1,
+  'aliyun-backup-check', 'generation-1', 'caller/chosen/path', 'remote-0',
+  printf('%064d', 50), 10, 10, 1, printf('%064d', 51), 'completed', 30,
+  'provider-version-0'
+);
+SQL
+then
+  echo "caller-selected remote key was accepted" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_content_receipts VALUES
+  (
+    'receipt-0', 'plan-backup-check', 0, 'task-publish-check', 1,
+    'aliyun-backup-check', 'generation-1',
+    'Carrack/destinations/aliyun-backup-check/objects/packs/' || printf('%064d', 20) || '.carpack',
+    'remote-0', printf('%064d', 50), 10, 10, 1, printf('%064d', 51), 'completed', 30,
+    'provider-version-0'
+  );
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO backup_content_receipts VALUES (
+  'receipt-remote-alias', 'plan-backup-check', 1, 'task-publish-check', 1,
+  'aliyun-backup-check', 'generation-1',
+  'Carrack/destinations/aliyun-backup-check/indexes/logical/manifests/' || printf('%064d', 21) || '.jsonl.zst',
+  'remote-0', printf('%064d', 52), 11, 11, 1, printf('%064d', 53), 'completed', 30,
+  'provider-version-alias'
+);
+SQL
+then
+  echo "one provider object identity was accepted under two remote keys" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_content_receipts VALUES
+  (
+    'receipt-1', 'plan-backup-check', 1, 'task-publish-check', 1,
+    'aliyun-backup-check', 'generation-1',
+    'Carrack/destinations/aliyun-backup-check/indexes/logical/manifests/' || printf('%064d', 21) || '.jsonl.zst',
+    'remote-1', printf('%064d', 52), 11, 11, 1, printf('%064d', 53), 'completed', 30,
+    'provider-version-1'
+  ),
+  (
+    'receipt-2', 'plan-backup-check', 2, 'task-publish-check', 1,
+    'aliyun-backup-check', 'generation-1',
+    'Carrack/destinations/aliyun-backup-check/indexes/logical/lists/' || printf('%064d', 22) || '.json',
+    'remote-2', printf('%064d', 54), 12, 12, 1, printf('%064d', 55), 'completed', 30,
+    'provider-version-2'
+  ),
+  (
+    'receipt-3', 'plan-backup-check', 3, 'task-publish-check', 1,
+    'aliyun-backup-check', 'generation-1',
+    'Carrack/destinations/aliyun-backup-check/backup-sets/set-backup-check/logical-root-' || printf('%064d', 8) || '.json',
+    'remote-3', printf('%064d', 56), 13, 13, 1, printf('%064d', 57), 'completed', 30,
+    'provider-version-3'
+  ),
+  (
+    'receipt-4', 'plan-backup-check', 4, 'task-publish-check', 1,
+    'aliyun-backup-check', 'generation-1',
+    'Carrack/destinations/aliyun-backup-check/plans/physical/' || printf('%064d', 10) || '.json',
+    'remote-4', printf('%064d', 58), 14, 14, 1, printf('%064d', 59), 'completed', 30,
+    'provider-version-4'
+  );
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+UPDATE backup_content_receipts SET state = 'verified'
+ WHERE backup_content_receipt_id = 'receipt-0';
+SQL
+then
+  echo "content receipt without verification evidence was accepted" >&2
+  exit 1
+fi
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO backup_verification_receipts (
+  backup_verification_receipt_id, backup_content_receipt_id, task_id, attempt,
+  verifier_executor_id, verifier_executor_generation, verification_level,
+  verified_bytes, sample_count, evidence_root_hex, accepted_at_ms,
+  full_readback_sha256_hex
+) VALUES (
+  'verification-wrong-size', 'receipt-0', 'task-publish-check', 1,
+  'executor-backup-check', 1, 'full_readback', 9, 1, printf('%064d', 65), 31,
+  printf('%064d', 20)
+);
+SQL
+then
+  echo "full-readback evidence with the wrong byte count was accepted" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO backup_verification_receipts (
+  backup_verification_receipt_id, backup_content_receipt_id, task_id, attempt,
+  verifier_executor_id, verifier_executor_generation, verification_level,
+  verified_bytes, sample_count, evidence_root_hex, accepted_at_ms,
+  full_readback_sha256_hex
+) VALUES
+  ('verification-0', 'receipt-0', 'task-publish-check', 1,
+   'executor-backup-check', 1, 'full_readback', 10, 1, printf('%064d', 60), 31,
+   printf('%064d', 20)),
+  ('verification-1', 'receipt-1', 'task-publish-check', 1,
+   'executor-backup-check', 1, 'full_readback', 11, 1, printf('%064d', 61), 31,
+   printf('%064d', 21)),
+  ('verification-2', 'receipt-2', 'task-publish-check', 1,
+   'executor-backup-check', 1, 'full_readback', 12, 1, printf('%064d', 62), 31,
+   printf('%064d', 22)),
+  ('verification-3', 'receipt-3', 'task-publish-check', 1,
+   'executor-backup-check', 1, 'full_readback', 13, 1, printf('%064d', 63), 31,
+   printf('%064d', 8)),
+  ('verification-4', 'receipt-4', 'task-publish-check', 1,
+   'executor-backup-check', 1, 'full_readback', 14, 1, printf('%064d', 64), 31,
+   printf('%064d', 10));
+UPDATE backup_content_receipts SET state = 'verified'
+ WHERE backup_replica_plan_id = 'plan-backup-check';
+INSERT INTO backup_replica_index_receipts (
+  backup_replica_index_receipt_id, backup_replica_plan_id, task_id, attempt,
+  index_kind, plan_identity, stored_sha256_hex, stored_bytes,
+  backup_destination_id, destination_generation, remote_key,
+  remote_object_id, provider_version, remote_identity_digest_hex,
+  part_size_bytes, parts_uploaded, ordered_part_receipts_digest_hex,
+  verification_level, verified_bytes, sample_count,
+  full_readback_sha256_hex, evidence_root_hex, state, created_at_ms
+) VALUES (
+  'index-receipt-root', 'plan-backup-check', 'task-publish-check', 1,
+  'replica_root', 'replica-root', printf('%064d', 70), 15,
+  'aliyun-backup-check', 'generation-1',
+  'Carrack/destinations/aliyun-backup-check/backup-sets/set-backup-check/replica-root-' ||
+      printf('%064d', 70) || '.json',
+  'remote-index-root', 'provider-version-index-root', printf('%064d', 74),
+  15, 1, printf('%064d', 75), 'full_readback', 15, 1,
+  printf('%064d', 70), printf('%064d', 76), 'verified', 32
+);
+INSERT INTO backup_replica_publications VALUES (
+  'publication-backup-check', 'plan-backup-check', printf('%064d', 70),
+  printf('%064d', 71), printf('%064d', 72), printf('%064d', 73),
+  'reported', 32, NULL, printf('%064d', 77), 1, 5,
+  printf('%064d', 78), 1
+);
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+DELETE FROM backup_verification_receipts
+ WHERE backup_verification_receipt_id = 'verification-0';
+SQL
+then
+  echo "accepted verification evidence was deleted" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE backup_replica_publications
+   SET state = 'verified', verified_at_ms = 33
+ WHERE backup_replica_publication_id = 'publication-backup-check';
+SQL
+
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_verified_replica_authority WHERE backup_replica_plan_id = 'plan-backup-check';")" = "1"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_verified_vfs_generations WHERE backup_replica_plan_id = 'plan-backup-check';")" = "0"
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE backup_destinations
+   SET status = 'quarantined', updated_at_ms = 34
+ WHERE backup_destination_id = 'aliyun-backup-check'
+   AND destination_generation = 'generation-1';
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_verified_replica_authority WHERE backup_replica_plan_id = 'plan-backup-check';")" = "0"
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE backup_destinations
+   SET status = 'active', updated_at_ms = 35
+ WHERE backup_destination_id = 'aliyun-backup-check'
+   AND destination_generation = 'generation-1';
+SQL
+
+test "$(sqlite3 "$database" \
+  "SELECT state || ':' || verified_at_ms FROM backup_replica_publications WHERE backup_replica_publication_id = 'publication-backup-check';")" = "verified:33"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_content_receipts WHERE backup_replica_plan_id = 'plan-backup-check' AND state = 'verified';")" = "5"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'backup_restore_drills';")" = "0"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'backup_replica_plans_accept_supported_verification';")" = "1"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('backup_replica_plans_one_prepared', 'backup_replica_plans_one_accepted');")" = "2"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('backup_replica_plan_predecessors', 'backup_replica_content_authority');")" = "2"
+test "$(sqlite3 "$database" \
+  "SELECT instr(sql, 'carrack-backup-replica-content-plan/v4') > 0 FROM sqlite_master WHERE type = 'table' AND name = 'backup_replica_plans';")" = "1"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_schema WHERE sql LIKE '%legacy_contract_schema%';")" = "0"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('backup_replica_plans_accept_exact_predecessor', 'backup_publish_finalizations_materialize_content_authority');")" = "2"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('backup_vfs_finalizations_accept_exact_projection', 'backup_vfs_finalizations_update_forbidden', 'backup_vfs_finalizations_delete_forbidden');")" = "3"
+test "$(sqlite3 "$database" \
+  "SELECT policy_revision || ':' || browseable_generations FROM backup_vfs_projection_retention_policies;")" = \
+  "carrack-backup-vfs-projection-retention/v1:30"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name IN ('backup_verified_complete_generation_authority', 'backup_vfs_projection_inventory', 'backup_browseable_vfs_generations');")" = "3"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('backup_recovery_generations', 'backup_archive_recovery_heads');")" = "2"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('backup_recovery_generations_require_exact_candidate', 'backup_recovery_generations_update_forbidden', 'backup_recovery_generations_delete_forbidden', 'backup_archive_recovery_heads_require_generation', 'backup_archive_recovery_heads_advance_monotonically', 'backup_archive_recovery_heads_delete_forbidden', 'backup_recovery_generations_advance_archive_head', 'backup_vfs_finalizations_materialize_recovery_generation');")" = "8"
+test "$(sqlite3 "$database" \
+  "SELECT destination.adapter_kind || ':' || binding.adapter_version FROM backup_destinations destination JOIN backup_destination_contract_bindings binding USING (backup_destination_id, destination_generation) WHERE destination.backup_destination_id = 'tianyi-backup-check';")" = \
+  "tianyi-cloud:tianyi-open/v1"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('backup_vfs_projection_retirements_accept_exact_authority', 'backup_vfs_projection_retirements_update_forbidden', 'backup_vfs_projection_retirements_delete_forbidden', 'backup_publish_vfs_artifacts_finalized_delete_forbidden', 'backup_publish_vfs_evidence_pages_finalized_delete_forbidden');")" = "5"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM pragma_index_list('backup_content_receipts') indexes WHERE indexes.[unique] = 1 AND (SELECT group_concat(name, ',') FROM pragma_index_info(indexes.name)) = 'backup_destination_id,destination_generation,remote_key';")" = "0"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM pragma_index_list('backup_set_source_manifests') indexes WHERE indexes.[unique] = 1 AND (SELECT group_concat(name, ',') FROM pragma_index_info(indexes.name)) = 'accepted_member_manifest_digest_hex';")" = "0"
+test -z "$(sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" 'PRAGMA foreign_key_check;')"
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE backup_content_receipts
+   SET state = 'rejected'
+ WHERE backup_content_receipt_id = 'receipt-0';
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM backup_verified_replica_authority WHERE backup_replica_plan_id = 'plan-backup-check';")" = "0"
+
+if rg -n 'JOIN backup_replicas([[:space:]]|$)' "$repo_root/apps/control-worker/src"; then
+  echo "legacy backup_replicas still feeds a control-plane source projection" >&2
+  exit 1
+fi

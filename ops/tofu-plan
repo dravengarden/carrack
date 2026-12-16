@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 6 ]] || die "usage: $0 STACK RUN_ID VAR_FILE EXPIRES_AT ESTIMATED_COST_USD POLICY"
+
+stack=$1
+run_id=$2
+var_file=$(realpath "$3")
+expires_at=$4
+estimated_cost_usd=$5
+policy=$(realpath "$6")
+
+require_command jq
+require_command tofu
+require_command sha256sum
+require_command aws
+require_stack "$stack"
+require_run_id "$run_id"
+[[ -f "$var_file" ]] || die "variable file not found: $var_file"
+[[ -f "$policy" ]] || die "policy not found: $policy"
+
+now_epoch=$(date -u +%s)
+expires_epoch=$(date -u -d "$expires_at" +%s) || die "invalid expires_at"
+((expires_epoch > now_epoch)) || die "expires_at must be in the future"
+lifetime=$((expires_epoch - now_epoch))
+maximum_lifetime=$(jq -r '.paid_apply.maximum_lifetime_seconds // empty' "$policy")
+if [[ -n $maximum_lifetime ]]; then
+    ((lifetime <= maximum_lifetime)) || die "requested lifetime exceeds policy"
+fi
+
+hard_ceiling=$(jq -er '.paid_apply.hard_cost_ceiling_usd' "$policy")
+jq -en --argjson estimate "$estimated_cost_usd" --argjson ceiling "$hard_ceiling" \
+    '$estimate >= 0 and $estimate <= $ceiling' | grep -qx true \
+    || die "estimated cost exceeds policy ceiling"
+
+run_dir="$repo_root/runs/$run_id"
+[[ ! -e "$run_dir" ]] || die "run already exists: $run_id"
+mkdir -p "$run_dir"
+chmod 700 "$run_dir"
+jq -n '{version:1, layout:"per-worker-v1"}' >"$run_dir/state-layout.json"
+
+init_run_stack "$stack" "$run_id"
+tofu -chdir="$stack_dir" plan -input=false \
+    -var-file="$var_file" \
+    -var="run_id=$run_id" \
+    -var="expires_at=$expires_at" \
+    -out="$run_dir/plan.tfplan"
+tofu -chdir="$stack_dir" show -json "$run_dir/plan.tfplan" >"$run_dir/plan.json"
+
+plan_sha256=$(sha256_file "$run_dir/plan.tfplan")
+policy_sha256=$(sha256_file "$policy")
+account_id=$(aws sts get-caller-identity --query Account --output text)
+planned_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+jq -n \
+    --arg run_id "$run_id" \
+    --arg stack "$stack" \
+    --arg expires_at "$expires_at" \
+    --arg planned_at "$planned_at" \
+    --arg account_id "$account_id" \
+    --arg plan_sha256 "$plan_sha256" \
+    --arg policy_sha256 "$policy_sha256" \
+    --argjson estimated_cost_usd "$estimated_cost_usd" \
+    --argjson hard_cost_ceiling_usd "$hard_ceiling" \
+    '{
+      version: 1,
+      run_id: $run_id,
+      stack: $stack,
+      aws_account_id: $account_id,
+      planned_at: $planned_at,
+      expires_at: $expires_at,
+      plan_sha256: $plan_sha256,
+      policy_sha256: $policy_sha256,
+      estimated_cost_usd: $estimated_cost_usd,
+      hard_cost_ceiling_usd: $hard_cost_ceiling_usd,
+      decision: "pending"
+    }' >"$run_dir/approval-request.json"
+
+printf 'saved plan: %s\napproval request: %s\n' \
+    "$run_dir/plan.tfplan" "$run_dir/approval-request.json"

@@ -1,0 +1,13 @@
+{
+  "control_endpoint": "https://control.example.com",
+  "connect_url": "https://control.example.com/api/v1/executor-enrollments/enroll_0000000000000000000000000000000000000000/connect",
+  "bootstrap_username": "executor-id@1",
+  "executor_id": "executor-id",
+  "executor_generation": 1,
+  "provider_resource_identity": "aws:lightsail:ap-northeast-1:instance/replace",
+  "role": "hyperliquid-recorder",
+  "capabilities_digest_hex": "replace-with-64-lowercase-hex",
+  "spool_directory": "/var/lib/carrack-telemetry-spool",
+  "spool_limit_bytes": 268435456,
+  "expected_release_sha256_hex": "replace-with-64-lowercase-hex"
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "carrack-executor-capabilities/v1",
+  "role": "backup-publisher",
+  "work_kinds": ["hawk.backup.publish"],
+  "task_schema": { "minimum": 1, "maximum": 1 },
+  "execution": {
+    "provider": "aliyun-drive",
+    "result_recovery": "durable-replay",
+    "source": "immutable-zfs-snapshot",
+    "verification": "full-readback"
+  },
+  "transfer": {
+    "object_concurrency": 4,
+    "upload_part_bytes": 20971520,
+    "read_concurrency": 16,
+    "range_bytes": 4194304
+  }
+}

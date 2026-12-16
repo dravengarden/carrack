@@ -1,0 +1,15 @@
+{
+  "schema": "carrack-fleet-ledger-verification/v2",
+  "manifest_sha256": "aef7a122edbc905692ea6546ea35f638f090b45cc664e2b5420dc3dcd57582d4",
+  "shard_count": 2,
+  "newest": 0,
+  "objects": 3,
+  "bytes": 12,
+  "source_bytes_read": 12,
+  "destination_bytes_sent": 12,
+  "object_set_schema": "carrack-object-set/v1",
+  "object_set_sha256": "954713b0d30cb654f2d9245b43cfc30320e4410e01a823b778dcaa8f5a49fa9c",
+  "destination_actions": {
+    "uploaded": 3
+  }
+}

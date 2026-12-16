@@ -1,0 +1,51 @@
+{
+    "$schema": "../control-worker/node_modules/wrangler/config-schema.json",
+    "name": "carrack-crypto-worker",
+    "main": "build/index.js",
+    "compatibility_date": "2026-07-23",
+    "compatibility_flags": ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
+    "build": { "command": "worker-build --release" },
+    "observability": {
+        "enabled": true,
+        "logs": {
+            "enabled": true,
+            "invocation_logs": false,
+            "head_sampling_rate": 1,
+        },
+    },
+    "r2_buckets": [
+        {
+            "binding": "V2_STAGING_R2",
+            "bucket_name": "carrack-v2-staging-local",
+        },
+        {
+            "binding": "V2_CIPHERTEXT_R2",
+            "bucket_name": "carrack-v2-ciphertext-local",
+        },
+    ],
+    "durable_objects": {
+        "bindings": [
+            {
+                "name": "CRYPTO_KEYRING_DO",
+                "class_name": "CryptoKeyringDO",
+            },
+        ],
+    },
+    "migrations": [
+        {
+            "tag": "crypto-keyring-do-v1",
+            "new_sqlite_classes": ["CryptoKeyringDO"],
+        },
+    ],
+    "vars": {
+        "CARRACK_ENVIRONMENT": "development",
+        "CARRACK_V2_SHADOW_ADMISSION_ENABLED": "false",
+        "CARRACK_V2_SHADOW_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_REPAIR_ENABLED": "false",
+        "CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_TUNING_ENABLED": "false",
+        "CARRACK_CRYPTO_KEYRING_EXPORT_SCOPE": "",
+        "CARRACK_V2_STAGING_R2_BUCKET": "carrack-v2-staging-local",
+        "CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME": "carrack-v2-ciphertext-local",
+    },
+}

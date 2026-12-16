@@ -1,0 +1,41 @@
+[Unit]
+Description=Report one bounded Carrack executor heartbeat
+After=network-online.target carrack-agent-enroll.service
+Wants=network-online.target
+ConditionPathExists=/etc/carrack/carrack-agent.env
+ConditionPathExists=/var/lib/carrack-agent/identity/key.pem
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/carrack/carrack-agent.env
+StateDirectory=carrack-agent
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/libexec/carrack-agent heartbeat \
+  --control-endpoint ${CARRACK_CONTROL_ENDPOINT} \
+  --executor-id ${CARRACK_EXECUTOR_ID} \
+  --executor-generation ${CARRACK_EXECUTOR_GENERATION} \
+  --private-key-file /var/lib/carrack-agent/identity/key.pem \
+  --role ${CARRACK_EXECUTOR_ROLE} \
+  --capabilities-digest-hex ${CARRACK_CAPABILITIES_DIGEST_HEX} \
+  --spool-directory ${CARRACK_SPOOL_DIRECTORY} \
+  --spool-limit-bytes ${CARRACK_SPOOL_LIMIT_BYTES}
+Nice=19
+CPUWeight=1
+CPUQuota=2%
+MemoryHigh=24M
+MemoryMax=32M
+IOWeight=1
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH

@@ -1,0 +1,31 @@
+{
+  "schema": "carrack-transfer-driver/v1",
+  "driver_kind": "cloudflare-r2",
+  "driver_version": "telemetry-spool-s3/v1",
+  "protocol_family": "s3-compatible",
+  "capability_generation": "telemetry-r2-2026-08/v1",
+  "activation": "active",
+  "payload_route": "direct_no_ambient_proxy",
+  "capabilities": {
+    "stat": "supported",
+    "list": "supported",
+    "read": "supported",
+    "exact_range_read": "unsupported",
+    "write": "supported",
+    "conditional_create": "unsupported",
+    "delete": "supported",
+    "multipart_write": "unsupported",
+    "resumable_multipart": "unsupported",
+    "authoritative_part_listing": "unsupported",
+    "stable_version_identity": "unsupported",
+    "server_sha256": "unsupported"
+  },
+  "limits": {
+    "maximum_object_bytes": 1048576,
+    "maximum_range_bytes": 0,
+    "minimum_part_bytes": 0,
+    "maximum_part_bytes": 0,
+    "maximum_parts": 0,
+    "maximum_concurrency": 1
+  }
+}

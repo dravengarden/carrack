@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 4 ]] || {
+    printf 'usage: %s SOURCE_LEDGER DESTINATION_ROOT STATE_DIRECTORY CONCURRENCY\n' "$0" >&2
+    exit 2
+}
+
+source_ledger=$1
+destination_root=$2
+state_directory=$3
+concurrency=$4
+
+[[ -f $source_ledger ]] || { printf 'source ledger not found: %s\n' "$source_ledger" >&2; exit 1; }
+[[ -d $destination_root ]] || { printf 'destination root not found: %s\n' "$destination_root" >&2; exit 1; }
+[[ $concurrency =~ ^[1-9][0-9]*$ && $concurrency -le 32 ]] || {
+    printf 'CONCURRENCY must be between 1 and 32\n' >&2
+    exit 2
+}
+
+mkdir -p "$state_directory"
+chmod 700 "$state_directory"
+expected_jsonl="$state_directory/verify-expected.jsonl"
+expected_tsv="$state_directory/verify-expected.tsv"
+actual_tsv="$state_directory/verify-actual.tsv"
+summary="$state_directory/verification-summary.json"
+lock="$state_directory/verify.lock"
+
+first_type=$(jq -r 'type' "$source_ledger" | sed -n '1p')
+case $first_type in
+    array) jq -c 'sort_by(.destination_key) | .[]' "$source_ledger" > "$expected_jsonl" ;;
+    object) jq -sc 'sort_by(.destination_key) | .[]' "$source_ledger" > "$expected_jsonl" ;;
+    *) printf 'source ledger must be a JSON array or JSONL objects\n' >&2; exit 1 ;;
+esac
+
+jq -r '[.destination_key, .size, .sha256] | @tsv' "$expected_jsonl" > "$expected_tsv"
+cut -f1 "$expected_tsv" > "$state_directory/verify-expected-keys.txt"
+find "$destination_root" -type f -printf '%P\n' | LC_ALL=C sort > "$state_directory/verify-actual-keys.txt"
+cmp "$state_directory/verify-expected-keys.txt" "$state_directory/verify-actual-keys.txt" || {
+    printf 'destination object set differs from the frozen ledger\n' >&2
+    exit 1
+}
+
+: > "$actual_tsv"
+verify_one() {
+    local encoded=$1 record key expected_size expected_sha256 path actual_size actual_sha256
+    record=$(printf '%s' "$encoded" | base64 -d)
+    key=$(jq -er '.destination_key' <<<"$record")
+    expected_size=$(jq -er '.size' <<<"$record")
+    expected_sha256=$(jq -er '.sha256' <<<"$record")
+    path="$destination_root/$key"
+    actual_size=$(stat -c %s "$path")
+    [[ $actual_size -eq $expected_size ]] || {
+        printf 'size mismatch: %s\n' "$key" >&2
+        return 1
+    }
+    actual_sha256=$(sha256sum "$path" | cut -d' ' -f1)
+    [[ $actual_sha256 == "$expected_sha256" ]] || {
+        printf 'sha256 mismatch: %s\n' "$key" >&2
+        return 1
+    }
+    {
+        flock 9
+        printf '%s\t%s\t%s\n' "$key" "$actual_size" "$actual_sha256" >> "$actual_tsv"
+    } 9>"$lock"
+}
+
+export -f verify_one
+export destination_root actual_tsv lock
+# The expression is intentionally expanded by the isolated child shell.
+# shellcheck disable=SC2016
+jq -r '@base64' "$expected_jsonl" | xargs -r -n1 -P "$concurrency" bash -euo pipefail -c \
+    'verify_one "$1"' _
+LC_ALL=C sort -o "$actual_tsv" "$actual_tsv"
+cmp "$expected_tsv" "$actual_tsv"
+
+objects=$(wc -l < "$actual_tsv")
+bytes=$(awk -F '\t' '{total += $2} END {print total + 0}' "$actual_tsv")
+object_set_sha256=$(sha256sum "$actual_tsv" | cut -d' ' -f1)
+jq -n \
+    --arg verified_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg destination_root "$destination_root" \
+    --arg object_set_sha256 "$object_set_sha256" \
+    --argjson objects "$objects" \
+    --argjson bytes "$bytes" \
+    '{schema:"carrack-local-materialization-verification/v1",verified_at:$verified_at,destination_root:$destination_root,objects:$objects,bytes:$bytes,object_set_sha256:$object_set_sha256,object_set_exact:true,sizes_exact:true,sha256_exact:true}' \
+    > "$summary"
+cat "$summary"

@@ -1,0 +1,44 @@
+{
+  "schema": "carrack-transfer-composition/v1",
+  "composition_id": "synthetic-r2-staged-copy/v1",
+  "connector_kind": "synthetic-finite-range-archive",
+  "connector_version": "synthetic-finite-range-archive/v1",
+  "legs": [
+    {
+      "role": "source",
+      "pool_id": "synthetic-source-r2",
+      "driver_kind": "cloudflare-r2",
+      "driver_version": "carrack-go-s3/v1",
+      "driver_descriptor_sha256": "7f889580926c6b75bc8bf523579cc636f522d0ce1313d43bdeae63268fdb4a17",
+      "required_operations": [
+        "exact_range_read",
+        "read",
+        "stat"
+      ]
+    },
+    {
+      "role": "intermediate",
+      "pool_id": "synthetic-staging-r2",
+      "driver_kind": "cloudflare-r2",
+      "driver_version": "carrack-go-s3/v1",
+      "driver_descriptor_sha256": "7f889580926c6b75bc8bf523579cc636f522d0ce1313d43bdeae63268fdb4a17",
+      "required_operations": [
+        "conditional_create",
+        "stat",
+        "write"
+      ]
+    },
+    {
+      "role": "sink",
+      "pool_id": "synthetic-sink-r2",
+      "driver_kind": "cloudflare-r2",
+      "driver_version": "carrack-go-s3/v1",
+      "driver_descriptor_sha256": "7f889580926c6b75bc8bf523579cc636f522d0ce1313d43bdeae63268fdb4a17",
+      "required_operations": [
+        "conditional_create",
+        "stat",
+        "write"
+      ]
+    }
+  ]
+}

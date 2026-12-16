@@ -1,0 +1,31 @@
+{
+  "schema": "carrack-transfer-driver/v1",
+  "driver_kind": "aliyun-drive-open",
+  "driver_version": "aliyun-open/v1",
+  "protocol_family": "aliyun-drive-open-api",
+  "capability_generation": "aliyun-live-canary-20260809/v1",
+  "activation": "active",
+  "payload_route": "direct_no_ambient_proxy",
+  "capabilities": {
+    "stat": "supported",
+    "list": "unsupported",
+    "read": "supported",
+    "exact_range_read": "supported",
+    "write": "supported",
+    "conditional_create": "supported",
+    "delete": "unsupported",
+    "multipart_write": "supported",
+    "resumable_multipart": "unsupported",
+    "authoritative_part_listing": "unsupported",
+    "stable_version_identity": "supported",
+    "server_sha256": "unsupported"
+  },
+  "limits": {
+    "maximum_object_bytes": 1073741824,
+    "maximum_range_bytes": 4194304,
+    "minimum_part_bytes": 1,
+    "maximum_part_bytes": 20971520,
+    "maximum_parts": 10000,
+    "maximum_concurrency": 32
+  }
+}

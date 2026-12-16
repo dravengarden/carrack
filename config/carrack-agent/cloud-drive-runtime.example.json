@@ -1,0 +1,22 @@
+{
+  "schema": "carrack-cloud-drive-runtime-config/v1",
+  "destinations": [
+    {
+      "schema": "carrack-cloud-drive-runtime-destination/v1",
+      "destination_id": "aliyun-primary",
+      "destination_generation": "aliyun-primary-20260812",
+      "driver_kind": "aliyun-drive-open",
+      "driver_version": "aliyun-open/v1",
+      "pool_id": "aliyun-primary",
+      "namespace_prefix": "Carrack/destinations/aliyun-primary",
+      "credential_reference": "systemd-credential/aliyun-vault-key",
+      "failure_domain": "aliyun-account-primary",
+      "provider_configuration": {
+        "state": "/var/lib/carrack-cloud-drive/aliyun.credential.json",
+        "key_file": "/run/credentials/carrack-cloud-drive/aliyun-vault-key",
+        "drive_id": "REPLACE_WITH_DRIVE_ID",
+        "root_folder_id": "REPLACE_WITH_ROOT_FOLDER_ID"
+      }
+    }
+  ]
+}

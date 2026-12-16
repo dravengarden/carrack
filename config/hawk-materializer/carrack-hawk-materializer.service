@@ -1,0 +1,48 @@
+[Unit]
+Description=Carrack Hawk exact upload-set materializer
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/carrack/hawk-materializer.env
+ConditionPathExists=/var/lib/carrack-agent/identity/key.pem
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/carrack/hawk-materializer.env
+StateDirectory=carrack-hawk-materializer
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/libexec/carrack-agent run-materializer \
+  --control-endpoint ${CARRACK_CONTROL_ENDPOINT} \
+  --executor-id ${CARRACK_EXECUTOR_ID} \
+  --executor-generation ${CARRACK_EXECUTOR_GENERATION} \
+  --private-key-file /var/lib/carrack-agent/identity/key.pem \
+  --materializer-binary ${CARRACK_MATERIALIZER_BINARY} \
+  --r2-endpoint ${CARRACK_R2_ENDPOINT} \
+  --output-root ${CARRACK_HAWK_OUTPUT_ROOT} \
+  --state-root ${CARRACK_HAWK_STATE_ROOT} \
+  --claim-duration-ms ${CARRACK_MATERIALIZATION_CLAIM_MS} \
+  --poll-seconds ${CARRACK_MATERIALIZATION_POLL_SECONDS}
+Restart=always
+RestartSec=15s
+Nice=5
+CPUWeight=20
+IOWeight=20
+MemoryHigh=512M
+MemoryMax=1G
+TasksMax=64
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+ReadWritePaths=/srv/carrack/tasks /var/lib/carrack-hawk-materializer
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+{
+  "name": "@carrack/control-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev": "wrangler dev",
+    "format": "oxfmt --write src test wrangler.jsonc wrangler.rust.jsonc vitest.config.ts",
+    "format:check": "oxfmt --check src test wrangler.jsonc wrangler.rust.jsonc vitest.config.ts",
+    "lint": "oxlint --type-aware --type-check --report-unused-disable-directives src test vitest.config.ts",
+    "rust:build": "worker-build --release",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260722.1",
+    "@types/node": "26.1.1",
+    "@types/ws": "^8.18.1",
+    "oxfmt": "0.58.0",
+    "oxlint": "1.73.0",
+    "oxlint-tsgolint": "0.24.0",
+    "typescript": "7.0.2",
+    "vitest": "4.1.10",
+    "wrangler": "4.113.0",
+    "ws": "^8.21.1"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "0.3.7",
+    "jose": "6.1.3"
+  }
+}

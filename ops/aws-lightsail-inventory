@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+    printf 'usage: %s REGION\n' "$0" >&2
+    exit 1
+}
+region=$1
+
+work_directory=$(mktemp -d)
+trap 'rm -rf -- "$work_directory"' EXIT
+
+failures=()
+read_inventory() {
+    local permission=$1
+    local output=$2
+    shift 2
+
+    if ! "$@" >"$output"; then
+        failures+=("$permission")
+    fi
+}
+
+read_inventory sts:GetCallerIdentity "$work_directory/identity.json" \
+    aws sts get-caller-identity
+read_inventory lightsail:GetInstances "$work_directory/instances.json" \
+    aws lightsail get-instances --region "$region"
+read_inventory lightsail:GetDisks "$work_directory/disks.json" \
+    aws lightsail get-disks --region "$region"
+read_inventory lightsail:GetStaticIps "$work_directory/static-ips.json" \
+    aws lightsail get-static-ips --region "$region"
+read_inventory lightsail:GetInstanceSnapshots \
+    "$work_directory/instance-snapshots.json" \
+    aws lightsail get-instance-snapshots --region "$region"
+read_inventory lightsail:GetDiskSnapshots "$work_directory/disk-snapshots.json" \
+    aws lightsail get-disk-snapshots --region "$region"
+
+if ((${#failures[@]} > 0)); then
+    printf 'incomplete Lightsail inventory; failed read operations:' >&2
+    printf ' %s' "${failures[@]}" >&2
+    printf '\n' >&2
+    exit 1
+fi
+
+jq -n \
+    --arg region "$region" \
+    --slurpfile identity "$work_directory/identity.json" \
+    --slurpfile instances "$work_directory/instances.json" \
+    --slurpfile disks "$work_directory/disks.json" \
+    --slurpfile static_ips "$work_directory/static-ips.json" \
+    --slurpfile instance_snapshots "$work_directory/instance-snapshots.json" \
+    --slurpfile disk_snapshots "$work_directory/disk-snapshots.json" \
+    '{
+      observed_at: (now | todateiso8601),
+      region: $region,
+      identity: $identity[0],
+      instances: $instances[0].instances,
+      disks: $disks[0].disks,
+      static_ips: $static_ips[0].staticIps,
+      instance_snapshots: $instance_snapshots[0].instanceSnapshots,
+      disk_snapshots: $disk_snapshots[0].diskSnapshots
+    }'

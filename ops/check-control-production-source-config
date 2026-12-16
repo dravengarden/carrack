@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+template="$repo_root/apps/control-worker/wrangler.production.example.jsonc"
+temporary="$(mktemp -d)"
+trap 'rm -rf -- "$temporary"' EXIT
+config="$temporary/wrangler.jsonc"
+if "$repo_root/ops/check-control-deploy-config" "$template" >/dev/null 2>&1; then
+  echo "production gate accepted unresolved placeholders" >&2
+  exit 1
+fi
+sed -e 's/replace-with-cloudflare-account-id/0123456789abcdef0123456789abcdef/g' \
+    -e 's/replace-with-d1-database-id/01234567-89ab-cdef-0123-456789abcdef/g' \
+    -e 's/carrack-control.example.com/carrack.example.com/g' "$template" >"$config"
+
+"$repo_root/ops/check-control-deploy-config" "$config" >/dev/null
+
+# Deployments may supply distinct bucket names, but variables and bindings
+# must always reference the same buckets.
+sed 's/carrack-example-/deployment-fixture-/g' "$config" >"$temporary/custom.jsonc"
+"$repo_root/ops/check-control-deploy-config" "$temporary/custom.jsonc" >/dev/null
+for mutation in '.vars.CARRACK_V2_STAGING_R2_BUCKET_NAME = "wrong-bucket"' \
+                '.r2_buckets[0].bucket_name = .r2_buckets[1].bucket_name'; do
+  jq "$mutation" "$config" >"$temporary/invalid.jsonc"
+  if "$repo_root/ops/check-control-deploy-config" "$temporary/invalid.jsonc" >/dev/null 2>&1; then
+    echo "production gate accepted inconsistent or shared buckets" >&2
+    exit 1
+  fi
+done
+
+# Skipping an image rollout must still enable Container execution on the
+# Durable Object classes in Worker upload metadata.
+missing_containers="$temporary/missing-containers.jsonc"
+jq 'del(.containers)' "$config" >"$missing_containers"
+if "$repo_root/ops/check-control-deploy-config" "$missing_containers" >/dev/null 2>&1; then
+  echo "production gate accepted disabled Container classes" >&2
+  exit 1
+fi
+
+missing_sender="$temporary/missing-sender.jsonc"
+jq 'del(.vars.CARRACK_ALERT_EMAIL_FROM)' "$config" >"$missing_sender"
+if "$repo_root/ops/check-control-deploy-config" "$missing_sender" >/dev/null 2>&1; then
+  echo "production gate accepted missing CARRACK_ALERT_EMAIL_FROM" >&2
+  exit 1
+fi
+
+if rg -q '/home/' "$config"; then
+  echo "production Wrangler config must not bind a developer checkout" >&2
+  exit 1
+fi
+
+for required in \
+  "repo_root=\$(git rev-parse --show-toplevel)" \
+  '"directory": "../control-web/dist/client"' \
+  '"not_found_handling": "single-page-application"' \
+  '"run_worker_first": ["/api/*", "/internal/*", "/healthz"]'; do
+  rg -Fq "$required" "$config" || {
+    echo "production Wrangler config is missing: $required" >&2
+    exit 1
+  }
+done
+
+echo "control production source config accepted"

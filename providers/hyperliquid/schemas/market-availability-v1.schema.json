@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://carrack.local/schemas/hyperliquid/market-availability-v1.schema.json",
+  "title": "Carrack Hyperliquid Market Availability v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "generation_id", "knowledge_cutoff", "markets"],
+  "properties": {
+    "schema": {
+      "const": "carrack-hyperliquid-market-availability/v1"
+    },
+    "generation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "knowledge_cutoff": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "markets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "date",
+          "market_id",
+          "first_observed_at",
+          "last_observed_at",
+          "observed_minute_count",
+          "minute_grid_status",
+          "lifecycle_status",
+          "source_artifact_sha256"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "market_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S+$"
+          },
+          "first_observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "observed_minute_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1440
+          },
+          "minute_grid_status": {
+            "enum": ["complete", "partial"]
+          },
+          "lifecycle_status": {
+            "const": "unknown"
+          },
+          "source_artifact_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    }
+  }
+}

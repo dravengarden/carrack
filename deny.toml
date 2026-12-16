@@ -1,0 +1,49 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (notice, no vulnerability); worker 0.8.5 requires it." },
+]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+skip = [
+  { name = "block-buffer", version = "0.12.1", reason = "Patched P-256 uses digest 0.11 while transport hashing retains digest 0.10" },
+  { name = "cpufeatures", version = "0.3.0", reason = "Patched P-256 uses sha2 0.11 while transport hashing retains sha2 0.10" },
+  { name = "crypto-common", version = "0.2.2", reason = "Patched P-256 uses digest 0.11 while transport hashing retains digest 0.10" },
+  { name = "digest", version = "0.11.3", reason = "Patched P-256 requires digest 0.11 while transport hashing retains digest 0.10" },
+  { name = "getrandom", version = "0.2.17", reason = "Websocket transport retains rand 0.8 while native I/O uses getrandom 0.4" },
+  { name = "hmac", version = "0.12.1", reason = "Transport signing retains hmac 0.12 while patched P-256 requires hmac 0.13" },
+  { name = "rand", version = "0.8.7", reason = "Websocket transport retains tungstenite rand 0.8 while the patched Hickory resolver uses rand 0.10" },
+  { name = "rand_core", version = "0.6.4", reason = "Retained websocket dependencies use rand_core 0.6 while patched P-256 and Hickory use rand_core 0.10" },
+  { name = "sha2", version = "0.11.0", reason = "Patched P-256 requires sha2 0.11 while byte-integrity hashing retains sha2 0.10" },
+  { name = "syn", version = "3.0.3", reason = "workers-rs 0.8.5 macros require syn 3 while the native Rust ecosystem still uses syn 2" },
+  { name = "thiserror", version = "1.0.69", reason = "Websocket transport retains tungstenite 0.24" },
+  { name = "thiserror-impl", version = "1.0.69", reason = "Proc-macro pair for the retained websocket thiserror 1 dependency" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

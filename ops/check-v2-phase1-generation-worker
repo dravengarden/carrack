@@ -1,0 +1,1080 @@
+#!/usr/bin/env bash
+# Local Workerd/D1 route acceptance using the shared canonical recovery types.
+# All signing keys, object identities and publication receipts are synthetic.
+set -euo pipefail
+umask 077
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+state="$(mktemp -d "${TMPDIR:-/tmp}/carrack-v2-gen-local.XXXXXX")"
+pid=""
+stop_worker() {
+  if [[ -n "$pid" ]]; then
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    pid=""
+  fi
+}
+cleanup() {
+  local rc=$?
+  stop_worker
+  if [[ "$rc" != 0 ]]; then
+    for log in "$state"/*/worker.log; do
+      if [[ -s "$log" ]]; then echo "=== $log ===" >&2; tail -40 "$log" >&2; fi
+    done
+    if [[ -s "$state/result.json" ]]; then cat "$state/result.json" >&2; fi
+  fi
+  rm -rf "$state"
+  return "$rc"
+}
+trap cleanup EXIT
+export WRANGLER_SEND_METRICS=false CARGO_INCREMENTAL=0
+python3 - "$root" <<'PYSHADOW'
+# The route wiring is P2-11's work. Exercise the actual shadow Worker CAS
+# statements against the populated P2-01 fixture here, in addition to the
+# unchanged Phase 1 Workerd routes. All keys/identities are synthetic.
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+fixture = root / "ops/check-v2-dual-run-sqlite"
+source = fixture.read_text()
+boundary = "# An audited pause and the independent admission capability"
+assert source.count(boundary) == 1
+ns = {"__file__": str(fixture), "__name__": "shadow_m1_fixture"}
+exec(compile(source.split(boundary)[0], str(fixture), "exec"), ns)
+db, clock = ns["db"], ns["clock"]
+
+def sql(module, constant):
+    source = (root / f"apps/control-worker/src/{module}.rs").read_text()
+    match = re.search(r"const\s+"+constant+r'\s*:\s*&str\s*=\s*"([^"]+)";', source)
+    assert match, constant
+    return match.group(1)
+
+h, compact, now, one, scalar, record, insert, reject = (
+    ns[k] for k in ("h", "compact", "now", "one", "scalar", "record", "insert", "reject")
+)
+enrollment, shadow_id, batch, reserve, capacity, attempt, finish_attempt, final_copy, prove, attest, marker_anchor, drill_batch = (
+    ns[k] for k in ("enrollment", "shadow_id", "batch", "reserve", "capacity", "attempt", "finish_attempt", "final_copy", "prove", "attest", "marker_anchor", "drill_batch")
+)
+small, AUDIT, ACTOR, DAY = (ns[k] for k in ("small","AUDIT","ACTOR","DAY"))
+en, en2 = enrollment(1), enrollment(2)
+
+def rows(query, params):
+    c = db.execute(query, params)
+    return [dict(zip((d[0] for d in c.description), row)) for row in c.fetchall()]
+
+gate = sql("cf_v2_dual_run_enrollment", "INTAKE_GATE_SQL")
+page = sql("cf_v2_dual_run_enrollment", "INTAKE_PAGE_SQL")
+assert one(gate, en, 1, 1, 1) == (en,)
+assert not db.execute(gate, (en,1,2,1)).fetchall()
+
+# The initial fixture tests populated (257), empty and overflow capture.
+# Use the actual Worker keyset query after accepting late pairs, including
+# a late pair below the previous scan cursor.
+initial=rows(page,(en,None,1))
+assert len(initial)==1 and initial[0]["admit"]==0
+batch(1, "worker-next", ["zz-worker"], True)
+selected=rows(page,(en,"old-tail",256))
+assert len(selected)==1 and selected[0]["receipt_key"]=="zz-worker" and selected[0]["admit"]==1
+def admit(pair):
+    assert pair["admit"]==1
+    insert("v2_shadow_intake",enrollment_id=en,**{k:v for k,v in pair.items() if k!="admit"},admitted_at_ms=now())
+admit(selected[0])
+seq1=scalar("SELECT max(intake_seq) FROM v2_shadow_intake")
+batch(1, "worker-lower", ["00-worker-lower"], True)
+assert not rows(page,(en,"zz-worker",256))
+selected=[p for p in rows(page,(en,None,2)) if p["admit"]==1]
+assert len(selected)==1 and selected[0]["receipt_key"]=="00-worker-lower"
+admit(selected[0])
+assert scalar("SELECT max(intake_seq) FROM v2_shadow_intake")>seq1
+
+# A second V1 materialization attempt with the same receipt identity is a
+# conflict, not a new eligible intake. This is disposable source history,
+# not a shadow writer modifying V1 receipts.
+db.execute("SAVEPOINT pairing_conflict")
+old="inflight"
+for table in ("task_attempts","task_attempt_results","materialization_obligations","task_materialization_receipts"):
+    previous=record(table,"task_id=? AND attempt=1",(old,))
+    previous["attempt"]=2
+    if table=="task_attempt_results":
+        previous["report_sha256_hex"]=h("new-materialization-report")
+    if table=="task_materialization_receipts":
+        previous["receipt_sha256_hex"]=h("new-materialization-receipt")
+        previous["local_logical_path"]=f"/carrack/tasks/{old}/attempt-2/raw"
+    insert(table,**previous)
+db.execute("UPDATE tasks SET attempt_count=2 WHERE task_id=?",(old,))
+assert scalar("SELECT count(*) FROM v2_shadow_receipt_pair_conflicts WHERE enrollment_id=?",en)>0
+assert any(r["receipt_key"]=="a-inflight" and r["admit"]==2 for r in rows(page,(en,None,256)))
+db.execute("ROLLBACK TO pairing_conflict")
+db.execute("RELEASE pairing_conflict")
+
+# The exact scope probe includes both freshness views, current policy and
+# capability revisions, the integrity hold, and sealed baseline.
+scope=sql("cf_v2_generation_reservation","RESERVE_SCOPE_SQL")
+def scope_params(n):
+    e=enrollment(n)
+    p=record("v2_shadow_current_policies","enrollment_id=?",(e,))
+    c=record("v2_shadow_capabilities","enrollment_id=?",(e,))
+    i=record("v2_shadow_integrity_holds","enrollment_id=?",(e,))
+    return (e,p["activation_seq"],p["revision"],h("policy-"+shadow_id(n)),c["revision"],i["revision"],f"keyring-{n}",1)
+assert rows(scope,scope_params(1))
+for state in ("paused","closed"):
+    db.execute("SAVEPOINT state_test")
+    insert("v2_shadow_policy_state_events",enrollment_id=en,revision=2,activation_seq=1,state=state,
+           operation_id=f"worker-{state}",request_sha256_hex=h(state),actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+    assert not rows(gate,(en,1,2,1))
+    assert not rows(scope,scope_params(1))
+    db.execute("ROLLBACK TO state_test")
+    db.execute("RELEASE state_test")
+db.execute("SAVEPOINT freshness")
+t=now()
+clock[0]=t+DAY
+assert not rows(scope,scope_params(1))
+ns["refresh_sink"](1)
+assert rows(scope,scope_params(1))
+clock[0]=t+36*60*60*1000
+ns["refresh_sink"](1)
+assert not rows(scope,scope_params(1))
+db.execute("ROLLBACK TO freshness")
+db.execute("RELEASE freshness")
+clock[0]=t
+
+# Run the Worker window-member insertion with exact receipt/claim revision
+# fields. A stale revision or changed receipt is a transaction error, not
+# an acknowledged partial claim.
+members_sql=sql("cf_v2_generation_reservation","WINDOW_MEMBERS_SQL")
+db.execute("SAVEPOINT member_test")
+res="member-probe"
+ns["estimate"](1,res)
+values=ns["reservation_fields"](1,res,small)
+insert("v2_shadow_generations",**values)
+insert("v2_shadow_windows",reservation_id=res,source_manifest_sha256_hex=h("source"),source_pin_sha256_hex=h("pin"),
+       member_count=1,layout_spec_ref="hyperliquid-realtime/v1",encoder_revision="encoder-v4",
+       retained_until_ms=now()+DAY,frozen_at_ms=now())
+pair=record("v2_shadow_intake","intake_seq=?",(ns["i1"],))
+pair={key:pair[key] for key in ("stream_id","receipt_key","receipt_sha256_hex","batch_task_id","materialization_attempt","materialization_receipt_sha256_hex")}
+member=dict(intake_seq=ns["i1"],expected_claim_revision=0,accepted_pair=pair,source_pin_sha256_hex=h("pin-member"))
+reject(lambda:db.execute(members_sql,(res,en,compact([member|{"expected_claim_revision":1}]),0)))
+reject(lambda:db.execute(members_sql,(res,en,compact([member|{"accepted_pair":pair|{"materialization_attempt":2}}]),0)))
+assert db.execute(members_sql,(res,en,compact([member]),0)).rowcount==1
+assert one("SELECT reservation_id,state,revision FROM v2_shadow_current_claims WHERE intake_seq=?",ns["i1"])==(res,"claimed",1)
+db.execute("ROLLBACK TO member_test")
+db.execute("RELEASE member_test")
+
+commit_sql=sql("cf_v2_phase1_generation","COMMIT_CAS_SQL")
+loss_sql=sql("cf_v2_phase1_generation","OPEN_LOSS_SQL")
+abandon_sql=sql("cf_v2_phase1_generation","ABANDON_CAS_SQL")
+fence_sql=sql("cf_v2_phase1_generation","FENCE_ABANDONMENT_SQL")
+drain_sql=sql("cf_v2_phase1_generation","DRAIN_ABANDONMENT_SQL")
+winners_sql=sql("cf_v2_phase1_generation","WINNERS_SQL")
+drill_sql=sql("cf_v2_phase1_drill","DRILL_RECEIPT_SQL")
+stage_sql=sql("cf_v2_phase1_stage_results","LIVE_STAGE_SQL")
+accept_stage_sql=sql("cf_v2_phase1_stage_results","ACCEPT_STAGE_SQL")+f" WHERE EXISTS({stage_sql})"
+
+def integrity(n):
+    return scalar("SELECT revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(n))
+
+def commit_args(n,res,revision=None):
+    g=record("v2_shadow_generations","reservation_id=?",(res,))
+    return (enrollment(n),res,g["generation_seq"],now(),AUDIT,1,integrity(n) if revision is None else revision,
+            f"keyring-{n}",1,h("frozen-"+res),None,None,None)
+
+def loss_args(n,res,incident,kind="committed_loss",ordinal=None,revision=None):
+    g=record("v2_shadow_generations","reservation_id=?",(res,))
+    return (incident,enrollment(n),res,"proof-"+res if kind=="committed_loss" else None,ordinal,
+            kind,h("loss-"+incident),now(),ACTOR,AUDIT,g["generation_seq"],integrity(n) if revision is None else revision)
+
+def fill_winners(n,res):
+    for ordinal in small:
+        final_copy(n,res,ordinal)
+    assert len(rows(winners_sql,(res,)))==len(small)
+
+def accept_commit(n,res):
+    prove(res,n); attest(res)
+    args=commit_args(n,res)
+    assert db.execute(commit_sql,args).rowcount==1
+    assert one("SELECT reservation_id,generation_seq FROM v2_shadow_heads WHERE archive_id=?",shadow_id(n))==(res,args[2])
+    assert scalar("SELECT count(*) FROM v2_shadow_marker_intents WHERE reservation_id=?",res)==1
+    assert scalar("SELECT count(*) FROM v2_shadow_scrub_intents WHERE reservation_id=?",res)==3
+    assert db.execute(commit_sql,args).rowcount==0  # terminal replay cannot mutate
+
+reserve(1,"worker-first",small,ns["i1"])
+fill_winners(1,"worker-first")
+accept_commit(1,"worker-first")
+anchor=marker_anchor(1,"worker-first")
+drill_batch(1,anchor,"worker-first-drill",["worker-first"])
+b=record("v2_shadow_drill_batches","batch_id='worker-first-drill'")
+a=record("v2_shadow_head_anchors","enrollment_id=? AND anchor_revision=?",(en,anchor))
+
+def receipt_args(rid,mode,domain,validity_ms=90*DAY):
+    return (rid,b["batch_id"],mode,domain,"signer-"+domain[-1],a["anchor_sha256_hex"],b["target_set_sha256_hex"],
+            h(rid),a["retained_metadata_sha256_hex"],now(),now()+validity_ms,en,anchor)
+
+def seal_drill(rid):
+    p=record("v2_shadow_proofs","reservation_id='worker-first'")
+    insert("v2_shadow_drill_generation_evidence",receipt_id=rid,reservation_id="worker-first",generation_seq=1,proof_id=p["proof_id"],
+           checkpoint_sha256_hex=p["checkpoint_sha256_hex"],authority_digest_hex=p["authority_digest_hex"],replica_root_sha256_hex=p["replica_root_sha256_hex"],
+           namespace_root_sha256_hex=p["namespace_root_sha256_hex"],disposition="qualified",evidence_sha256_hex=h(rid+"evidence"))
+    insert("v2_shadow_drill_seals",receipt_id=rid,sealed_at_ms=now())
+
+# The historical qualification snapshot in migration 0128 counts both
+# sealed qualified modes, even if their receipt validity windows never
+# overlap. It does not authorize live retirement on expired evidence.
+db.execute("SAVEPOINT nonoverlapping_drills")
+t=now()
+assert db.execute(drill_sql,receipt_args("worker-api-expired","api_clean_restore","offline-a",1000)).rowcount==1
+seal_drill("worker-api-expired")
+clock[0]=t+2000
+assert db.execute(drill_sql,receipt_args("worker-local-later","local_dir_restore","offline-b")).rowcount==1
+seal_drill("worker-local-later")
+assert not scalar("SELECT count(*) FROM v2_shadow_drill_qualification WHERE reservation_id='worker-first'")
+before=one("SELECT open_incidents,revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en)
+assert db.execute(loss_sql,loss_args(1,"worker-first","loss-disjoint-drills")).rowcount==1
+assert scalar("SELECT lost_before_qualification FROM v2_shadow_loss_incidents WHERE incident_id='loss-disjoint-drills'")==0
+assert one("SELECT open_incidents,revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en)==(before[0]+1,before[1]+1)
+db.execute("ROLLBACK TO nonoverlapping_drills")
+db.execute("RELEASE nonoverlapping_drills")
+clock[0]=t
+
+assert db.execute(drill_sql,receipt_args("worker-api","api_clean_restore","offline-a")).rowcount==1
+seal_drill("worker-api")
+assert db.execute(drill_sql,receipt_args("worker-same-domain","local_dir_restore","offline-a")).rowcount==0
+assert not scalar("SELECT count(*) FROM v2_shadow_drill_qualification WHERE reservation_id='worker-first'")
+assert db.execute(drill_sql,receipt_args("worker-local","local_dir_restore","offline-b")).rowcount==1
+seal_drill("worker-local")
+assert scalar("SELECT count(*) FROM v2_shadow_drill_qualification WHERE reservation_id='worker-first'")==1
+insert("v2_shadow_drill_batch_completions",batch_id=b["batch_id"],completed_at_ms=now(),evidence_sha256_hex=h("worker-drill"),audit_reason=AUDIT)
+
+# Both serialized race orderings. A successful commit remains immutable
+# if the incident follows it; loss-first fences the commit and the same
+# reservation is abandoned only after drain.
+db.execute("SAVEPOINT commit_wins")
+reserve(1,"winner-of-race",small,ns["i2"])
+fill_winners(1,"winner-of-race")
+accept_commit(1,"winner-of-race")
+assert db.execute(loss_sql,loss_args(1,"worker-first","loss-after-commit")).rowcount==1
+assert scalar("SELECT state FROM v2_shadow_generations WHERE reservation_id='winner-of-race'")=="committed"
+assert scalar("SELECT count(*) FROM v2_shadow_abandonment_intents WHERE reservation_id='winner-of-race'")==0
+db.execute("ROLLBACK TO commit_wins")
+db.execute("RELEASE commit_wins")
+
+def stage_arguments(n,reservation,ordinal,stage,repair=False):
+    g=record("v2_shadow_generations","reservation_id=?",(reservation,))
+    plan=record("v2_shadow_object_plan","reservation_id=? AND ordinal=?",(reservation,ordinal))
+    receipt=record("v2_shadow_r2_evidence","attempt_id=?",(stage,))
+    grant=record("v2_shadow_attempt_grants","attempt_id=?",(stage,))
+    revision=grant["attempt_set_revision"]
+    task_id="task-"+stage
+    kind="repair_stage" if repair else "stage"
+    side=compact({"stage_binding":{"attempt_id":stage,"attempt_set_revision":revision}})
+    side_digest=h(side)
+    ns["task"](task_id,shadow_id(n),"v2.shadow."+kind.replace("_","-"),1,plan["plaintext_bytes"],"worker-stage",state="pending")
+    t=record("tasks","task_id=?",(task_id,))
+    insert("v2_shadow_task_specs",task_id=task_id,operation_id="op-"+task_id,request_sha256_hex=h(task_id),enrollment_id=enrollment(n),
+           archive_id=shadow_id(n),reservation_id=reservation,generation_seq=g["generation_seq"],ordinal=ordinal,attempt_set_revision=revision,
+           kind=kind,member_root_sha256_hex=t["member_set_root_hex"],plan_binding_digest_hex=plan["plan_binding_digest_hex"],
+           member_count=t["member_count"],source_bytes=t["source_bytes"],destination_bytes_limit=t["destination_bytes_limit"],network_bytes_limit=t["network_bytes_limit"],
+           runtime_limit_ms=t["runtime_limit_ms"],deadline_ms=t["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+           side_spec_json=side,side_spec_sha256_hex=side_digest)
+    lease=h("lease-"+stage)
+    insert("task_attempts",task_id=task_id,attempt=1,executor_id="hawk",executor_generation=1,lease_token_hash_hex=lease,
+           leased_at_ms=now(),lease_expires_at_ms=now()+30000)
+    insert("v2_shadow_task_lease_bindings",task_id=task_id,attempt=1,reservation_id=reservation,attempt_set_revision=revision,
+           side_spec_sha256_hex=side_digest,lease_token_hash_hex=lease,leased_at_ms=now())
+    db.execute("UPDATE tasks SET state='running',lease_token_hash_hex=?,lease_expires_at_ms=? WHERE task_id=?",(lease,now()+30000,task_id))
+    return (task_id,1,side_digest,enrollment(n),shadow_id(n),reservation,g["generation_seq"],ordinal,stage,plan["plan_binding_digest_hex"],
+            plan["plaintext_bytes"],plan["plaintext_sha256_hex"],plan["frame_manifest_digest_hex"],receipt["bucket"],
+            receipt["physical_key"],receipt["incarnation_id"],receipt["r2_etag"],grant["grant_id"],grant["grant_revision"],grant["binding_sha256_hex"],revision,int(repair))
+
+def cancel_stage(task_id):
+    db.execute("UPDATE task_attempts SET finished_at_ms=?,outcome='cancelled' WHERE task_id=? AND attempt=1",(now(),task_id))
+    db.execute("UPDATE tasks SET state='cancelled' WHERE task_id=?",(task_id,))
+
+reserve(1,"worker-head",small,seq1)
+fill_winners(1,"worker-head")
+accept_commit(1,"worker-head")
+anchor=marker_anchor(1,"worker-head")
+# With the same freshly anchored head, the Wave 1 lane admits ordinary work
+# before the drill freeze and committed-loss hold.
+assert rows(scope,scope_params(1))
+preempt=reserve(1,"worker-preempt",small,ns["i2"])
+stage=attempt(1,"worker-preempt","D0","staging")
+params=stage_arguments(1,"worker-preempt","D0",stage)
+task_id=params[0]
+assert rows(stage_sql,params)
+for index,value in [(1,2),(5,"stale-reservation"),(6,1),(7,"R0"),(8,"stale-attempt"),(17,"stale-grant"),(18,2),(19,h("stale-grant"))]:
+    changed=list(params);changed[index]=value
+    assert not rows(stage_sql,changed),(index,value)
+# A frozen batch and the confirmed-loss event both fence live authority.
+live_attempt=attempt(1,"worker-preempt","R0","staging",finish=False)
+drill_batch(1,anchor,"worker-frozen",["worker-head"],reason="quarterly")
+assert not rows(stage_sql,params)
+assert db.execute(loss_sql,loss_args(1,"worker-first","worker-loss")).rowcount==1
+assert one("SELECT reason,incident_id FROM v2_shadow_abandonment_intents WHERE reservation_id='worker-preempt'")==("repair_preemption","worker-loss")
+assert db.execute(commit_sql,commit_args(1,"worker-preempt")).rowcount==0
+reject(lambda:insert("v2_shadow_abandonment_reconciliations",reservation_id="worker-preempt",reconciliation_sha256_hex=h("worker-drain"),
+                     reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT))
+finish_attempt(live_attempt,"dead_uncertain")
+# Even after the grants/attempts drain, the selected task lease must drain.
+reject(lambda:insert("v2_shadow_abandonment_reconciliations",reservation_id="worker-preempt",reconciliation_sha256_hex=h("worker-drain"),
+                     reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT),"leased work")
+cancel_stage(task_id)
+insert("v2_shadow_abandonment_reconciliations",reservation_id="worker-preempt",reconciliation_sha256_hex=h("worker-drain"),
+       reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+charged=ns["pending_occupancy"]("worker-preempt")
+assert db.execute(abandon_sql,(en,"worker-preempt",preempt["generation_seq"],"repair_preemption","wrong-loss",now(),AUDIT,"ordinary")).rowcount==0
+assert db.execute(abandon_sql,(en,"worker-preempt",preempt["generation_seq"],"repair_preemption","worker-loss",now(),AUDIT,"ordinary")).rowcount==1
+assert ns["pending_occupancy"]("worker-preempt")==charged
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",ns["i2"])==("pending",None)
+assert scalar("SELECT reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))=="worker-head"
+assert not rows(stage_sql,params)
+
+# Drive the actual M2 CAS statements against the same frozen/failed batch.
+# The newer head is distinct from the earlier affected window.
+reservation_module="cf_v2_generation_reservation"
+generation_module="cf_v2_phase1_generation"
+original_sql=sql(reservation_module,"ORIGINAL_WINDOW_SQL")
+successor_scope=sql(reservation_module,"SUCCESSOR_SCOPE_SQL")
+successor_sql=sql(reservation_module,"SUCCESSOR_RESERVE_SQL")
+authority_sql=sql(reservation_module,"SUCCESSOR_AUTHORITY_SQL")
+window_sql=sql(reservation_module,"SUCCESSOR_WINDOW_SQL")
+repair_sql=sql("cf_v2_dual_run_enrollment","REPAIR_CAPABILITY_SQL")
+ordinal_sql=sql(generation_module,"LIVE_REPAIR_ORDINAL_SQL")
+replace_sql=sql(reservation_module,"REPLACE_ATTEMPT_SET_SQL")
+release_refs_sql=sql(reservation_module,"RELEASE_OLD_CIPHERTEXT_REFS_SQL")
+release_allocations_sql=sql(reservation_module,"RELEASE_OLD_ALLOCATIONS_SQL")
+replacement_geometry=sql(reservation_module,"REPLACEMENT_GEOMETRY_SQL")
+allocate_sql=f"WITH eligible AS ({replacement_geometry}) "+sql(reservation_module,"ALLOCATE_REPLACEMENT_SQL")
+signed_link_sql=sql(generation_module,"SIGNED_LINK_SQL")
+qualification_sql=sql("cf_v2_phase1_drill","SUCCESSOR_QUALIFICATION_SQL")
+frozen_row_sql=sql(generation_module,"FROZEN_ROW_SQL")
+committed_sql=sql(generation_module,"COMMITTED_AUTHORITY_SQL")
+lineage_sql=sql(generation_module,"SUCCESSOR_LINEAGE_SQL")
+committed_link_sql=sql(generation_module,"COMMITTED_SUCCESSOR_LINK_SQL")
+successor_scope=f"WITH original_window AS ({original_sql}), candidate AS ({successor_scope})"
+def caprev():
+    return scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en)
+
+def stop_repair(mode):
+    if mode=="disabled":
+        db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,repair_enabled=0 WHERE enrollment_id=?",(en,))
+    else:
+        insert("v2_shadow_policy_state_events",enrollment_id=en,revision=scope_params(1)[2]+1,activation_seq=1,state="closed",
+               operation_id="worker-close-repair",request_sha256_hex=h("worker-close-repair"),actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+    assert not rows(repair_sql,(en,))
+
+def repair_pin(affected,incident,ordinal=None):
+    g=record("v2_shadow_generations","reservation_id=?",(affected,))
+    w=record("v2_shadow_windows","reservation_id=?",(affected,))
+    pin="pin-"+incident
+    plan=scalar("SELECT plan_binding_digest_hex FROM v2_shadow_object_plan WHERE reservation_id=? AND ordinal=?",affected,ordinal) if ordinal else None
+    insert("v2_shadow_repair_source_pins",pin_id=pin,incident_id=incident,affected_reservation_id=affected,
+           source_manifest_sha256_hex=w["source_manifest_sha256_hex"],ordinal=ordinal,plan_binding_digest_hex=plan,
+           source_pin_sha256_hex=h(pin),logical_membership_root_sha256=g["logical_membership_root_sha256"],
+           namespace_root_sha256=g["namespace_root_sha256"],verification_sha256_hex=h("verified-"+pin),
+           verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+    return pin
+
+def successor_args(res,affected,incident,pin):
+    g=ns["reservation_fields"](1,res,small,(incident,affected))
+    affected_seq=scalar("SELECT generation_seq FROM v2_shadow_generations WHERE reservation_id=?",affected)
+    return (en,incident,affected,affected_seq,"proof-"+affected,affected,
+            g["activation_seq"],scope_params(1)[2],scope_params(1)[3],caprev(),integrity(1),"keyring-1",1,pin,
+            g["generation_seq"],g["predecessor_reservation_id"],g["predecessor_checkpoint_sha256"],
+            res,g["reserved_checkpoint_sha256"],g["namespace_root_sha256"],g["logical_membership_root_sha256"],
+            g["planned_stored_bytes"],g["planned_r2_footprint_bytes"],g["expected_capacity_revision"],
+            g["planned_object_count"],g["max_ordinal_bytes"],g["reserved_at_ms"],g["operation_id"],g["request_sha256_hex"],ACTOR,AUDIT)
+
+def write_successor(args):
+    res=args[17]
+    db.execute(successor_scope+" "+successor_sql,args)
+    db.execute(authority_sql,(res,args[1],args[2],args[4],args[5],args[13],h("repair-"+res),now()))
+    assert db.execute(window_sql,(res,now())).rowcount==1
+    for entry in rows("SELECT * FROM v2_shadow_object_plan WHERE reservation_id=? ORDER BY ordinal",(args[5],)):
+        entry["reservation_id"]=res
+        if entry["role"]=="data":
+            reject(lambda:insert("v2_shadow_object_plan",**(entry|{"first_member_ordinal":1})),"original data geometry")
+        insert("v2_shadow_object_plan",**entry)
+    insert("v2_shadow_generation_signing_keys",reservation_id=res,signer_key_id="signer",verifying_key_b64="a"*44,
+           signed_checkpoint_b64="signed-fixture",checkpoint_sha256_hex=args[18],physical_plan_root_sha256_hex=h("physical-"+res),
+           frozen_plan_digest_hex=h("frozen-"+res),frozen_at_ms=now())
+    ns["bind_escrow"](1,res)
+
+# A failed result seals against the old anchor, leaving its freeze active.
+b=record("v2_shadow_drill_batches","batch_id='worker-frozen'")
+a=record("v2_shadow_head_anchors","enrollment_id=? AND anchor_revision=?",(en,anchor))
+assert db.execute(drill_sql,receipt_args("worker-failed","api_clean_restore","offline-a")).rowcount==1
+for window,disposition,incident in [("worker-first","excluded_confirmed_loss","worker-loss"),("worker-head","failed",None)]:
+    g=record("v2_shadow_generations","reservation_id=?",(window,))
+    p=record("v2_shadow_proofs","reservation_id=?",(window,))
+    insert("v2_shadow_drill_generation_evidence",receipt_id="worker-failed",reservation_id=window,generation_seq=g["generation_seq"],
+           proof_id=p["proof_id"],checkpoint_sha256_hex=p["checkpoint_sha256_hex"],authority_digest_hex=p["authority_digest_hex"],
+           replica_root_sha256_hex=p["replica_root_sha256_hex"],namespace_root_sha256_hex=p["namespace_root_sha256_hex"],
+           disposition=disposition,incident_id=incident,evidence_sha256_hex=h("failed-drill-"+window))
+insert("v2_shadow_drill_seals",receipt_id="worker-failed",sealed_at_ms=now())
+assert scalar("SELECT drill_hold FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en)==1
+
+successor="worker-successor"
+pin=repair_pin("worker-first","worker-loss")
+ns["estimate"](1,successor)
+assert not rows(repair_sql,(en,))
+reject(lambda:write_successor(successor_args(successor,"worker-first","worker-loss",pin)))
+ns["estimate"](1,"worker-ordinary-held")
+def reject_ordinary_while_held():
+    reject(lambda:insert("v2_shadow_generations",**ns["reservation_fields"](1,"worker-ordinary-held",small)),
+           "ordinary shadow continuation requires fresh dual anchor and unfrozen bounded drill batch")
+assert not rows(scope,scope_params(1))
+reject_ordinary_while_held()
+ns["capability"](1,2)
+assert rows(repair_sql,(en,))
+db.execute("SAVEPOINT disabled")
+db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,repair_enabled=0 WHERE enrollment_id=?",(en,))
+assert not rows(repair_sql,(en,))
+reject(lambda:write_successor(successor_args(successor,"worker-first","worker-loss",pin)))
+db.execute("ROLLBACK TO disabled")
+db.execute("RELEASE disabled")
+reject_ordinary_while_held()
+
+# Also admit a repair whose affected proof is the head, without advancing
+# the head at reservation. Roll back this competing target before non-head K.
+db.execute("SAVEPOINT head_target")
+assert db.execute(loss_sql,loss_args(1,"worker-head","worker-head-loss")).rowcount==1
+head_pin=repair_pin("worker-head","worker-head-loss")
+write_successor(successor_args(successor,"worker-head","worker-head-loss",head_pin))
+assert one("SELECT generation_seq,reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))==(2,"worker-head")
+assert one("SELECT generation_seq,predecessor_reservation_id FROM v2_shadow_generations WHERE reservation_id=?",successor)==(3,"worker-head")
+
+# An admitted successor can be fenced and finalized under either stop. Its
+# verified physical copy holds the global slot until exact fenced absence.
+for mode in ("disabled","closed"):
+    db.execute("SAVEPOINT stopped_successor")
+    staged=attempt(1,successor,"D0","staging")
+    staged_args=stage_arguments(1,successor,"D0",staged,repair=True)
+    stop_repair(mode)
+    checkpoint=scalar("SELECT reserved_checkpoint_sha256 FROM v2_shadow_generations WHERE reservation_id=?",successor)
+    fence=(en,successor,3,checkpoint,"reconciled_failure",now(),ACTOR,AUDIT,"successor_repair")
+    assert db.execute(fence_sql,fence[:3]+(h("stale-checkpoint"),*fence[4:])).rowcount==0
+    assert db.execute(fence_sql,fence[:-1]+("ordinary",)).rowcount==0
+    assert db.execute(fence_sql,fence).rowcount==1
+    drain=(successor,en,3,"reconciled_failure",None,h("stopped-successor-drain"),now(),ACTOR,AUDIT,"successor_repair")
+    reject(lambda:db.execute(drain_sql,drain),"leased work")
+    cancel_stage(staged_args[0])
+    reject(lambda:db.execute(drain_sql,drain[:3]+("missing_source",*drain[4:])),"requires fenced live reservation")
+    assert db.execute(drain_sql,drain).rowcount==1
+    assert db.execute(abandon_sql,(en,successor,3,"reconciled_failure",None,now(),AUDIT,"successor_repair")).rowcount==1
+    assert scalar("SELECT reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))=="worker-head"
+    assert scalar("SELECT count(*) FROM v2_shadow_incident_resolutions WHERE incident_id='worker-head-loss'")==0
+    release_slot="UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1 WHERE singleton=1 AND reservation_id=?"
+    reject(lambda:db.execute(release_slot,(successor,)),"terminal exact drain")
+    ns["arm_retirement"](1)
+    before_absence=now()
+    clock[0]+=720000
+    ns["retire_copy"](staged,"abandoned")
+    assert db.execute(release_slot,(successor,)).rowcount==1
+    assert one("SELECT reservation_id FROM v2_shadow_successor_capacity")== (None,)
+    assert capacity()[2]==0
+    db.execute("ROLLBACK TO stopped_successor")
+    db.execute("RELEASE stopped_successor")
+    clock[0]=before_absence
+db.execute("ROLLBACK TO head_target")
+db.execute("RELEASE head_target")
+
+args=successor_args(successor,"worker-first","worker-loss",pin)
+for index,value in [(1,"wrong-incident"),(3,2),(4,"proof-worker-head"),(5,"worker-head"),(9,caprev()-1),
+                    (13,"wrong-pin"),(14,2),(15,"worker-first"),(16,h("stale-head")),
+                    (19,h("wrong-namespace")),(20,h("wrong-members")),(23,capacity()[-1]-1)]:
+    changed=list(args)
+    changed[index]=value
+    reject(lambda:write_successor(changed))
+initial_capacity=capacity()
+write_successor(args)
+assert one("SELECT generation_seq,predecessor_reservation_id FROM v2_shadow_generations WHERE reservation_id=?",successor)==(preempt["generation_seq"],"worker-head")
+assert one("SELECT incident_id,affected_reservation_id,affected_proof_id,original_window_reservation_id FROM v2_shadow_repair_authorities WHERE reservation_id=?",successor)==(
+    "worker-loss","worker-first","proof-worker-first","worker-first")
+assert one("SELECT reservation_id,planned_bytes FROM v2_shadow_successor_capacity JOIN v2_shadow_successor_claims USING(reservation_id)")==(
+    successor,args[22])
+assert capacity()[0]==initial_capacity[0]+args[22] and capacity()[1]==initial_capacity[1]
+assert capacity()[2]==args[22] and capacity()[3]==initial_capacity[3]
+assert not scalar("SELECT count(*) FROM v2_shadow_window_members WHERE reservation_id=?",successor)
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",ns["i2"])==("pending",None)
+res=successor
+seq=args[14]
+
+# The initial successor slot permits only repair-stage acceptance. A newly
+# confirmed ordinal loss fences that stage even before the revision advances.
+def ordinal_args(revision):
+    return (en,res,seq,"D0",revision,caprev())
+assert rows(ordinal_sql,ordinal_args(1))
+first_stage=attempt(1,res,"D0","staging")
+first_stage_args=stage_arguments(1,res,"D0",first_stage,repair=True)
+assert rows(stage_sql,first_stage_args)
+assert not rows(stage_sql,first_stage_args[:-1]+(0,))
+db.execute("SAVEPOINT repair_disabled")
+db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,repair_enabled=0 WHERE enrollment_id=?",(en,))
+assert db.execute(accept_stage_sql,first_stage_args+(h("capability-disabled"),now())).rowcount==0
+db.execute("ROLLBACK TO repair_disabled")
+db.execute("RELEASE repair_disabled")
+cipher=final_copy(1,res,"D0",reuse=attempt(1,res,"D0","seal"))
+final_copy(1,res,"R0")
+plan=record("v2_shadow_object_plan","reservation_id=? AND ordinal='D0'",(res,))
+cipher_tuple=rows(sql(generation_module,"RETAINED_CIPHERTEXT_SQL"),(res,"D0",1))
+assert cipher_tuple==[]
+cipher_tuple=record("v2_shadow_r2_evidence","attempt_id=?",(cipher,))
+cipher_tuple={k:cipher_tuple[k] for k in ("attempt_id","bucket","physical_key","incarnation_id","r2_etag","encoded_bytes","sha256_hex")}
+assert db.execute(loss_sql,loss_args(1,res,"worker-sink-loss","precommit_loss","D0")).rowcount==1
+assert not rows(stage_sql,first_stage_args)
+reject(lambda:prove(res,1),"shadow proof")
+
+def replacement_args(revision,incident,source):
+    return (en,res,seq,"D0",revision,caprev(),incident,now(),plan["plan_binding_digest_hex"],compact(source))
+def replace(revision,incident,source):
+    params=replacement_args(revision,incident,source)
+    db.execute(replace_sql,params)
+    db.execute(release_refs_sql,(res,"D0",revision+1,now()))
+    db.execute(release_allocations_sql,(res,"D0",revision+1,h("replacement-"+incident),now()))
+
+retained=dict(kind="sink_only",ciphertext=cipher_tuple)
+reject(lambda:replace(1,"worker-sink-loss",retained|{"ciphertext":cipher_tuple|{"incarnation_id":"wrong"}}))
+reject(lambda:replace(2,"worker-sink-loss",retained))
+before=capacity()
+replace(1,"worker-sink-loss",retained)
+assert capacity()==before
+reject(lambda:replace(1,"worker-sink-loss",retained))
+assert scalar("SELECT revision FROM v2_shadow_current_attempt_slots WHERE reservation_id=? AND ordinal='D0'",res)==2
+assert not rows(ordinal_sql,ordinal_args(1)) and rows(ordinal_sql,ordinal_args(2))
+assert rows(sql(generation_module,"RETAINED_CIPHERTEXT_SQL"),(res,"D0",2))==[cipher_tuple]
+assert not rows(stage_sql,first_stage_args) and not rows(stage_sql,first_stage_args[:-2]+(2,1))
+assert db.execute(accept_stage_sql,first_stage_args+(h("late-stage-result"),now())).rowcount==0
+cancel_stage(first_stage_args[0])
+for kind in ("staging","seal","sink_copy"):
+    reject(lambda:attempt(1,res,"D0",kind,revision=1,suffix="-stale",finish=False),"current slot")
+reject(lambda:attempt(1,res,"D0","staging",revision=2,finish=False),"current slot")
+old_attempt=record("v2_shadow_attempt_grants","attempt_id=?",(cipher,))
+reject(lambda:insert("v2_shadow_attempt_grants",**(old_attempt|{"grant_id":"stale-seal-grant","grant_revision":2})),"current reservation/revision")
+final_copy(1,res,"D0",2,reuse=cipher)
+assert capacity()==before
+assert not scalar("SELECT count(*) FROM v2_shadow_current_sink_winners WHERE reservation_id=? AND ordinal='D0'",res)
+ns["resolve_loss"]("worker-sink-loss",res)
+assert scalar("SELECT revision FROM v2_shadow_current_sink_winners WHERE reservation_id=? AND ordinal='D0'",res)==2
+stale_winners=rows(winners_sql,(res,))
+
+# A second confirmed loss requires reconstruction of the same frozen
+# ordinal. No capacity is made available until every old copy is absent.
+assert db.execute(loss_sql,loss_args(1,res,"worker-restage-loss","precommit_loss","D0")).rowcount==1
+pin=repair_pin(res,"worker-restage-loss","D0")
+replace(2,"worker-restage-loss",dict(kind="reconstruction",source_pin_id=pin))
+assert [r[0] for r in db.execute("SELECT revision FROM v2_shadow_attempt_sets WHERE reservation_id=? AND ordinal='D0' ORDER BY revision",(res,))]==[1,2,3]
+assert not rows(ordinal_sql,ordinal_args(3))
+db.execute(allocate_sql,ordinal_args(3)+(capacity()[-1],now()))
+assert scalar("SELECT changes()")==0
+reject(lambda:attempt(1,res,"D0","staging",revision=3,finish=False),"preallocated")
+assert not scalar("SELECT count(*) FROM v2_shadow_copy_references WHERE holder_reservation_id=? AND released_at_ms IS NULL",res)
+ns["arm_retirement"](1)
+clock[0]+=720000
+ns["retire_copy"](first_stage,"superseded_revision")
+db.execute(allocate_sql,ordinal_args(3)+(capacity()[-1],now()))
+assert scalar("SELECT changes()")==0
+ns["retire_copy"](cipher,"superseded_revision")
+before=capacity()
+reject(lambda:db.execute(allocate_sql,ordinal_args(3)+(before[-1]-1,now())),"full exact")
+db.execute(allocate_sql,ordinal_args(3)+(before[-1],now()))
+assert scalar("SELECT changes()")==1
+assert capacity()[0]==before[0]+plan["plaintext_bytes"]+plan["ciphertext_bytes"]
+assert rows(ordinal_sql,ordinal_args(3))
+rebuilt=attempt(1,res,"D0","staging",revision=3)
+assert scalar("SELECT repair_seq FROM v2_shadow_attempts WHERE attempt_id=?",rebuilt)==0
+assert capacity()[0]==before[0]+plan["plaintext_bytes"]+plan["ciphertext_bytes"]
+repair_stage_args=stage_arguments(1,res,"D0",rebuilt,repair=True)
+assert rows(stage_sql,repair_stage_args)
+assert not rows(stage_sql,repair_stage_args[:-2]+(2,1))
+assert db.execute(accept_stage_sql,repair_stage_args+(h("current-stage-result"),now())).rowcount==1
+cancel_stage(repair_stage_args[0])
+final_copy(1,res,"D0",3,reuse=attempt(1,res,"D0","seal",revision=3))
+reject(lambda:prove(res,1),"shadow proof")
+ns["resolve_loss"]("worker-restage-loss",res)
+
+def winner_pins(winners):
+    return compact([[w["ordinal"],w["revision"],w["attempt_id"],w["receipt_sha256_hex"]] for w in winners])
+
+current_winners=rows(winners_sql,(res,))
+assert [w["revision"] for w in current_winners]==[3,1]
+link=(res,"worker-loss","worker-first","proof-worker-first","proof-"+res,h("link-"+res),"c2lnbmVkLWxpbms=",now())
+repair_commit=commit_args(1,res)[:10]+(caprev(),link[5],winner_pins(current_winners))
+db.execute("SAVEPOINT proof_without_link")
+prove(res,1)
+attest(res)
+assert db.execute(commit_sql,repair_commit).rowcount==0
+reject(lambda:db.execute(signed_link_sql,(res,link[1],"worker-head","proof-worker-head",*link[4:])),"exact affected")
+db.execute("ROLLBACK TO proof_without_link")
+db.execute("RELEASE proof_without_link")
+
+# A zero-row terminal CAS aborts the same batch, including the proof and
+# signed link, through the Worker audit's required actor/changes assertion.
+def commit_batch(values):
+    prove(res,1)
+    attest(res)
+    db.execute(signed_link_sql,link)
+    db.execute(commit_sql,values)
+    db.execute("""INSERT INTO audit_events(audit_event_id,actor,action,resource_kind,resource_id,detail_json,created_at_ms)
+       VALUES('audit-worker-successor',CASE WHEN changes()=1 THEN ? ELSE NULL END,'shadow_generation_committed',
+              'v2_shadow',?,'{}',?)""",(ACTOR,res,now()))
+
+for denied in [repair_commit[:12]+(winner_pins(stale_winners),),
+               repair_commit[:10]+(caprev()-1,*repair_commit[11:]),
+               repair_commit[:11]+(h("different-link"),repair_commit[12]),
+               commit_args(1,res)]:
+    reject(lambda:commit_batch(denied),"audit_events.actor")
+    assert not scalar("SELECT count(*) FROM v2_shadow_proofs WHERE reservation_id=?",res)
+    assert not scalar("SELECT count(*) FROM v2_shadow_supersession_links WHERE successor_reservation_id=?",res)
+assert one("SELECT generation_seq,reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))==(2,"worker-head")
+commit_batch(repair_commit)
+assert one("SELECT generation_seq,reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))==(3,res)
+assert one("SELECT open_incidents,drill_hold FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en)==(1,1)
+assert scalar("SELECT reservation_id FROM v2_shadow_successor_capacity")==res
+assert scalar("SELECT marker_bytes FROM v2_shadow_successor_unallocated WHERE reservation_id=?",res)==ns["MARKER_ALLOWANCE"]
+db.execute("SAVEPOINT ordinary_after_successor")
+ns["capability"](1,1)
+assert not rows(scope,scope_params(1))
+reject_ordinary_while_held()
+db.execute("ROLLBACK TO ordinary_after_successor")
+db.execute("RELEASE ordinary_after_successor")
+reject(lambda:db.execute("UPDATE v2_shadow_supersession_links SET signed_link_sha256_hex=?",(h("rewritten"),)),"immutable")
+reject(lambda:db.execute("DELETE FROM v2_shadow_supersession_links WHERE successor_reservation_id=?",(res,)),"durable")
+
+# The marker publisher can read the frozen authority and immutable signed
+# link after either stop, while the committed successor still awaits a marker.
+for mode in ("disabled","closed"):
+    db.execute("SAVEPOINT stopped_export")
+    stop_repair(mode)
+    frozen=rows(frozen_row_sql,(en,res,seq))
+    assert len(frozen)==1 and frozen[0]["kind"]=="successor_repair" and frozen[0]["state"]=="committed"
+    assert not rows(frozen_row_sql,(en2,res,seq))
+    proof=rows(committed_sql,(res,))[0]["proof_id"]
+    lineage=rows(lineage_sql,(en,res,seq))[0]
+    link_args=(res,proof,lineage["incident_id"],lineage["superseded_reservation_id"],lineage["affected_proof_id"])
+    assert one(committed_link_sql,*link_args)==(link[6],link[5])
+    assert not rows(committed_link_sql,(res,"wrong-proof",*link_args[2:]))
+    assert scalar("SELECT count(*) FROM v2_shadow_marker_evidence WHERE reservation_id=?",res)==0
+    db.execute("ROLLBACK TO stopped_export")
+    db.execute("RELEASE stopped_export")
+
+qualification=(en,res,seq,"worker-loss",caprev())
+assert not rows(qualification_sql,qualification)
+anchor=marker_anchor(1,res)
+drill_batch(1,anchor,"worker-repaired",[res],reason="successor")
+ns["drill_mode"](1,"worker-repaired","api_clean_restore","offline-a",[res],("worker-first","worker-loss"))
+assert not rows(qualification_sql,qualification)
+ns["drill_mode"](1,"worker-repaired","local_dir_restore","offline-b",[res],("worker-first","worker-loss"))
+assert one("SELECT proof_id,signed_link_sha256_hex FROM ("+qualification_sql+")",*qualification)==("proof-"+res,link[5])
+assert not rows(qualification_sql,(en,res,seq,"wrong-incident",caprev()))
+print("Shadow M2 Worker SQL: frozen/failed repair, same-next-sequence head CAS, non-head original window, protected slot, zero-byte retry, exact absence/capacity, stale revision and atomic immutable link passed")
+
+# Ordinary in-place repair commits the same reservation and its current
+# replacement winners with no historical link. Keep the missing-source test
+# below independent of this accepted first generation.
+db.execute("SAVEPOINT ordinary_replacement")
+res="worker-ordinary-repair"
+g=reserve(2,res,small,ns["j1"])
+fill_winners(2,res)
+original_winners=rows(winners_sql,(res,))
+original_pins=winner_pins(original_winners)
+ns["capability"](2,2)
+ordinary_cap=scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en2)
+ordinary_args=commit_args(2,res)[:10]
+db.execute("SAVEPOINT ordinary_initial_winners")
+prove(res,2)
+attest(res)
+assert db.execute(commit_sql,ordinary_args+(ordinary_cap,None,original_pins)).rowcount==0
+db.execute("ROLLBACK TO ordinary_initial_winners")
+db.execute("RELEASE ordinary_initial_winners")
+assert db.execute(loss_sql,loss_args(2,res,"worker-ordinary-copy-loss","precommit_loss","D0")).rowcount==1
+old=original_winners[0]
+cipher_tuple=record("v2_shadow_r2_evidence","attempt_id=?",(old["source_cipher_attempt_id"],))
+cipher_tuple={k:cipher_tuple[k] for k in ("attempt_id","bucket","physical_key","incarnation_id","r2_etag","encoded_bytes","sha256_hex")}
+plan_digest=scalar("SELECT plan_binding_digest_hex FROM v2_shadow_object_plan WHERE reservation_id=? AND ordinal='D0'",res)
+db.execute(replace_sql,(en2,res,g["generation_seq"],"D0",1,ordinary_cap,"worker-ordinary-copy-loss",now(),plan_digest,
+                       compact(dict(kind="sink_only",ciphertext=cipher_tuple))))
+final_copy(2,res,"D0",2,reuse=cipher_tuple["attempt_id"])
+reject(lambda:prove(res,2),"shadow proof")
+ns["resolve_loss"]("worker-ordinary-copy-loss",res)
+prove(res,2)
+attest(res)
+current=rows(winners_sql,(res,))
+assert [w["revision"] for w in current]==[2,1]
+ordinary_args=commit_args(2,res)[:10]
+assert db.execute(commit_sql,ordinary_args+(ordinary_cap,None,original_pins)).rowcount==0
+assert db.execute(commit_sql,ordinary_args+(ordinary_cap,h("unrelated-link"),winner_pins(current))).rowcount==0
+assert db.execute(commit_sql,ordinary_args+(ordinary_cap,None,winner_pins(current))).rowcount==1
+assert scalar("SELECT reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(2))==res
+assert scalar("SELECT count(*) FROM v2_shadow_supersession_links WHERE successor_reservation_id=?",res)==0
+db.execute("ROLLBACK TO ordinary_replacement")
+db.execute("RELEASE ordinary_replacement")
+print("Shadow M2 Worker SQL: stopped successor cleanup/export, exact slot release and ordinary in-place commit passed")
+
+# Missing-source precommit loss can be reconciled without consuming a
+# sequence; keep the exact source hold until verified recovery.
+res="worker-missing"
+reserve(2,res,small,ns["j1"])
+assert db.execute(loss_sql,loss_args(2,res,"worker-precommit","precommit_loss","D0")).rowcount==1
+insert("v2_shadow_abandonment_intents",reservation_id=res,reason="missing_source",incident_id=None,fenced_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+insert("v2_shadow_holds",hold_id="worker-source-hold",enrollment_id=en2,kind="source",scope_digest_hex=h("pin-"+res),opened_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+insert("v2_shadow_abandonment_reconciliations",reservation_id=res,reconciliation_sha256_hex=h("drain-"+res),reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert db.execute(abandon_sql,(en2,res,1,"missing_source",None,now(),AUDIT,"ordinary")).rowcount==1
+ns["resolve_loss"]("worker-precommit",res)
+assert not rows(scope,scope_params(2)) or not scalar("SELECT count(*) FROM v2_shadow_discretionary_health WHERE enrollment_id=?",en2)
+insert("v2_shadow_hold_releases",hold_id="worker-source-hold",evidence_sha256_hex=h("source-recovered"),released_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+new=reserve(2,"worker-rereserve",small,ns["j1"])
+assert new["generation_seq"]==1 and new["predecessor_reservation_id"] is None
+assert db.execute(commit_sql,commit_args(2,res)).rowcount==0
+assert one("SELECT reservation_id,state FROM v2_shadow_current_claims WHERE intake_seq=?",ns["j1"])==("worker-rereserve","claimed")
+assert not db.execute("PRAGMA foreign_key_check").fetchall()
+print("Shadow M1 Worker SQL: boundary/late keyset, revisions, freshness, exact claim, head/terminal CAS, same-domain drill rejection, selected stage/grant fencing, confirmed-loss race and missing-source same-sequence retry passed")
+PYSHADOW
+cargo build --locked -p carrack-cf-data-plane --example gen_cf_phase1_generation_fixture
+fixture_bin="${CARGO_TARGET_DIR:-$root/target}/debug/examples/gen_cf_phase1_generation_fixture"
+"$fixture_bin" prepare >"$state/wire.json"
+CARRACK_PHASE1_LOCAL_WIRE_FIXTURE="$state/wire.json" ops/check-v2-phase1-canary-sqlite "$state/fixtures"
+# A disposable production-shaped V1 fixture for the signed read-only gate.
+"$fixture_bin" executor-test-key >"$state/executor-key.json"
+python3 - "$state/fixtures/stage-regression.sqlite" "$state/executor-key.json" <<'PYSTAGEKEY'
+import json,sqlite3,sys,time
+key=json.load(open(sys.argv[2]))
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO executor_keys(executor_id,executor_generation,algorithm,public_key_spki_base64,public_key_sha256_hex,state,enrolled_at_ms) VALUES('hawk',1,'ecdsa-p256-sha256',?,?,'active',?)",(key['spki'],key['sha256_hex'],int(time.time()*1000)))
+PYSTAGEKEY
+python3 - "$state/fixtures/reserved.sqlite" "$state/fixtures/health.sqlite" "$state/executor-key.json" <<'PYHEALTH'
+import hashlib,json,sqlite3,sys,time
+with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(sys.argv[2]) as db:
+    source.backup(db)
+    db.execute("PRAGMA foreign_keys=ON")
+    now=int(time.time()*1000)
+    h=lambda s:hashlib.sha256(s.encode()).hexdigest()
+    key=json.load(open(sys.argv[3]))
+    db.execute("INSERT INTO executor_keys(executor_id,executor_generation,algorithm,public_key_spki_base64,public_key_sha256_hex,state,enrolled_at_ms) VALUES('hawk',1,'ecdsa-p256-sha256',?,?,'active',?)",(key['spki'],key['sha256_hex'],now))
+    db.execute("INSERT INTO automation_presets VALUES('local-health',1,1,'{}',?,'fixture','Synthetic telemetry fixture','local-health-preset',?)",(h("{}"),now))
+    db.execute("INSERT INTO automation_runs(run_id,preset_id,preset_revision,schedule_id,program_kind,trigger_kind,cursor_due_at_ms,state,started_at_ms,completed_at_ms,created_at_ms) VALUES('local-telemetry','local-health',1,'local-health','telemetry.reconcile','manual',?,'succeeded',?,?,?)",(now,now,now,now))
+    db.execute("INSERT INTO telemetry_reconciliation_runs(run_id,active_pool_count,receipt_count,receipt_bytes,imported_count,imported_bytes,pending_count,pending_bytes,reconciled_at_ms) VALUES('local-telemetry',0,0,0,0,0,0,0,?)",(now,))
+    db.execute("INSERT INTO sources(source_id,name,provider_kind,status,created_at_ms,updated_at_ms) VALUES('local-v1-source','local-v1-source','fixture','active',?,?)",(now,now))
+    dataset=('local-v1','local-v1-source','local-v1','hawk','{}',1,'active',now,now)
+    db.execute("INSERT INTO datasets(dataset_id,source_id,name,source_region,sync_policy_json,policy_generation,status,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?)",dataset)
+    for state in ('pending','retry_wait','blocked','leased','running','output_uploaded','verified'):
+        db.execute("""INSERT INTO tasks(task_id,task_kind,task_schema,source,dataset,source_region,observation_id,member_set_root_hex,member_count,
+          source_bytes,destination_bytes_limit,network_bytes_limit,runtime_limit_ms,not_before_ms,deadline_ms,state,
+          selected_executor_id,selected_executor_generation,lease_token_hash_hex,lease_expires_at_ms,attempt_count,idempotency_key,created_by,audit_reason,created_at_ms,updated_at_ms)
+          VALUES(?,'catalog.raw_transfer',1,'local-v1-source','local-v1','hawk','local-health',?,1,1,1,1,1000,?,?,?,
+          'hawk',1,?,?,1,?,'fixture','Synthetic nonterminal V1 task',?,?)""",
+          (state,h(state),now-2_000_000,now+1800000,state,h('lease'+state) if state in ('leased','running') else None,
+           now+60000 if state in ('leased','running') else None,'local-v1-'+state,now-2_000_000,now))
+PYHEALTH
+(cd apps/control-worker && worker-build --release --out-dir "$state/worker-code" >/dev/null)
+wrangler="$root/apps/control-worker/node_modules/.bin/wrangler"
+token="synthetic-local-generation-operator-0123456789"
+dataset="canary-v2-google-001"
+
+setup() {
+  local fixture="$1"
+  echo "Local generation case: $fixture"
+  dir="$state/$fixture"
+  mkdir -p "$dir"
+  config="$dir/wrangler.json"
+  persist="$dir/persist"
+  jq -nc --arg main "$state/worker-code/index.js" --arg t "$token" --arg verifier "$(jq -er .issuer_pubkey_hex "$state/wire.json")" '{
+    name:"carrack-v2-phase1-gen-local",main:$main,compatibility_date:"2026-03-01",
+    d1_databases:[{binding:"CONTROL_DB",database_name:"phase1-gen-local",database_id:"phase1-gen-local-test"}],
+    durable_objects:{bindings:[{name:"AGENT_SOCKET",class_name:"AgentSocket"},{name:"BROWSER_STATE_STREAM",class_name:"BrowserStateStream"}]},
+    migrations:[{tag:"local-only",new_sqlite_classes:["AgentSocket","BrowserStateStream"]}],
+    vars:{CARRACK_ENVIRONMENT:"development",CONTROL_API_TOKEN:$t,CARRACK_CONTAINER_LAUNCH_ENABLED:"false",
+      CARRACK_CATALOG_TRANSFER_PLANNING_ENABLED:"false",CARRACK_V2_CANARY_DATASET_ID:"canary-v2-google-001",
+      CARRACK_V2_CANARY_TRACKED_GRANTS_ENABLED:"true",CARRACK_CF_CRYPTO_GRANT_V2_ENABLED:"false",CARRACK_CF_BYTE_MOVER_GRANT_V2_ENABLED:"false",
+      CARRACK_V2_TEMP_RETIREMENT_DATASETS:"[]",CARRACK_V2_GC_EXTERNAL_ENABLED:"false",
+      CARRACK_CF_DATA_PLANE_GRANT_SIGNING_KEY_HEX:("22"*32),CARRACK_V2_SINK_VERIFIER_PUBKEY_HEX:$verifier}
+  }' >"$config"
+  # One verified local layout is enough for all independent fixtures.
+  # Avoid repeated Wrangler CLI workerd startup/port races.
+  if [[ ! -d "$state/d1-layout" ]]; then
+    mkdir -p "$persist"
+    if ! timeout -k 5s 45s "$wrangler" d1 execute phase1-gen-local --local --config "$config" --persist-to "$persist" --command 'CREATE TABLE probe_init(id INTEGER)' >/dev/null; then
+      echo "Local D1 initialization CLI did not exit; validating initialized fixture database" >&2
+    fi
+    mapfile -t dbs < <(find "$persist/v3/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+    test "${#dbs[@]}" = 1
+    python3 - "${dbs[0]}" <<'PYINIT'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    assert c.execute("PRAGMA quick_check").fetchone()==("ok",)
+    assert c.execute("SELECT name FROM sqlite_master WHERE name='probe_init'").fetchone()==("probe_init",)
+PYINIT
+    cp -a "$persist/v3/d1" "$state/d1-layout"
+  else
+    mkdir -p "$persist/v3"
+    cp -a "$state/d1-layout" "$persist/v3/d1"
+  fi
+  mapfile -t dbs < <(find "$persist/v3/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+  test "${#dbs[@]}" = 1
+  python3 - "$state/fixtures/$fixture.sqlite" "${dbs[0]}" <<'PY'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(sys.argv[2]) as dest:
+    source.backup(dest)
+    dest.commit()
+    dest.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+PY
+  local port
+  port="$(python3 -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
+  base="http://127.0.0.1:$port"
+  generation="$base/api/v1/v2-cf-data-plane/generations/$dataset/1"
+  setsid "$wrangler" dev --config "$config" --local --test-scheduled --persist-to "$persist" --ip 127.0.0.1 --port "$port" --inspector-port 0 --show-interactive-dev-session=false >"$dir/worker.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 60); do
+    if ! kill -0 "$pid" 2>/dev/null; then return 1; fi
+    if curl -fsS --max-time 2 -H "Authorization: Bearer $token" "$base/api/v1/v2-cf-data-plane/canary-capabilities" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+local_d1_read() {
+  python3 - "${dbs[0]}" "$1" <<'PYD1'
+import json,sqlite3,sys
+with sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True) as c:
+    c.row_factory=sqlite3.Row
+    print(json.dumps([{"results":[dict(r) for r in c.execute(sys.argv[2])]}]))
+PYD1
+}
+cf_post() {
+  local path="$1" key="$2" document="$3" expected="$4" code
+  code="$(curl -sS --max-time 30 -o "$state/result.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $token" -H 'content-type: application/json' -H "Idempotency-Key: $key" \
+    --data-binary "@$document" "$base/api/v1/$path")"
+  if [[ "$code" != "$expected" ]]; then
+    echo "Unexpected local $path status: $code (expected $expected)" >&2
+    cat "$state/result.json" >&2
+    return 1
+  fi
+}
+post() {
+  local action="$1" key="$2" document="$3" expected="$4"
+  local code
+  code="$(curl -sS --max-time 30 -o "$state/result.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $token" -H 'content-type: application/json' -H "Idempotency-Key: $key" \
+    --data-binary "@$document" "$generation:$action")"
+  if [[ "$code" != "$expected" ]]; then
+    echo "Unexpected local $action status: $code (expected $expected)" >&2
+    return 1
+  fi
+}
+generation_status() {
+  curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$generation/status" >"$state/status.json"
+}
+authority_status() {
+  curl -sS --max-time 20 -o "$state/authority.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $token" "$generation/restore-authority"
+}
+setup enrollment
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$base/api/v1/v2-cf-data-plane/canary-capabilities" | jq -e '.enabled==false' >/dev/null
+# A real handler refusal must leave no permanent generation, escrow,
+# admission ledger entry or success replay behind.
+cf_post v2-cf-data-plane/generations:reserve-canary local-reservation-001 "$state/fixtures/reservation.json" 409
+jq -e '.error.code=="canary_capability_required" or .code=="canary_capability_required"' "$state/result.json" >/dev/null
+local_d1_read "SELECT (SELECT COUNT(*) FROM archive_generations_v2) AS generations,(SELECT COUNT(*) FROM v2_generation_escrow_bindings) AS bindings,(SELECT COUNT(*) FROM v2_spend_ledger) AS charges" \
+  | jq -e '.[0].results[0] | .generations==0 and .bindings==0 and .charges==0' >/dev/null
+printf '%s' '{"audit_reason":"Local isolated canary capability test"}' >"$state/capability.json"
+cf_post v2-cf-data-plane/canary-capabilities:enable local-canary-capability-001 "$state/capability.json" 200
+jq -e '.enabled and .dataset_id=="canary-v2-google-001"' "$state/result.json" >/dev/null
+cf_post v2-cf-data-plane/generations:reserve-canary local-reservation-001 "$state/fixtures/reservation.json" 201
+jq -e '.state=="reserved" and .generation_seq==1' "$state/result.json" >/dev/null
+local_d1_read "SELECT (SELECT COUNT(*) FROM archive_generations_v2) AS generations,(SELECT COUNT(*) FROM v2_generation_escrow_bindings) AS bindings" \
+  | jq -e '.[0].results[0] | .generations==1 and .bindings==1' >/dev/null
+printf '%s' '{"reason":"Local noncanary global promotion refusal","expected_freeze_epoch":0,"crypto_grant_v2_enabled":true,"byte_mover_grant_v2_enabled":true}' >"$state/global-capability.json"
+cf_post tuning:set-worker-capabilities local-global-capability-001 "$state/global-capability.json" 409
+stop_worker
+local_d1_read "SELECT crypto_grant_v2_enabled,byte_mover_grant_v2_enabled,(SELECT COUNT(*) FROM v2_canary_grant_capability) AS canary FROM tier1_tuning_freeze_state" \
+  | jq -e '.[0].results[0] | .crypto_grant_v2_enabled==0 and .byte_mover_grant_v2_enabled==0 and .canary==1' >/dev/null
+setup stage-regression
+stage_result_path="$base/api/v1/executors/hawk/tasks/task_0123456789abcdef0123456789abcdef01234567:result"
+signed_result() {
+  local document="$1" nonce="$2" expected="$3"
+  local -a headers=()
+  while IFS= read -r header; do headers+=(-H "$header"); done < <("$fixture_bin" signed-stage-result "$document" "$nonce" | jq -r 'to_entries[]| "\(.key): \(.value)"')
+  test "$(curl -sS --max-time 20 -o "$state/result.json" -w '%{http_code}' "${headers[@]}" -H 'content-type: application/json' \
+    --data-binary "@$document" "$stage_result_path")" = "$expected"
+}
+jq -c '.frozen_plan_digest_hex=("ab"*32)' "$state/fixtures/regression-result.json" >"$state/bad-stage-result.json"
+signed_result "$state/bad-stage-result.json" local-stage-bad-regression-001 400
+local_d1_read "SELECT COUNT(*) AS n FROM v2_admission_holds WHERE kind='v1_regression'" | jq -e '.[0].results[0].n==0' >/dev/null
+signed_result "$state/fixtures/regression-result.json" local-stage-regression-001 201
+jq -e '.state=="failed" and .disposition=="accepted"' "$state/result.json" >/dev/null
+signed_result "$state/fixtures/regression-result.json" local-stage-regression-replay-001 200
+local_d1_read "SELECT (SELECT COUNT(*) FROM v2_admission_holds WHERE kind='v1_regression' AND cleared_at_ms IS NULL) AS holds,
+    (SELECT COUNT(*) FROM v2_admission_hold_observations WHERE observation_id='stage-regression:task_0123456789abcdef0123456789abcdef01234567:1') AS observations,
+    (SELECT COUNT(*) FROM control_alerts WHERE alert_kind='cf_data_plane.v1_regression') AS alerts,
+    (SELECT COUNT(*) FROM v2_phase1_admission_open) AS admission" \
+  | jq -e '.[0].results[0] | .holds==1 and .observations==1 and .alerts==1 and .admission==0' >/dev/null
+stop_worker
+setup health
+health_path="$base/api/v1/executors/hawk/v1-health"
+test "$(curl -sS -o /dev/null -w '%{http_code}' "$health_path")" = 401
+health_headers=()
+while IFS= read -r header; do health_headers+=(-H "$header"); done < <("$fixture_bin" signed-health synthetic-health-nonce-001 | jq -r 'to_entries[] | "\(.key): \(.value)"')
+curl -fsS --max-time 20 "${health_headers[@]}" "$health_path" | jq -e '.v1_deadline_at_risk_count==2 and .oldest_queued_v1_task_age_ms>=2000000 and .reconcile_telemetry_age_ms<900000' >/dev/null
+printf '%s' '{"kind":"v1_regression","scope":"dataset","dataset_id":"canary-v2-google-001","reason":"Synthetic V1 queue risk observation","audit_reason":"Synthetic signed V1 health regression"}' >"$state/v1-hold.json"
+cf_post v2-cf-data-plane/admission-holds:open local-v1-hold-open-001 "$state/v1-hold.json" 200
+jq -c '{hold_id,audit_reason:"V1 safety predicate still refuses clearance"}' "$state/result.json" >"$state/v1-clear.json"
+cf_post v2-cf-data-plane/admission-holds:clear local-v1-hold-clear-001 "$state/v1-clear.json" 409
+stop_worker
+setup reserved
+jq -c '.freeze_request' "$state/wire.json" >"$state/freeze.json"
+jq -c '.freeze_request | .object_plan[0].plaintext_sha256_hex=("ab"*32)' "$state/wire.json" >"$state/wrong-root.json"
+jq -c '.bad_signature_b64 as $bad | .freeze_request + {signed_checkpoint_b64:$bad}' "$state/wire.json" >"$state/bad-signature.json"
+post freeze-plan local-freeze-wrong-root "$state/wrong-root.json" 409
+post freeze-plan local-freeze-bad-signature "$state/bad-signature.json" 409
+test "$(authority_status)" = 409
+post freeze-plan local-freeze-valid-001 "$state/freeze.json" 200
+jq -e '.object_count==2 and .estimated_cost_nano_usd<50000000 and (.frozen_plan_digest_hex|length)==64' "$state/result.json" >/dev/null
+cp "$state/result.json" "$state/first-freeze.json"
+post freeze-plan local-freeze-valid-001 "$state/freeze.json" 200
+cmp "$state/first-freeze.json" "$state/result.json"
+post freeze-plan local-freeze-changed-001 "$state/wrong-root.json" 409
+printf '%s' '{"ordinals":["D0","R0"],"audit_reason":"Local exact frozen V2 staging task"}' >"$state/task.json"
+post open-staging-task local-stage-task-001 "$state/task.json" 200
+jq -e '.ordinals==["D0","R0"] and (.task_id|length)>0 and .deadline_ms>0' "$state/result.json" >/dev/null
+# Read-only resume status: reserved, frozen, one open task and no winners.
+generation_status
+jq -e --slurpfile f "$state/first-freeze.json" '.generation.state=="reserved" and .generation.generation_seq==1
+  and .frozen_plan.frozen_plan_digest_hex==$f[0].frozen_plan_digest_hex and .frozen_plan.object_count==2
+  and ([.objects[].ordinal]==["D0","R0"])
+  and all(.objects[]; (.open_staging_tasks|length)==1 and .failed_staging_task_count==0
+    and .active_attempts==[] and .staging_winner==null and .seal_winner==null and .sink_winner==null)' "$state/status.json" >/dev/null
+test "$(authority_status)" = 409
+# Attested metadata and recurring audit use the same offline key-set digest.
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" \
+  "$base/api/v1/v2-cf-data-plane/keyring-cutover/attested-keys?archive_id=$dataset" \
+  | jq -e '.mode=="crypto_attested_only" and (.keys|length)==1 and .keys[0].status=="active"' >/dev/null
+audit_now="$(( $(date +%s%3N) + 3000 ))"
+jq -c --argjson now "$audit_now" '.keyring_audit_request | .observed_at_ms=$now' "$state/wire.json" >"$state/audit.json"
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: local-key-audit-clean-001' --data-binary "@$state/audit.json" \
+  "$base/api/v1/v2-cf-data-plane/keyring-audits" | jq -e '.status=="clean" and .anchor_seq==1' >/dev/null
+printf '%s' '{"kind":"keyring_audit","scope":"dataset","dataset_id":"canary-v2-google-001","reason":"Local missing custody anchor","audit_reason":"Synthetic custody failure observation"}' >"$state/key-failure.json"
+cf_post v2-cf-data-plane/admission-holds:open local-key-failure-0001 "$state/key-failure.json" 200
+key_hold="$(jq -er .hold_id "$state/result.json")"
+jq -nc --arg id "$key_hold" '{hold_id:$id,audit_reason:"Only a subsequent exact clean audit can repair"}' >"$state/key-clear.json"
+cf_post v2-cf-data-plane/admission-holds:clear local-key-clear-0001 "$state/key-clear.json" 409
+audit_now="$((audit_now+1000))"
+jq -c --argjson now "$audit_now" '.keyring_audit_request | .observed_at_ms=$now' "$state/wire.json" >"$state/audit-next.json"
+cf_post v2-cf-data-plane/keyring-audits local-key-audit-next-001 "$state/audit-next.json" 200
+jq -e '.status=="clean" and .key_backup_receipt_id=="escrow-fixture"' "$state/result.json" >/dev/null
+cf_post v2-cf-data-plane/admission-holds:clear local-key-clear-0002 "$state/key-clear.json" 200
+cf_post v2-cf-data-plane/admission-holds:open local-key-failure-0001 "$state/key-failure.json" 409
+hold_id="$(curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: local-budget-hold-open-001' -d '{"kind":"budget","scope":"dataset","dataset_id":"canary-v2-google-001","reason":"Local recoverable budget test","audit_reason":"Local recoverable hold test"}' \
+  "$base/api/v1/v2-cf-data-plane/admission-holds:open" | jq -er '.hold_id')"
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: local-budget-hold-clear-001' --data-binary "$(jq -nc --arg id "$hold_id" '{hold_id:$id,audit_reason:"Live fixture budget remains below threshold"}')" \
+  "$base/api/v1/v2-cf-data-plane/admission-holds:clear" | jq -e '.state=="cleared"' >/dev/null
+stop_worker
+
+# This separate precommit fixture has original signed-evidence timestamps
+# older than an hour. Generate fresh attestations from the shared encoder.
+setup precommit
+test "$(authority_status)" = 409
+# Every frozen object already has exact accepted sink evidence before commit.
+generation_status
+jq -e '.generation.state=="reserved" and (.objects|length)==2
+  and all(.objects[]; .sink_winner!=null and .sink_winner.ordinal==.ordinal
+    and (.sink_winner.provider_file_id|length)>0 and .seal_winner!=null and .active_attempts==[])' "$state/status.json" >/dev/null
+now="$(date +%s%3N)"
+"$fixture_bin" commit "$state/wire.json" "$state/fixtures/commit-context.json" "$now" wrong-manifest >"$state/wrong-manifest.json"
+post commit local-commit-wrong-manifest "$state/wrong-manifest.json" 409
+"$fixture_bin" commit "$state/wire.json" "$state/fixtures/commit-context.json" "$((now+120000))" exact >"$state/skewed.json"
+post commit local-commit-skewed-001 "$state/skewed.json" 409
+now="$(date +%s%3N)"
+"$fixture_bin" commit "$state/wire.json" "$state/fixtures/commit-context.json" "$now" exact >"$state/commit.json"
+post commit local-commit-valid-001 "$state/commit.json" 200
+jq -e '.state=="committed" and (.proof_id|length)>0' "$state/result.json" >/dev/null
+cp "$state/result.json" "$state/first-commit.json"
+post commit local-commit-replay-001 "$state/commit.json" 200
+cmp "$state/first-commit.json" "$state/result.json"
+test "$(authority_status)" = 200
+generation_status
+jq -e '.generation.state=="committed"' "$state/status.json" >/dev/null
+"$fixture_bin" verify-authority "$state/authority.json"
+for bad in missing-evidence wrong-custody wrong-revision long-expiry; do
+  "$fixture_bin" drill-receipt "$state/authority.json" api_clean_restore "$bad" >"$state/drill.json"
+  expected=409
+  [[ "$bad" != missing-evidence ]] || expected=400
+  cf_post v2-recovery-receipts "local-drill-$bad-001" "$state/drill.json" "$expected"
+done
+for mode in api_clean_restore local_dir_restore; do
+  "$fixture_bin" drill-receipt "$state/authority.json" "$mode" exact >"$state/drill.json"
+  cf_post v2-recovery-receipts "local-drill-$mode-001" "$state/drill.json" 201
+  jq -e '.recovery_verification_receipt | .expires_at_ms-.verified_at_ms==7776000000' "$state/result.json" >/dev/null
+  jq -c '.receipt_id += "-duplicate"' "$state/drill.json" >"$state/duplicate-drill.json"
+  cf_post v2-recovery-receipts "local-drill-$mode-duplicate" "$state/duplicate-drill.json" 409
+done
+
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: local-scrub-issue-001' -d '{"dataset_id":"canary-v2-google-001","generation_seq":1,"ordinal":"R0","mode":"lookup","ttl_ms":60000,"audit_reason":"Local exact scrub authority"}' \
+  "$base/api/v1/v2-cf-data-plane/scrubs:issue" >"$state/issued-scrub.json"
+scrub_id="$(jq -er .scrub_id "$state/issued-scrub.json")"
+"$fixture_bin" scrub-result "$state/issued-scrub.json" ok >"$state/scrub-result.json"
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  --data-binary "@$state/scrub-result.json" "$base/api/v1/v2-cf-data-plane/scrubs/$scrub_id:result" \
+  | jq -e '.outcome=="ok"' >/dev/null
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" \
+  "$base/api/v1/v2-cf-data-plane/scrubs?dataset_id=$dataset&generation_seq=1" \
+  | jq -e 'any(.scrubs[];.ordinal=="R0" and .last_lookup_outcome=="ok")' >/dev/null
+printf '%s' '{"dataset_id":"canary-v2-google-001","generation_seq":1,"ordinal":"R0","mode":"lookup","ttl_ms":60000,"audit_reason":"Local exact scrub authority"}' >"$state/scrub-issue.json"
+cf_post v2-cf-data-plane/scrubs:issue local-scrub-issue-001 "$state/scrub-issue.json" 409
+cf_post v2-cf-data-plane/scrubs:issue local-scrub-issue-002 "$state/scrub-issue.json" 200
+scrub_id="$(jq -er .scrub_id "$state/result.json")"
+printf '%s' '{"audit_reason":"Synthetic ambiguous mover response"}' >"$state/scrub-ambiguous.json"
+cf_post "v2-cf-data-plane/scrubs/$scrub_id:inconclusive" local-scrub-inconclusive-001 "$state/scrub-ambiguous.json" 200
+jq -e '.outcome=="inconclusive" and .result_origin=="control_inconclusive"' "$state/result.json" >/dev/null
+cf_post "v2-cf-data-plane/scrubs/$scrub_id:inconclusive" local-scrub-inconclusive-001 "$state/scrub-ambiguous.json" 200
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: local-scrub-failure-001' -d '{"dataset_id":"canary-v2-google-001","generation_seq":1,"ordinal":"D0","mode":"lookup","ttl_ms":60000,"audit_reason":"Local missing revision fixture"}' \
+  "$base/api/v1/v2-cf-data-plane/scrubs:issue" >"$state/issued-scrub.json"
+scrub_id="$(jq -er .scrub_id "$state/issued-scrub.json")"
+"$fixture_bin" scrub-result "$state/issued-scrub.json" missing >"$state/scrub-result.json"
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+  --data-binary "@$state/scrub-result.json" "$base/api/v1/v2-cf-data-plane/scrubs/$scrub_id:result" \
+  | jq -e '.outcome=="missing"' >/dev/null
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" \
+  "$base/api/v1/v2-cf-data-plane/rollout-budget" \
+  | jq -e 'any(.holds[];.kind=="scrub_failure" and .cleared_at_ms==null)' >/dev/null
+# Expired unresolved execution is reconciled by minute Cron, not left as
+# an older authoritative successful schedule.
+jq -c '.ttl_ms=1000' "$state/scrub-issue.json" >"$state/scrub-expiring.json"
+cf_post v2-cf-data-plane/scrubs:issue local-scrub-expire-001 "$state/scrub-expiring.json" 200
+expired_id="$(jq -er .scrub_id "$state/result.json")"
+sleep 2
+curl -fsS --max-time 35 "$base/__scheduled?cron=*+*+*+*+*" >/dev/null
+curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$base/api/v1/v2-cf-data-plane/scrubs?dataset_id=$dataset&generation_seq=1" | jq -e 'any(.scrubs[];.ordinal=="R0" and .last_lookup_outcome=="inconclusive")' >/dev/null
+cf_post "v2-cf-data-plane/scrubs/$expired_id:inconclusive" local-expired-reconcile-001 "$state/scrub-ambiguous.json" 200
+jq -e '.outcome=="inconclusive" and .result_origin=="control_inconclusive"' "$state/result.json" >/dev/null
+cf_post v2-cf-data-plane/scrubs:issue local-scrub-expire-001 "$state/scrub-expiring.json" 409
+scrub_hold="$(curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$base/api/v1/v2-cf-data-plane/rollout-budget" | jq -er '.holds[] | select(.kind=="scrub_failure" and .cleared_at_ms==null) | .hold_id')"
+jq -nc --arg id "$scrub_hold" '{hold_id:$id,audit_reason:"Synthetic later exact scrub verification"}' >"$state/scrub-clear.json"
+cf_post v2-cf-data-plane/admission-holds:clear local-scrub-clear-before-ok "$state/scrub-clear.json" 409
+for ordinal in D0 R0; do
+  for mode in lookup full; do
+    jq -nc --arg o "$ordinal" --arg m "$mode" '{dataset_id:"canary-v2-google-001",generation_seq:1,ordinal:$o,mode:$m,ttl_ms:60000,audit_reason:"Synthetic post-failure exact verification"}' >"$state/scrub-repair.json"
+    cf_post v2-cf-data-plane/scrubs:issue "local-scrub-repair-$ordinal-$mode" "$state/scrub-repair.json" 200
+    scrub_id="$(jq -er .scrub_id "$state/result.json")"
+    cp "$state/result.json" "$state/issued-scrub.json"
+    "$fixture_bin" scrub-result "$state/issued-scrub.json" ok >"$state/scrub-result.json"
+    curl -fsS --max-time 20 -H "Authorization: Bearer $token" -H 'content-type: application/json' --data-binary "@$state/scrub-result.json" "$base/api/v1/v2-cf-data-plane/scrubs/$scrub_id:result" | jq -e '.outcome=="ok"' >/dev/null
+  done
+done
+cf_post v2-cf-data-plane/admission-holds:clear local-scrub-clear-after-ok "$state/scrub-clear.json" 200
+jq -e '.state=="cleared"' "$state/result.json" >/dev/null
+stop_worker
+local_d1_read "SELECT p.verified_at_ms-(SELECT MAX(verified_at_ms) FROM v2_sink_publication_evidence) AS proof_delay_ms,
+    (SELECT COUNT(*) FROM v2_replica_scrub_schedule) AS scrub_count,
+    (SELECT COUNT(*) FROM archive_encryption_keys) AS legacy_keys,
+    (SELECT COUNT(*) FROM dataset_retention_owners) AS retention_owners
+    FROM replica_proofs_v2 p WHERE p.dataset_id='canary-v2-google-001'" \
+  | jq -e '.[0].results[0] | select(.proof_delay_ms>3600000 and .scrub_count==2 and .legacy_keys==0 and .retention_owners==0)'
+echo 'Phase 1 local Workerd generation: canonical freeze, bad signature/root, manifest/skew refusal, delayed commit/replay, offline authority export passed'

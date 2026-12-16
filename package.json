@@ -1,0 +1,20 @@
+{
+  "name": "carrack",
+  "private": true,
+  "packageManager": "pnpm@10.17.1",
+  "scripts": {
+    "control:check": "pnpm --filter @carrack/control-worker check",
+    "control:dev": "pnpm --filter @carrack/control-worker dev",
+    "control:format": "pnpm --filter @carrack/control-worker format",
+    "control:format:check": "pnpm --filter @carrack/control-worker format:check",
+    "control:lint": "pnpm --filter @carrack/control-worker lint",
+    "control:test": "pnpm --filter @carrack/control-worker test",
+    "web:build": "pnpm --filter @carrack/control-web build",
+    "web:check": "pnpm --filter @carrack/control-web check",
+    "web:dev": "pnpm --filter @carrack/control-web dev",
+    "web:format": "pnpm --filter @carrack/control-web format",
+    "web:format:check": "pnpm --filter @carrack/control-web format:check",
+    "web:lint": "pnpm --filter @carrack/control-web lint",
+    "web:test": "pnpm --filter @carrack/control-web test"
+  }
+}

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 4 ]] || {
+    printf 'usage: %s direct|proxy STREAMS KEY EXPECTED_FILE\n' "$0" >&2
+    exit 2
+}
+: "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required}"
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+path_mode=$1
+streams=$2
+key=$3
+expected_file=$4
+[[ $streams =~ ^[1-9][0-9]*$ && $streams -le 32 ]] || { printf 'STREAMS must be 1..32\n' >&2; exit 2; }
+[[ -f $expected_file ]] || { printf 'expected file not found: %s\n' "$expected_file" >&2; exit 1; }
+
+case $path_mode in
+    direct)
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+        ;;
+    proxy)
+        proxy=http://127.0.0.1:2080
+        export http_proxy=$proxy https_proxy=$proxy HTTP_PROXY=$proxy HTTPS_PROXY=$proxy
+        unset ALL_PROXY all_proxy NO_PROXY no_proxy
+        ;;
+    *)
+        printf 'path must be direct or proxy\n' >&2
+        exit 2
+        ;;
+esac
+
+endpoint="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+size=$(stat -c %s "$expected_file")
+part_size=$(((size + streams - 1) / streams))
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+started_ns=$(date +%s%N)
+pids=()
+for ((part = 0; part < streams; part += 1)); do
+    start=$((part * part_size))
+    end=$((start + part_size - 1))
+    if ((end >= size)); then end=$((size - 1)); fi
+    (
+        aws --endpoint-url "$endpoint" --region auto s3api get-object \
+            --bucket "$CARRACK_R2_BUCKET" --key "$key" \
+            --range "bytes=$start-$end" "$work_dir/part-$part.bin" >/dev/null
+    ) &
+    pids+=("$!")
+done
+failed=false
+for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then failed=true; fi
+done
+[[ $failed == false ]] || { printf 'one or more range requests failed\n' >&2; exit 1; }
+: > "$work_dir/downloaded.bin"
+for ((part = 0; part < streams; part += 1)); do
+    cat "$work_dir/part-$part.bin" >> "$work_dir/downloaded.bin"
+done
+finished_ns=$(date +%s%N)
+cmp "$expected_file" "$work_dir/downloaded.bin"
+expected_sha256=$(sha256sum "$expected_file" | cut -d' ' -f1)
+downloaded_sha256=$(sha256sum "$work_dir/downloaded.bin" | cut -d' ' -f1)
+duration_ns=$((finished_ns - started_ns))
+jq -cn --arg path "$path_mode" --arg key "$key" --arg expected_sha256 "$expected_sha256" \
+    --arg downloaded_sha256 "$downloaded_sha256" --argjson streams "$streams" \
+    --argjson bytes "$size" --argjson duration_ns "$duration_ns" \
+    '{schema:"carrack-r2-range-benchmark/v1",path:$path,streams:$streams,key:$key,bytes:$bytes,duration_ns:$duration_ns,mib_per_second:(($bytes*1000000000/$duration_ns)/1048576),expected_sha256:$expected_sha256,downloaded_sha256:$downloaded_sha256,byte_identical:($expected_sha256==$downloaded_sha256)}'

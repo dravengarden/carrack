@@ -1,0 +1,41 @@
+{
+  "schema": "carrack-executor-billing-rule/v1",
+  "provider_id": "vultr",
+  "product_family": "cloud-compute",
+  "currency": "USD",
+  "meter": {
+    "allowance_directions": ["outbound"],
+    "overage_directions": ["outbound"],
+    "excluded_directions": ["inbound"],
+    "unit": "decimal-gb"
+  },
+  "allowance": {
+    "scope_dimensions": ["account", "billing_month"],
+    "period": "utc-calendar-month",
+    "carry_forward": false,
+    "account_free_gb": 2048,
+    "account_free_allocation": "period-start",
+    "instance_allocation": "hourly-prorated",
+    "billing_hours_per_month": 672
+  },
+  "overage": {
+    "pricing_scope": "account",
+    "microusd_per_decimal_gb": 10000
+  },
+  "selected_plan": {
+    "plan_id": "vc2-1c-1gb",
+    "monthly_bandwidth_gb": 1024,
+    "monthly_cost_microusd": 5000000,
+    "hourly_cost_microusd": 7000
+  },
+  "observation": {
+    "observed_at": "2026-08-09T15:56:21Z",
+    "maximum_age_seconds": 604800,
+    "sources": [
+      "https://docs.vultr.com/support/platform/billing/how-is-bandwidth-usage-calculated",
+      "https://docs.vultr.com/support/platform/billing/how-are-bandwidth-caps-calculated",
+      "https://docs.vultr.com/support/platform/billing/what-is-the-bandwidth-overage-rate",
+      "https://api.vultr.com/v2/plans"
+    ]
+  }
+}

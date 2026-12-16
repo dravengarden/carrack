@@ -1,0 +1,1823 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temporary="$(mktemp -d)"
+database="$temporary/control.sqlite"
+trap 'rm -rf -- "$temporary"' EXIT
+
+python3 - "$repo_root" "$database" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+repo_root = Path(sys.argv[1])
+db_path = sys.argv[2]
+
+migrations = sorted((repo_root / "apps/control-worker/migrations").glob("*.sql"))
+m0112_idx = next(
+    (i for i, m in enumerate(migrations) if m.name == "0112_v2_phase2a_identity_and_dataset_policies.sql"),
+    None,
+)
+assert m0112_idx is not None, "Migration 0112 missing"
+
+transactional = {
+    "0087_incremental_backup_replicas.sql",
+    "0088_incremental_backup_authority.sql",
+    "0089_incremental_backup_content_guards.sql",
+    "0090_incremental_backup_predecessor_guards.sql",
+    "0091_incremental_backup_finalization.sql",
+    "0092_incremental_backup_authority_view.sql",
+    "0094_backup_vfs_projection.sql",
+    "0095_generic_cloud_drive_recovery_catalog.sql",
+    "0096_generic_transfer_bindings.sql",
+}
+
+def apply_sql(conn: sqlite3.Connection, path: Path) -> None:
+    sql = path.read_text(encoding="utf-8")
+    if path.name in transactional:
+        conn.execute("BEGIN")
+        try:
+            conn.executescript(sql)
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    else:
+        conn.executescript(sql)
+    conn.execute("PRAGMA foreign_keys = ON")
+
+def expect_abort(conn: sqlite3.Connection, label: str, sql: str, expected: str | None = None) -> None:
+    try:
+        conn.execute(sql)
+    except sqlite3.DatabaseError as exc:
+        if expected is not None and expected not in str(exc):
+            raise AssertionError(f"[{label}] expected error containing {expected!r}, got: {exc}") from exc
+        return
+    raise AssertionError(f"[{label}] expected SQLite ABORT/constraint failure, but statement succeeded")
+
+# ---------------------------------------------------------------------------
+# Part A: Isolated pre-0112 pigeonhole backfill (>100 collisions + NUL + slash
+#         + non-ASCII + oversize + backup_sets.dataset_id binding) & ongoing
+#         cross-writer 0095/V2 ownership checks.
+# ---------------------------------------------------------------------------
+bf_conn = sqlite3.connect(":memory:", isolation_level=None)
+bf_conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+bf_conn.execute("PRAGMA foreign_keys = OFF")
+for m in migrations[:m0112_idx]:
+    apply_sql(bf_conn, m)
+bf_conn.execute("PRAGMA foreign_keys = OFF")
+bf_conn.execute("DROP TRIGGER backup_recovery_generations_require_exact_candidate")
+bf_conn.execute("DROP TRIGGER backup_recovery_generations_advance_archive_head")
+
+bf_conn.executescript(
+    """
+    INSERT INTO sources (source_id, name, provider_kind, status, created_at_ms, updated_at_ms)
+    VALUES ('src-bf', 'Backfill Source', 'exchange_ws', 'active', 1000, 1000);
+
+    INSERT INTO datasets (
+        dataset_id, source_id, name, source_region, sync_policy_json,
+        policy_generation, status, created_at_ms, updated_at_ms
+    ) VALUES
+        ('ds-v1-mapped', 'src-bf', 'v1-mapped', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000),
+        ('ds-v1-other', 'src-bf', 'v1-other', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000),
+        ('ds-v2-owned', 'src-bf', 'v2-owned', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000),
+        ('ds-multi', 'src-bf', 'multi-legacy', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000),
+        ('ds-0111-adopter', 'src-bf', '0111-adopter', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000);
+
+    INSERT INTO backup_sets (
+        backup_set_id, materialization_receipt_id, zfs_dataset, zfs_snapshot,
+        zfs_snapshot_guid, artifact_membership_root_hex, pack_manifest_root_hex,
+        state, created_at_ms, dataset_id
+    ) VALUES
+        ('bset-mapped', 'hmr-mapped', 'tank/raw', 'snap1', 'guid1',
+         '1111111111111111111111111111111111111111111111111111111111111111',
+         '2222222222222222222222222222222222222222222222222222222222222222',
+         'verified', 1000, 'ds-v1-mapped'),
+        ('bset-other', 'hmr-other', 'tank/raw', 'snap2', 'guid2',
+         '3333333333333333333333333333333333333333333333333333333333333333',
+         '4444444444444444444444444444444444444444444444444444444444444444',
+         'verified', 1000, 'ds-v1-other'),
+        ('bset-multi-old', 'hmr-multi-1', 'tank/raw', 'snap3', 'guid3',
+         '5555555555555555555555555555555555555555555555555555555555555555',
+         '6666666666666666666666666666666666666666666666666666666666666666',
+         'verified', 1000, 'ds-multi'),
+        ('bset-multi-cur', 'hmr-multi-2', 'tank/raw', 'snap4', 'guid4',
+         '7777777777777777777777777777777777777777777777777777777777777777',
+         '8888888888888888888888888888888888888888888888888888888888888888',
+         'verified', 1000, 'ds-multi'),
+        ('bset-unowned', 'hmr-unowned', 'tank/raw', 'snap5', 'guid5',
+         '9999999999999999999999999999999999999999999999999999999999999999',
+         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+         'verified', 1000, NULL);
+    """
+)
+
+oversize_a = "legacy-oversize-" + ("a" * 130) + "-1"
+oversize_b = "legacy-oversize-" + ("a" * 130) + "-2"
+assert 128 < len(oversize_a) <= 192
+assert 128 < len(oversize_b) <= 192
+
+def seed_0095_row(
+    conn: sqlite3.Connection,
+    plan_id: str,
+    archive_id: str,
+    root_hex: str,
+    ts: int,
+    backup_set_id: str = "bset-bf",
+) -> None:
+    h = root_hex
+    conn.execute(
+        """
+        INSERT INTO backup_recovery_generations VALUES (
+            ?, ?, ?, ?, 1, ?, 'dest-bf', 'gen-1', 'aliyun:cn',
+            'aliyun-drive-open', '1.0.0', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            '{"v":1}', ?, ?, 1, 0, 0, 1, 100, 1, 100, 'plaintext/v1', NULL, ?
+        )
+        """,
+        (plan_id, archive_id, backup_set_id, f"task_{plan_id}", h, h, ts, h, h, h, h, h, h, h, h, h, h, h, h, ts),
+    )
+
+# Seed 101 literal colliding l112-1-0..100 rows to prove pigeonhole backfill
+# NEVER omits row #102 or higher!
+for i in range(101):
+    seed_0095_row(bf_conn, f"plan-col-{i:03d}", f"l112-1-{i}", f"{i + 1:064x}", 1500 + i)
+
+seed_0095_row(bf_conn, "plan-clean", "legacy-hl-0095", "1" * 64, 2000, "bset-mapped")
+seed_0095_row(bf_conn, "plan-multi-1", "bset-multi-old", "a" * 64, 2002, "bset-multi-old")
+seed_0095_row(bf_conn, "plan-multi-2", "ds-multi", "b" * 64, 2003, "bset-multi-cur")
+seed_0095_row(bf_conn, "plan-nonslug", "Legacy:Bad:Slug", "2" * 64, 2001)
+seed_0095_row(bf_conn, "plan-oversize-a", oversize_a, "5" * 64, 2004)
+# Legacy NUL-embedded archive_id passes 0095's GLOB check due to SQLite C-string truncation;
+# Migration 0112 MUST still backfill it cleanly without crashing!
+bf_conn.execute(
+    """
+    INSERT INTO backup_recovery_generations VALUES (
+        'plan-nul', 'legacy-nul-' || char(0) || 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'bset-bf', 'task_plan_nul', 1,
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        'dest-bf', 'gen-1', 'aliyun:cn', 'aliyun-drive-open', '1.0.0',
+        '6666666666666666666666666666666666666666666666666666666666666666', 2005,
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '{"v":1}',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        '6666666666666666666666666666666666666666666666666666666666666666',
+        1, 0, 0, 1, 100, 1, 100, 'plaintext/v1', NULL, 2005
+    )
+    """
+)
+# Legacy 0111 archive_encryption_keys rows: clean, slash-bearing, and non-ASCII!
+bf_conn.execute(
+    """
+    INSERT INTO archive_encryption_keys (
+        archive_id, key_id, key_material_b64, status, created_at_ms
+    ) VALUES
+        ('legacy-key-0111', '0123456789abcdef',
+         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'active', 2006),
+        ('legacy-hl-0095', 'fedcba9876543210',
+         'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=', 'active', 2007),
+        ('legacy/slash/arch', '1111111111111111',
+         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'active', 2008),
+        ('legacy-jp-\u65e5\u672c-arch', '2222222222222222',
+         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'active', 2009)
+    """
+)
+
+for m in migrations[m0112_idx:]:
+    apply_sql(bf_conn, m)
+
+total_reserved = bf_conn.execute(
+    "SELECT COUNT(*) FROM dataset_identity_reservations WHERE reservation_kind = 'dataset_archive'"
+).fetchone()[0]
+# 101 collision rows + 8 edge-case 0095 rows (incl. 2 ambiguous ds-multi) + 1 distinct 0111 key archive = 110 rows (ZERO omitted!).
+assert total_reserved == 110, f"expected 110 reserved legacy archives (zero omitted), got {total_reserved}"
+
+bf_rows = {
+    row[0]: row[1:]
+    for row in bf_conn.execute(
+        "SELECT archive_id, dataset_id, physical_root_slug, v2_alias_eligible, origin "
+        "FROM dataset_identity_reservations WHERE reservation_kind = 'dataset_archive'"
+    ).fetchall()
+}
+assert bf_rows["legacy-hl-0095"] == ("ds-v1-mapped", "legacy-hl-0095", 1, "backfill_0095"), bf_rows["legacy-hl-0095"]
+for bad_key, exp_origin in [
+    ("Legacy:Bad:Slug", "backfill_0095"),
+    (oversize_a, "backfill_0095"),
+    ("legacy/slash/arch", "backfill_0111"),
+    ("legacy-jp-\u65e5\u672c-arch", "backfill_0111"),
+]:
+    ds_id, slug, elig, origin = bf_rows[bad_key]
+    assert elig == 0, f"{bad_key} must be v2_alias_eligible=0, got {bf_rows[bad_key]}"
+    assert origin == exp_origin, bf_rows[bad_key]
+    assert slug.startswith("l112-"), bf_rows[bad_key]
+nul_row = bf_conn.execute(
+    "SELECT v2_alias_eligible, physical_root_slug, origin FROM dataset_identity_reservations "
+    "WHERE instr(CAST(archive_id AS BLOB), X'00') > 0"
+).fetchone()
+assert nul_row is not None and nul_row[0] == 0 and nul_row[1].startswith("l112-") and nul_row[2] == "backfill_0095", nul_row
+assert bf_rows["legacy-key-0111"] == ("legacy-key-0111", "legacy-key-0111", 1, "backfill_0111"), bf_rows["legacy-key-0111"]
+# Slug-valid ambiguous-owner 0095 archives for ds-multi are backfilled with v2_alias_eligible=0 and slug == archive_id!
+assert bf_rows["bset-multi-old"] == ("bset-multi-old", "bset-multi-old", 0, "backfill_0095"), bf_rows["bset-multi-old"]
+assert bf_rows["ds-multi"] == ("ds-multi", "ds-multi", 0, "backfill_0095"), bf_rows["ds-multi"]
+
+# Round-4 Findings #1 & #2:
+# - Cross-dataset theft by ds-v1-other MUST ABORT.
+# - Unowned 0095 archive (Legacy:Bad:Slug with NULL dataset_id) CANNOT be claimed without positive owner proof.
+# - V1-backed ds-v1-mapped CANNOT split onto an unrelated 0111 keyring archive.
+# - Ambiguous-owner ds-multi CANNOT adopt archive_id != dataset_id ('bset-multi-old') before v2_quorum_controller cutover.
+expect_abort(
+    bf_conn,
+    "ambiguous_0095_cross_dataset_theft",
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-v1-other', 'bset-multi-old', 'bset-multi-old', 'appr_steal_multi', 'cardea:human:operator-example', 'Steal ambiguous archive', 2015)",
+    "dataset_legacy_identity_aliases",
+)
+expect_abort(
+    bf_conn,
+    "unowned_0095_archive_claim_forbidden",
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-0111-adopter', 'Legacy:Bad:Slug', 'arch-2222333344445555', 'appr_unowned_0095', 'cardea:human:operator-example', 'Claim unowned 0095 archive', 2015)",
+    "dataset_legacy_identity_aliases",
+)
+expect_abort(
+    bf_conn,
+    "v1_backed_dataset_cannot_split_onto_0111_keyring",
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-v1-mapped', 'legacy/slash/arch', 'arch-1111222233334444', 'appr_split_v1', 'cardea:human:operator-example', 'Split V1-backed dataset onto 0111 keyring archive', 2015)",
+    "dataset_legacy_identity_aliases",
+)
+expect_abort(
+    bf_conn,
+    "ambiguous_0095_alias_requires_v2_owner_before_adopt",
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-multi', 'bset-multi-old', 'bset-multi-old', 'appr_early_multi', 'cardea:human:operator-example', 'Adopt ambiguous 0095 archive before V2 cutover', 2015)",
+    "dataset_legacy_identity_aliases",
+)
+# Cut over ds-multi and ds-0111-adopter to v2_quorum_controller, then adoption succeeds cleanly!
+bf_conn.execute(
+    "INSERT INTO retention_holds (retention_hold_id, scope_kind, scope_id, reason, created_by, created_at_ms, expires_at_ms, released_at_ms) VALUES "
+    "('hold-bf-multi', 'dataset', 'ds-multi', 'V2 cutover hold', 'op', 2015, NULL, NULL), "
+    "('hold-bf-0111', 'dataset', 'ds-0111-adopter', 'V2 cutover hold', 'op', 2015, NULL, NULL)"
+)
+bf_conn.execute(
+    "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:bf-alias', lease_expires_at_ms = 9999999999999 WHERE worker_id = 'raw-retention'"
+)
+bf_conn.execute(
+    "INSERT INTO dataset_retention_owners (dataset_id, retention_owner, hold_id, cutover_lease_owner, opted_in_at_ms, audit_reason) VALUES "
+    "('ds-multi', 'v2_quorum_controller', 'hold-bf-multi', 'cutover:bf-alias', 2015, 'Cutover ds-multi'), "
+    "('ds-0111-adopter', 'v2_quorum_controller', 'hold-bf-0111', 'cutover:bf-alias', 2015, 'Cutover ds-0111-adopter')"
+)
+bf_conn.execute(
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-multi', 'bset-multi-old', 'bset-multi-old', 'appr_adopt_multi', 'cardea:human:operator-example', 'Adopt slug-valid ambiguous 0095 archive', 2016)"
+)
+bf_conn.execute(
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-0111-adopter', 'legacy/slash/arch', 'arch-1111222233334444', 'appr_adopt_0111', 'cardea:human:operator-example', 'Adopt 0111 keyring-only legacy archive', 2017)"
+)
+# After adoption, V1 backup_sets and backup_recovery_generations are strictly fenced against the alias!
+expect_abort(
+    bf_conn,
+    "v1_backup_set_cannot_collide_with_adopted_alias",
+    "INSERT INTO backup_sets (backup_set_id, materialization_receipt_id, zfs_dataset, zfs_snapshot, zfs_snapshot_guid, artifact_membership_root_hex, pack_manifest_root_hex, state, created_at_ms, dataset_id) "
+    "VALUES ('legacy/slash/arch', 'hmr-alias-col', 'tank/raw', 'snapa', 'guida', "
+    "'1111111111111111111111111111111111111111111111111111111111111111', "
+    "'2222222222222222222222222222222222222222222222222222222222222222', 'verified', 2017, NULL)",
+    "collides with an archive_id already reserved by another dataset",
+)
+expect_abort(
+    bf_conn,
+    "v1_recovery_generation_fenced_by_adopted_alias",
+    """
+    INSERT INTO backup_recovery_generations VALUES (
+        'plan-alias-conflict', 'ds-multi', 'bset-multi-cur', 'task_alias_conflict', 1,
+        'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'dest-bf', 'gen-1', 'aliyun:cn', 'aliyun-drive-open', '1.0.0',
+        'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 2018, 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        '{"v":1}', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        1, 0, 0, 1, 100, 1, 100, 'plaintext/v1', NULL, 2018
+    )
+    """,
+    "legacy alias ownership",
+)
+
+# Ongoing 0095 trigger: clean row bound to backup_sets.dataset_id + oversize fallback
+bf_conn.execute("PRAGMA foreign_keys = OFF")
+seed_0095_row(bf_conn, "plan-ongoing-clean", "ongoing-v1-archive", "7" * 64, 2010, "bset-other")
+seed_0095_row(bf_conn, "plan-ongoing-oversize-b", oversize_b, "8" * 64, 2011)
+ongoing_clean = bf_conn.execute(
+    "SELECT dataset_id, physical_root_slug, v2_alias_eligible, origin FROM dataset_identity_reservations "
+    "WHERE reservation_kind = 'dataset_archive' AND archive_id = 'ongoing-v1-archive'"
+).fetchone()
+assert ongoing_clean == ("ds-v1-other", "ongoing-v1-archive", 1, "v1_recovery_generation"), ongoing_clean
+ongoing_b = bf_conn.execute(
+    "SELECT physical_root_slug, v2_alias_eligible, origin FROM dataset_identity_reservations "
+    "WHERE reservation_kind = 'dataset_archive' AND archive_id = ?",
+    (oversize_b,),
+).fetchone()
+assert ongoing_b == ("v1-gen-" + ("8" * 40), 0, "v1_recovery_generation"), ongoing_b
+
+# Cross-writer ownership guards (Round-1 #3 + Round-2 #2):
+# A V1-owned dataset (not cut over to v2_quorum_controller) CANNOT register a V2
+# reservation with archive_id != dataset_id (which would permanently block V1 0095!).
+expect_abort(
+    bf_conn,
+    "v2_alias_forbidden_while_v1_owned",
+    "INSERT INTO dataset_identity_reservations VALUES "
+    "('dataset_archive', '*', 'arch-v2-owned', 'ds-v2-owned', 'arch-v2-owned', 'v2-reserved-slug', 1, 'v2_dataset_registry', 2020)",
+    "conflicts with another dataset or V1 backup_set ownership",
+)
+# Once ds-v2-owned is owned by v2_quorum_controller (with no V1 backup_sets),
+# reserving archive_id != dataset_id succeeds cleanly!
+bf_conn.execute(
+    "INSERT INTO retention_holds (retention_hold_id, scope_kind, scope_id, reason, created_by, created_at_ms, expires_at_ms, released_at_ms) "
+    "VALUES ('hold-bf-v2', 'dataset', 'ds-v2-owned', 'V2 cutover hold', 'op', 2018, NULL, NULL)"
+)
+bf_conn.execute(
+    "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:bf-test', lease_expires_at_ms = 9999999999999 WHERE worker_id = 'raw-retention'"
+)
+bf_conn.execute(
+    "INSERT INTO dataset_retention_owners (dataset_id, retention_owner, hold_id, cutover_lease_owner, opted_in_at_ms, audit_reason) "
+    "VALUES ('ds-v2-owned', 'v2_quorum_controller', 'hold-bf-v2', 'cutover:bf-test', 2019, 'Cutover ds-v2-owned for alias test')"
+)
+# Round-3 Finding #4: V2-owned dataset CANNOT claim an unowned backup_set_id (dataset_id IS NULL)!
+expect_abort(
+    bf_conn,
+    "v2_cannot_claim_unowned_backup_set_id",
+    "INSERT INTO dataset_identity_reservations VALUES "
+    "('dataset_archive', '*', 'bset-unowned', 'ds-v2-owned', 'bset-unowned', 'bset-unowned', 1, 'v2_dataset_registry', 2019)",
+    "conflicts with another dataset or V1 backup_set ownership",
+)
+bf_conn.execute(
+    "INSERT INTO dataset_identity_reservations VALUES "
+    "('dataset_archive', '*', 'arch-v2-owned', 'ds-v2-owned', 'arch-v2-owned', 'v2-reserved-slug', 1, 'v2_dataset_registry', 2020)"
+)
+# Once arch-v2-owned is reserved by ds-v2-owned, neither datasets nor unowned backup_sets
+# may later reuse 'arch-v2-owned' as a colliding identity!
+expect_abort(
+    bf_conn,
+    "future_dataset_cannot_collide_with_reserved_v2_archive",
+    "INSERT INTO datasets (dataset_id, source_id, name, source_region, sync_policy_json, policy_generation, status, created_at_ms, updated_at_ms) "
+    "VALUES ('arch-v2-owned', 'src-bf', 'collider', 'ap-northeast-1', '{}', 1, 'active', 2021, 2021)",
+    "collides with an archive_id already reserved by another dataset",
+)
+expect_abort(
+    bf_conn,
+    "future_unowned_backup_set_cannot_collide_with_reserved_v2_archive",
+    "INSERT INTO backup_sets (backup_set_id, materialization_receipt_id, zfs_dataset, zfs_snapshot, zfs_snapshot_guid, artifact_membership_root_hex, pack_manifest_root_hex, state, created_at_ms, dataset_id) "
+    "VALUES ('arch-v2-owned', 'hmr-col', 'tank/raw', 'snapc', 'guidc', "
+    "'1111111111111111111111111111111111111111111111111111111111111111', "
+    "'2222222222222222222222222222222222222222222222222222222222222222', 'verified', 2021, NULL)",
+    "collides with an archive_id already reserved by another dataset",
+)
+# Meanwhile, a V1-owned dataset registering V2 with archive_id == dataset_id succeeds
+# AND later V1 0095 recovery generations for that dataset ALSO succeed seamlessly!
+bf_conn.execute(
+    "INSERT INTO datasets (dataset_id, source_id, name, source_region, sync_policy_json, policy_generation, status, created_at_ms, updated_at_ms) "
+    "VALUES ('ds-v1-coexist', 'src-bf', 'v1-coexist', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000)"
+)
+bf_conn.execute(
+    "INSERT INTO dataset_identity_reservations VALUES "
+    "('dataset_archive', '*', 'ds-v1-coexist', 'ds-v1-coexist', 'ds-v1-coexist', 'ds-v1-coexist', 1, 'v2_dataset_registry', 2020)"
+)
+bf_conn.execute(
+    "INSERT INTO backup_sets (backup_set_id, materialization_receipt_id, zfs_dataset, zfs_snapshot, zfs_snapshot_guid, artifact_membership_root_hex, pack_manifest_root_hex, state, created_at_ms, dataset_id) "
+    "VALUES ('bset-coexist', 'hmr-coexist', 'tank/raw', 'snap3', 'guid3', '5555555555555555555555555555555555555555555555555555555555555555', '6666666666666666666666666666666666666666666666666666666666666666', 'verified', 2020, 'ds-v1-coexist')"
+)
+seed_0095_row(bf_conn, "plan-coexist-v1", "ds-v1-coexist", "b" * 64, 2025, "bset-coexist")
+expect_abort(
+    bf_conn,
+    "v1_0095_cannot_hijack_v2_archive_id",
+    """
+    INSERT INTO backup_recovery_generations VALUES (
+        'plan-hijack-arch', 'arch-v2-owned', 'bset-other', 'task_hijack', 1,
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        'dest-bf', 'gen-1', 'aliyun:cn', 'aliyun-drive-open', '1.0.0',
+        '9999999999999999999999999999999999999999999999999999999999999999', 2021,
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '{"v":1}',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        '9999999999999999999999999999999999999999999999999999999999999999',
+        1, 0, 0, 1, 100, 1, 100, 'plaintext/v1', NULL, 2021
+    )
+    """,
+    "conflicts with existing dataset_identity_reservations",
+)
+expect_abort(
+    bf_conn,
+    "v1_0095_cannot_steal_v2_slug",
+    """
+    INSERT INTO backup_recovery_generations VALUES (
+        'plan-steal-slug', 'v2-reserved-slug', 'bset-bf', 'task_steal', 1,
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'dest-bf', 'gen-1', 'aliyun:cn', 'aliyun-drive-open', '1.0.0',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 2022,
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        '{"v":1}',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        1, 0, 0, 1, 100, 1, 100, 'plaintext/v1', NULL, 2022
+    )
+    """,
+    "append-only",
+)
+bf_conn.close()
+
+# ---------------------------------------------------------------------------
+# Part B: Full untouched 0001..0112 schema contract verification with
+#         PRAGMA foreign_keys = ON at all times.
+# ---------------------------------------------------------------------------
+conn = sqlite3.connect(db_path, isolation_level=None)
+conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+conn.execute("PRAGMA foreign_keys = ON")
+
+for m in migrations[:m0112_idx]:
+    apply_sql(conn, m)
+
+conn.executescript(
+    """
+    INSERT INTO sources (source_id, name, provider_kind, status, created_at_ms, updated_at_ms)
+    VALUES ('src-p2a', 'Phase 2a Source', 'exchange_ws', 'active', 1000, 1000);
+
+    INSERT INTO datasets (
+        dataset_id, source_id, name, source_region, sync_policy_json,
+        policy_generation, status, created_at_ms, updated_at_ms
+    ) VALUES
+        ('ds-alpha', 'src-p2a', 'alpha', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000),
+        ('ds-beta', 'src-p2a', 'beta', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000),
+        ('ds-ineligible', 'src-p2a', 'ineligible', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000);
+
+    INSERT INTO catalogs (
+        catalog_id, dataset_id, source_bucket, source_scope_digest_hex,
+        policy_generation, active_generation, committed_sequence,
+        committed_state_root_hex, state, created_at_ms, updated_at_ms
+    ) VALUES
+        ('cat-alpha-1', 'ds-alpha', 'carrack-staging-apac-tokyo',
+         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+         1, 1, 0, NULL, 'active', 1000, 1000),
+        ('cat-beta-1', 'ds-beta', 'carrack-staging-apac-tokyo',
+         'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+         1, 1, 0, NULL, 'active', 1000, 1000);
+
+    INSERT INTO executors (
+        executor_id, name, kind, provider, source_region, failure_domain,
+        generation, status, capabilities_digest_hex, last_observed_at_ms,
+        created_at_ms, updated_at_ms
+    ) VALUES (
+        'exec-p2a', 'Phase 2a Hawk', 'hawk', 'local', 'ap-northeast-1', 'hawk:local',
+        1, 'ready', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        1000, 1000, 1000
+    );
+
+    INSERT INTO tasks (
+        task_id, task_kind, task_schema, source, dataset, source_region,
+        observation_id, member_set_root_hex, member_count, source_bytes,
+        destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+        not_before_ms, deadline_ms, state, idempotency_key, created_by,
+        audit_reason, created_at_ms, updated_at_ms
+    ) VALUES (
+        'task_p2a_01', 's3.r2.relay', 1, 'hyperliquid', 'ds-alpha', 'ap-northeast-1',
+        'obs-p2a', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        1, 100, 100, 200, 60000, 1, 9999999999999, 'verified',
+        'idem-p2a-task-0001', 'test', 'Seed Phase 2a task', 1000, 1000
+    );
+
+    INSERT INTO task_attempts (task_id, attempt, executor_id, executor_generation, lease_token_hash_hex, leased_at_ms, lease_expires_at_ms, started_at_ms, finished_at_ms, outcome, receipt_digest_hex) VALUES
+        ('task_p2a_01', 1, 'exec-p2a', 1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 1000, 61000, 1000, 1000, 'succeeded', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'),
+        ('task_p2a_01', 2, 'exec-p2a', 1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccd', 1000, 61000, 1000, 1000, 'succeeded', 'ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde'),
+        ('task_p2a_01', 3, 'exec-p2a', 1, 'ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccce', 1000, 61000, 1000, 1000, 'succeeded', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddf'),
+        ('task_p2a_01', 4, 'exec-p2a', 1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccf', 1000, 61000, 1000, 1000, 'succeeded', 'ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0'),
+        ('task_p2a_01', 5, 'exec-p2a', 1, 'ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccd0', 1000, 61000, 1000, 1000, 'succeeded', 'ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd1');
+
+    INSERT INTO task_attempt_results VALUES
+        ('task_p2a_01', 1, 'exec-p2a', 1, 'succeeded', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'carrack-hyperliquid-realtime-result/v1', '{}', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1', 1000),
+        ('task_p2a_01', 2, 'exec-p2a', 1, 'succeeded', 'ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde', 'carrack-hyperliquid-realtime-result/v1', '{}', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2', 1000),
+        ('task_p2a_01', 3, 'exec-p2a', 1, 'succeeded', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddf', 'carrack-hyperliquid-realtime-result/v1', '{}', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3', 1000),
+        ('task_p2a_01', 4, 'exec-p2a', 1, 'succeeded', 'ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0', 'carrack-hyperliquid-realtime-result/v1', '{}', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4', 1000),
+        ('task_p2a_01', 5, 'exec-p2a', 1, 'succeeded', 'ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd1', 'carrack-hyperliquid-realtime-result/v1', '{}', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5', 1000);
+
+    INSERT INTO task_materialization_receipts (
+        task_id, attempt, hawk_executor_id, hawk_executor_generation,
+        receipt_schema, upload_set_bucket, upload_set_object_key,
+        upload_set_bytes, upload_set_sha256_hex, segment_count,
+        materialized_bytes, local_logical_path, receipt_sha256_hex,
+        accepted_at_ms, raw_retention_settled
+    ) VALUES
+        ('task_p2a_01', 1, 'exec-p2a', 1, 'carrack-segment-materialization/v1',
+         'carrack-staging-apac-tokyo', 'v2/datasets/hl-main/ingest/exec-1/1/aa/m.json',
+         10, '1111111111111111111111111111111111111111111111111111111111111111',
+         1, 100, '/srv/raw', '2222222222222222222222222222222222222222222222222222222222222221', 1000, 0),
+        ('task_p2a_01', 2, 'exec-p2a', 1, 'carrack-segment-materialization/v1',
+         'carrack-staging-apac-tokyo', 'pool-apac/v2/datasets/hl-main/blobs/aa/b.bin',
+         10, '1111111111111111111111111111111111111111111111111111111111111112',
+         1, 100, '/srv/raw', '2222222222222222222222222222222222222222222222222222222222222222', 1000, 0),
+        ('task_p2a_01', 3, 'exec-p2a', 1, 'carrack-segment-materialization/v1',
+         'carrack-staging-apac-tokyo', 'raw/api/v2/datasets/a/2025/packs/x',
+         10, '1111111111111111111111111111111111111111111111111111111111111113',
+         1, 100, '/srv/raw', '2222222222222222222222222222222222222222222222222222222222222223', 1000, 0),
+        ('task_p2a_01', 4, 'exec-p2a', 1, 'carrack-segment-materialization/v1',
+         'carrack-staging-apac-tokyo', 'V2/datasets/hl-main/ingest/exec-1/1/aa/m.json',
+         10, '1111111111111111111111111111111111111111111111111111111111111114',
+         1, 100, '/srv/raw', '2222222222222222222222222222222222222222222222222222222222222224', 1000, 0),
+        ('task_p2a_01', 5, 'exec-p2a', 1, 'carrack-segment-materialization/v1',
+         'carrack-staging-apac-tokyo', 'raw/v1/preexisting/manifest.json',
+         10, '1111111111111111111111111111111111111111111111111111111111111115',
+         1, 100, '/srv/raw', '2222222222222222222222222222222222222222222222222222222222222225', 1000, 0);
+
+    INSERT INTO task_raw_retirement_decisions (
+        retirement_decision_id, task_id, attempt, policy_id, policy_generation,
+        upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex,
+        member_count, member_root_sha256_hex, decision, explanation_json,
+        delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision
+    ) VALUES (
+        'dec_preexisting_v2_member', 'task_p2a_01', 5, 'production-phase1-hawk-zfs-v1', 1,
+        'carrack-staging-apac-tokyo', 'raw/v1/preexisting/manifest.json', 10,
+        '1111111111111111111111111111111111111111111111111111111111111115',
+        1, '2222222222222222222222222222222222222222222222222222222222222225',
+        'delete_requested', '{}', 1000, 1000, 0, 2
+    );
+    INSERT INTO task_raw_retirement_members (
+        retirement_decision_id, member_sequence, body_object_key, body_bytes,
+        body_sha256_hex, receipt_object_key
+    ) VALUES (
+        'dec_preexisting_v2_member', 0, 'pool-apac/v2/datasets/hl-main/packs/aa/p.carrpk', 10,
+        '3333333333333333333333333333333333333333333333333333333333333333', 'raw/v1/r.json'
+    );
+    """
+)
+
+for m in migrations[m0112_idx:]:
+    apply_sql(conn, m)
+
+# Finding #5: Verify Migration 0112 cleanly replaced the real 0111 settle triggers
+# (zero leftover duplicate settle triggers on task_raw_retirement_decisions!).
+settle_triggers = {
+    row[0]
+    for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+        "AND tbl_name = 'task_raw_retirement_decisions' AND name LIKE '%settle%'"
+    ).fetchall()
+}
+assert settle_triggers == {
+    "task_raw_retirement_settle_insert",
+    "task_raw_retirement_settle_update",
+    "task_raw_retirement_settle_delete",
+}, f"unexpected settle triggers: {settle_triggers}"
+
+settled = dict(
+    conn.execute(
+        "SELECT attempt, raw_retention_settled FROM task_materialization_receipts WHERE task_id = 'task_p2a_01'"
+    ).fetchall()
+)
+assert settled == {1: 1, 2: 1, 3: 0, 4: 0, 5: 1}, f"unexpected backfill settlement: {settled}"
+
+quar_row = conn.execute(
+    "SELECT decision, explanation_json FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec_preexisting_v2_member'"
+).fetchone()
+assert quar_row is not None and quar_row[0] == "blocked" and "quarantined_by_migration_0112_v2_dataset_fence" in quar_row[1], quar_row
+
+# Finding #9: Promoting blocked -> delete_requested with V2 member attached MUST ABORT!
+for rec in ("OFF", "ON"):
+    conn.execute(f"PRAGMA recursive_triggers = {rec}")
+    expect_abort(
+        conn,
+        f"promote_blocked_decision_with_v2_member_{rec}",
+        "UPDATE task_raw_retirement_decisions SET decision = 'delete_requested' "
+        "WHERE retirement_decision_id = 'dec_preexisting_v2_member'",
+        "V2 per-dataset staged keys",
+    )
+conn.execute("PRAGMA recursive_triggers = OFF")
+
+v2_dataset_keys = [
+    "v2/datasets/hl-main/ingest/exec-1/1/aa/p.carrpk",
+    "v2/datasets/hl-main/packs/aa/p.carrpk",
+    "v2/datasets/hl-main/blobs/aa/b.bin",
+    "pool-apac/v2/datasets/hl-main/ingest/exec-1/1/aa/p.carrpk",
+    "pool-apac/v2/datasets/hl-main/packs/aa/p.carrpk",
+    "pool-apac/v2/datasets/hl-main/blobs/aa/b.bin",
+]
+for idx, key in enumerate(v2_dataset_keys):
+    expect_abort(
+        conn,
+        f"decision_insert_v2_dataset_{idx}",
+        f"""
+        INSERT INTO task_raw_retirement_decisions (
+            retirement_decision_id, task_id, attempt, policy_id, policy_generation,
+            upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex,
+            member_count, member_root_sha256_hex, decision, explanation_json,
+            delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision
+        ) VALUES (
+            'dec_block_{idx}', 'task_p2a_01', 3, 'production-phase1-hawk-zfs-v1', 1,
+            'carrack-staging-apac-tokyo', '{key}', 10,
+            '1111111111111111111111111111111111111111111111111111111111111111',
+            1, '2222222222222222222222222222222222222222222222222222222222222222',
+            'delete_requested', '{{}}', 1000, 1000, 0, 2
+        )
+        """,
+        "V2 per-dataset staged keys",
+    )
+
+expect_abort(
+    conn,
+    "decision_insert_nul_key",
+    """
+    INSERT INTO task_raw_retirement_decisions (
+        retirement_decision_id, task_id, attempt, policy_id, policy_generation,
+        upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex,
+        member_count, member_root_sha256_hex, decision, explanation_json,
+        delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision
+    ) VALUES (
+        'dec_block_nul', 'task_p2a_01', 3, 'production-phase1-hawk-zfs-v1', 1,
+        'carrack-staging-apac-tokyo', 'v2/datasets/hl-main/packs/' || char(0) || 'x', 10,
+        '1111111111111111111111111111111111111111111111111111111111111111',
+        1, '2222222222222222222222222222222222222222222222222222222222222222',
+        'delete_requested', '{}', 1000, 1000, 0, 2
+    )
+    """,
+    "V2 per-dataset staged keys",
+)
+
+conn.execute(
+    """
+    INSERT INTO task_raw_retirement_decisions (
+        retirement_decision_id, task_id, attempt, policy_id, policy_generation,
+        upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex,
+        member_count, member_root_sha256_hex, decision, explanation_json,
+        delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision
+    ) VALUES (
+        'dec_v1_ctrl', 'task_p2a_01', 3, 'production-phase1-hawk-zfs-v1', 1,
+        'carrack-staging-apac-tokyo', 'raw/api/v2/datasets/a/2025/packs/x', 10,
+        '1111111111111111111111111111111111111111111111111111111111111113',
+        1, '2222222222222222222222222222222222222222222222222222222222222223',
+        'delete_requested', '{}', 1000, 1000, 0, 2
+    )
+    """
+)
+expect_abort(
+    conn,
+    "decision_update_v2_dataset",
+    "UPDATE task_raw_retirement_decisions SET upload_set_object_key = 'pool-a/v2/datasets/hl/packs/aa/p.carrpk' "
+    "WHERE retirement_decision_id = 'dec_v1_ctrl'",
+    "V2 per-dataset staged keys",
+)
+for idx, key in enumerate(v2_dataset_keys):
+    expect_abort(
+        conn,
+        f"member_insert_body_v2_dataset_{idx}",
+        f"""
+        INSERT INTO task_raw_retirement_members (
+            retirement_decision_id, member_sequence, body_object_key, body_bytes,
+            body_sha256_hex, receipt_object_key
+        ) VALUES (
+            'dec_v1_ctrl', {idx}, '{key}', 10,
+            '3333333333333333333333333333333333333333333333333333333333333333', 'raw/r.json'
+        )
+        """,
+        "V2 per-dataset staged members",
+    )
+    expect_abort(
+        conn,
+        f"member_insert_receipt_v2_dataset_{idx}",
+        f"""
+        INSERT INTO task_raw_retirement_members (
+            retirement_decision_id, member_sequence, body_object_key, body_bytes,
+            body_sha256_hex, receipt_object_key
+        ) VALUES (
+            'dec_v1_ctrl', {idx + 10}, 'raw/b.zst', 10,
+            '3333333333333333333333333333333333333333333333333333333333333333', '{key}'
+        )
+        """,
+        "V2 per-dataset staged members",
+    )
+conn.execute(
+    """
+    INSERT INTO task_raw_retirement_members (
+        retirement_decision_id, member_sequence, body_object_key, body_bytes,
+        body_sha256_hex, receipt_object_key
+    ) VALUES (
+        'dec_v1_ctrl', 99, 'raw/api/v2/datasets/a/2025/packs/x', 10,
+        '3333333333333333333333333333333333333333333333333333333333333333', 'v2/datasets/BadSlug/packs/r.json'
+    )
+    """
+)
+expect_abort(
+    conn,
+    "member_update_v2_dataset",
+    "UPDATE task_raw_retirement_members SET body_object_key = 'v2/datasets/hl/blobs/aa/b' "
+    "WHERE retirement_decision_id = 'dec_v1_ctrl' AND member_sequence = 99",
+    "V2 per-dataset staged members",
+)
+
+# Verify control_hold_state singleton + monotonic hold_epoch on INSERT/UPDATE(all cols)/DELETE (Finding #18).
+assert conn.execute("SELECT singleton, hold_epoch, policy_epoch FROM control_hold_state").fetchall() == [(1, 0, 0)]
+expect_abort(
+    conn,
+    "control_hold_state_duplicate_insert",
+    "INSERT INTO control_hold_state (singleton, hold_epoch, policy_epoch, updated_at_ms) VALUES (1, 0, 0, 1000)",
+    "permanent singleton",
+)
+expect_abort(conn, "control_hold_state_delete", "DELETE FROM control_hold_state", "cannot be deleted")
+expect_abort(
+    conn,
+    "control_hold_state_decreasing",
+    "UPDATE control_hold_state SET hold_epoch = -1 WHERE singleton = 1",
+    "strictly non-decreasing",
+)
+conn.execute(
+    "INSERT INTO retention_holds (retention_hold_id, scope_kind, scope_id, reason, created_by, created_at_ms, expires_at_ms, released_at_ms) "
+    "VALUES ('hold-p2a-1', 'dataset', 'ds-alpha', 'Test epoch bump', 'op', 3000, NULL, NULL)"
+)
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (1, 0)
+conn.execute("UPDATE retention_holds SET expires_at_ms = 9000 WHERE retention_hold_id = 'hold-p2a-1'")
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (2, 0)
+conn.execute("UPDATE retention_holds SET scope_id = 'ds-beta' WHERE retention_hold_id = 'hold-p2a-1'")
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (3, 0)
+conn.execute("UPDATE retention_holds SET released_at_ms = 4000 WHERE retention_hold_id = 'hold-p2a-1'")
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (4, 0)
+conn.execute("DELETE FROM retention_holds WHERE retention_hold_id = 'hold-p2a-1'")
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (5, 0)
+
+# Verify v2_archive_sink_inventory observer ownership, operator activation gate,
+# 24h TTL cap, active drift protection, and active physical_destination_key uniqueness.
+cap_rev = "c" * 64
+# Second executor row for cross-observer hijack test
+conn.execute(
+    """
+    INSERT INTO executors (
+        executor_id, name, kind, provider, source_region, failure_domain,
+        generation, status, capabilities_digest_hex, last_observed_at_ms,
+        created_at_ms, updated_at_ms
+    ) VALUES (
+        'exec-rogue', 'Rogue Recorder', 'lightsail', 'aws_lightsail',
+        'ap-northeast-1', 'aws:ap-northeast-1', 1, 'ready',
+        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        1000, 1000, 1000
+    )
+    """
+)
+# Unbounded TTL (> 24h = 86400000ms) MUST ABORT!
+expect_abort(
+    conn,
+    "v2_sink_ttl_exceeds_24h",
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-bad-ttl', 'exec-p2a', 1, 'acct-gd-1', 'gdrive:bad-ttl', 'ep-1', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:one', 0, 1, 1, 268435456,
+        'observed', '{{}}', 4000, 86400001, 4000
+    )
+    """,
+)
+# Inserting status='active' without activated_by/activated_at_ms MUST ABORT!
+expect_abort(
+    conn,
+    "v2_sink_active_without_operator_activation",
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-self-act', 'exec-p2a', 1, 'acct-gd-1', 'gdrive:self-act', 'ep-1', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:one', 0, 1, 1, 268435456,
+        'active', '{{}}', 4000, 3600000, 4000
+    )
+    """,
+)
+# Round-4 Finding #3: direct INSERT as status='active' (even with activated_by set!) MUST ABORT!
+expect_abort(
+    conn,
+    "v2_sink_direct_insert_active_forbidden",
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, activated_by, activated_at_ms, updated_at_ms
+    ) VALUES (
+        'sink-bypass-act', 'exec-p2a', 1, 'acct-gd-1', 'gdrive:bypass-act', 'ep-1', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:one', 0, 1, 1, 268435456,
+        'active', '{{}}', 4000, 3600000, 'control-api-token', 4001, 4001
+    )
+    """,
+    "initial status observed",
+)
+# Observe then operator-activate sink-gd-1 via explicit FSM UPDATE!
+conn.execute(
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-gd-1', 'exec-p2a', 1, 'acct-gd-1', 'gdrive:drive-001:root-aaa', 'ep-1', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:one', 0, 1, 1, 268435456,
+        'observed', '{{}}', 4000, 3600000, 4000
+    )
+    """
+)
+conn.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'control-api-token', activated_at_ms = 4001, updated_at_ms = 4001 WHERE sink_id = 'sink-gd-1'"
+)
+# Cross-executor hijack, active capability drift without fresh activation, and DELETE MUST ABORT!
+expect_abort(
+    conn,
+    "v2_sink_cross_executor_hijack",
+    "UPDATE v2_archive_sink_inventory SET observed_by_executor_id = 'exec-rogue' WHERE sink_id = 'sink-gd-1'",
+    "observer ownership",
+)
+# Non-Hawk executor (exec-rogue, kind='lightsail') CANNOT insert into v2_archive_sink_inventory in D1!
+expect_abort(
+    conn,
+    "v2_sink_non_hawk_insert_forbidden_in_d1",
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-rogue-insert', 'exec-rogue', 1, 'acct-r', 'gdrive:rogue', 'ep-r', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:one', 0, 1, 1, 268435456,
+        'observed', '{{}}', 4000, 3600000, 4000
+    )
+    """,
+    "hawk executor",
+)
+expect_abort(
+    conn,
+    "v2_sink_active_capability_drift",
+    "UPDATE v2_archive_sink_inventory SET is_non_deletable_or_local = 1, observed_at_ms = 4100 WHERE sink_id = 'sink-gd-1'",
+    "restricts capability edits to observed state",
+)
+# Direct active -> observed jump MUST ABORT; must transition via quarantined/draining -> observed!
+expect_abort(
+    conn,
+    "v2_sink_active_direct_to_observed_forbidden",
+    "UPDATE v2_archive_sink_inventory SET status = 'observed', activated_by = NULL, activated_at_ms = NULL, updated_at_ms = 4101 WHERE sink_id = 'sink-gd-1'",
+    "valid transitions",
+)
+# Full drift recovery & terminal retired state machine proof on a dedicated sink:
+conn.execute(
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-fsm-test', 'exec-p2a', 1, 'acct-fsm', 'gdrive:fsm-01', 'ep-1', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:fsm', 0, 1, 1, 268435456,
+        'observed', '{{}}', 4000, 3600000, 4000
+    )
+    """
+)
+conn.execute("UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'control-api-token', activated_at_ms = 4001, updated_at_ms = 4001 WHERE sink_id = 'sink-fsm-test'")
+conn.execute("UPDATE v2_archive_sink_inventory SET status = 'quarantined', activated_by = 'control-api-token', activated_at_ms = 4002, updated_at_ms = 4002 WHERE sink_id = 'sink-fsm-test'")
+conn.execute("UPDATE v2_archive_sink_inventory SET status = 'observed', activated_by = NULL, activated_at_ms = NULL, updated_at_ms = 4003 WHERE sink_id = 'sink-fsm-test'")
+conn.execute("UPDATE v2_archive_sink_inventory SET is_non_deletable_or_local = 1, observed_at_ms = 4004, updated_at_ms = 4004 WHERE sink_id = 'sink-fsm-test'")
+conn.execute("UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'control-api-token', activated_at_ms = 4005, updated_at_ms = 4005 WHERE sink_id = 'sink-fsm-test'")
+conn.execute("UPDATE v2_archive_sink_inventory SET status = 'retired', activated_by = 'control-api-token', activated_at_ms = 4006, updated_at_ms = 4006 WHERE sink_id = 'sink-fsm-test'")
+expect_abort(
+    conn,
+    "v2_sink_retired_terminal_to_active",
+    "UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'control-api-token', activated_at_ms = 4007, updated_at_ms = 4007 WHERE sink_id = 'sink-fsm-test'",
+    "terminal retired",
+)
+expect_abort(
+    conn,
+    "v2_sink_retired_terminal_to_observed",
+    "UPDATE v2_archive_sink_inventory SET status = 'observed', activated_by = NULL, activated_at_ms = NULL, updated_at_ms = 4007 WHERE sink_id = 'sink-fsm-test'",
+    "terminal retired",
+)
+expect_abort(
+    conn,
+    "v2_sink_no_delete",
+    "DELETE FROM v2_archive_sink_inventory WHERE sink_id = 'sink-gd-1'",
+    "cannot be deleted",
+)
+# Observe duplicate physical key as 'observed', then prove activating it hits partial UNIQUE!
+conn.execute(
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-gd-alias', 'exec-p2a', 1, 'acct-gd-1', 'gdrive:drive-001:root-aaa', 'ep-2', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'fake:domain', 1, 0, 1, 268435456,
+        'observed', '{{}}', 4000, 3600000, 4000
+    )
+    """
+)
+expect_abort(
+    conn,
+    "v2_sink_duplicate_active_physical_key",
+    "UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'control-api-token', activated_at_ms = 4002, updated_at_ms = 4002 WHERE sink_id = 'sink-gd-alias'",
+    "UNIQUE",
+)
+# Retiring an observed sink via explicit FSM UPDATE succeeds while preserving active physical uniqueness!
+conn.execute(
+    f"""
+    INSERT INTO v2_archive_sink_inventory (
+        sink_id, observed_by_executor_id, observed_by_executor_generation,
+        account_id, physical_destination_key, endpoint_generation,
+        capability_revision, authority_class, transport_class, failure_domain,
+        is_non_deletable_or_local, uses_managed_third_party_issuer,
+        carrenc1_supported, max_encoded_pack_bytes, status, tags_json,
+        observed_at_ms, observation_ttl_ms, updated_at_ms
+    ) VALUES (
+        'sink-gd-old', 'exec-p2a', 1, 'acct-gd-1', 'gdrive:drive-001:root-aaa', 'ep-0', '{cap_rev}',
+        'authoritative_backup', 'cloud_api', 'google:one', 0, 1, 1, 268435456,
+        'observed', '{{}}', 4000, 3600000, 4000
+    )
+    """
+)
+conn.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'retired', activated_by = 'control-api-token', activated_at_ms = 4003, updated_at_ms = 4003 WHERE sink_id = 'sink-gd-old'"
+)
+
+# Verify identity reservations, dataset_policy_approvals, catalog ownership,
+# exact revision tuple, active-pointer guards, tunable configs, revocation
+# fences, and 4-column plan_envelopes_v2 FK (Findings #1, #4, #13, #15, #16).
+conn.execute(
+    """
+    INSERT INTO retention_holds (
+        retention_hold_id, scope_kind, scope_id, reason,
+        created_by, created_at_ms, expires_at_ms, released_at_ms
+    ) VALUES (
+        'hold-alpha-cutover', 'dataset', 'ds-alpha', 'V2 cutover hold for ds-alpha',
+        'control-api-token', 3899, NULL, NULL
+    )
+    """
+)
+conn.execute(
+    "UPDATE task_raw_retirement_decisions SET decision = 'blocked', blocker_code = 'v2_cutover_quarantined' "
+    "WHERE retirement_decision_id = 'dec_v1_ctrl'"
+)
+conn.execute(
+    "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:p2a-test', lease_expires_at_ms = 9999999999999 WHERE worker_id = 'raw-retention'"
+)
+conn.execute(
+    """
+    INSERT INTO dataset_retention_owners (
+        dataset_id, retention_owner, hold_id, cutover_lease_owner,
+        opted_in_at_ms, audit_reason
+    ) VALUES (
+        'ds-alpha', 'v2_quorum_controller', 'hold-alpha-cutover', 'cutover:p2a-test',
+        3900, 'Cutover ds-alpha to v2_quorum_controller'
+    )
+    """
+)
+conn.execute(
+    """
+    INSERT INTO dataset_identity_reservations (
+        reservation_kind, scope_id, identity_value, dataset_id, archive_id,
+        physical_root_slug, v2_alias_eligible, origin, reserved_at_ms
+    ) VALUES
+        ('dataset_archive', '*', 'arch-alpha', 'ds-alpha', 'arch-alpha', 'alpha-slug', 1, 'v2_dataset_registry', 4000),
+        ('dataset_archive', '*', 'Legacy:Ineligible:Arch', 'ds-ineligible', 'Legacy:Ineligible:Arch', 'l112-99-0', 0, 'backfill_0095', 4000)
+    """
+)
+
+digest_a = "a" * 64
+digest_b = "b" * 64
+digest_foreign_cat = "e" * 64
+hard_a = "1" * 64
+env_a = "2" * 64
+hard_b = "3" * 64
+env_b = "4" * 64
+dest_a = "5" * 64
+dest_b = "6" * 64
+scope_d = "7" * 64
+
+def make_policy_json(
+    ds: str,
+    arch: str,
+    slug: str,
+    cats: list[str],
+    cd: str,
+    hd: str,
+    ed: str,
+    principals: list[str] | None = None,
+    deliveries: list[str] | None = None,
+) -> str:
+    p_list = principals if principals is not None else ["sink-gd-1"]
+    d_list = deliveries if deliveries is not None else ["hawk-posix-research"]
+    return json.dumps({
+        "dataset_id": ds,
+        "archive_id": arch,
+        "physical_root_slug": slug,
+        "catalog_ids": cats,
+        "policy_content_digest_hex": cd,
+        "hard_policy_digest_hex": hd,
+        "allowed_envelope_digest_hex": ed,
+        "approved_sink_principals": [{"sink_id": s_id} for s_id in p_list],
+        "selected_placement_sinks": p_list,
+        "policy": {
+            "encryption_mode": "carrenc1_required",
+            "replayability": "unreplayable_realtime",
+            "ingest_mode": "stream_collector",
+            "packing": {"pack_format": "carrpkv2"},
+            "backup": {
+                "required_sinks": p_list,
+                "async_mirrors": [],
+                "min_authoritative_replicas": 1,
+                "min_distinct_failure_domains": 1,
+                "min_non_deletable_or_local_domains": 0,
+                "allow_managed_third_party_issuer": False,
+            },
+            "scheduling": {
+                "executor_pool_id": "pool-a",
+                "topology_legs": [
+                    {
+                        "mode": "direct",
+                        "leg_id": "r2-to-hawk",
+                        "source_pool": "r2-apac",
+                        "target_sink": "hawk-local",
+                        "direction": "download",
+                        "topology_revision_digest_hex": "1" * 64,
+                        "transfer_strategy_ref": "direct-v1",
+                        "direct_only": True,
+                    },
+                    {
+                        "mode": "cf_proxy",
+                        "leg_id": "r2-to-gd",
+                        "source_pool": "r2-apac",
+                        "target_sink": "sink-gd-1",
+                        "direction": "upload",
+                        "topology_revision_digest_hex": "1" * 64,
+                        "chunk_alignment_bytes": 262144,
+                        "max_concurrent_shards": 4,
+                    },
+                ],
+            },
+            "retention": {
+                "safety_delay_ms": 86400000,
+                "archive_lifecycle": {"mode": "permanent"},
+                "deletion_protection": True,
+            },
+            "scrub": {
+                "inventory_cadence_days": 7,
+                "full_scrub_cycle_days": 30,
+            },
+            "slo_cost": {
+                "cost_guardrails": {"over_budget_action": "alert_only"},
+            },
+            "delivery_subscriptions": [{"delivery_sink_id": d_id, "authority_class": "consumer_only", "require_sink_idempotency_ack": True, "consumer_lease": {"max_hold_age_ms": 60000, "max_hold_bytes": 1048576, "overflow_policy": "fail_closed"}} for d_id in d_list],
+        },
+        "resolved_tunable_bounds": {
+            "cf_proxy_max_concurrent_shards": {"min": 1, "max": 8},
+            "warm_cache_ttl_ms": {"min": 60000, "max": 3600000},
+            "allowed_priority_classes": ["standard"],
+        },
+    }, separators=(",", ":"))
+
+digest_grant = "f" * 64
+dest_grant = "8" * 64
+payload_a = make_policy_json("ds-alpha", "arch-alpha", "alpha-slug", ["cat-alpha-1"], digest_a, hard_a, env_a, ["sink-gd-1"], ["hawk-posix-research"])
+# Policy B revokes hawk-posix-research (strict subset delivery revocation!)
+payload_b = make_policy_json("ds-alpha", "arch-alpha", "alpha-slug", ["cat-alpha-1"], digest_b, hard_b, env_b, ["sink-gd-1"], [])
+# Policy Grant ADDS a brand-new archive principal sink-extra (MUST require approval even if misclassified!)
+payload_grant = make_policy_json("ds-alpha", "arch-alpha", "alpha-slug", ["cat-alpha-1"], digest_grant, hard_b, env_b, ["sink-gd-1", "sink-extra"], [])
+payload_foreign = make_policy_json("ds-alpha", "arch-alpha", "alpha-slug", ["cat-alpha-1", "cat-beta-1"], digest_foreign_cat, hard_a, env_a)
+
+conn.execute(
+    """
+    INSERT INTO policy_and_topology_revisions (
+        record_kind, record_key, content_digest_hex, schema_id,
+        payload_json, created_by, audit_reason, created_at_ms
+    ) VALUES
+        ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish effective policy A', 5000),
+        ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish effective policy B', 5001),
+        ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish foreign catalog policy', 5002),
+        ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish unapproved extra principal policy', 5003)
+    """,
+    (
+        f"effective:ds-alpha:{digest_a}", digest_a, payload_a,
+        f"effective:ds-alpha:{digest_b}", digest_b, payload_b,
+        f"effective:ds-alpha:{digest_foreign_cat}", digest_foreign_cat, payload_foreign,
+        f"effective:ds-alpha:{digest_grant}", digest_grant, payload_grant,
+    ),
+)
+
+expect_abort(
+    conn,
+    "approval_self_mint_control_token",
+    f"""
+    INSERT INTO dataset_policy_approvals VALUES (
+        'appr_self', 'ds-alpha', 0, '{digest_a}', '{dest_a}', NULL,
+        'control-api-token', 'Attempt self-mint', 5050, 9000
+    )
+    """,
+)
+
+conn.execute(
+    f"""
+    INSERT INTO dataset_policy_approvals VALUES
+        ('appr_seq1_ok', 'ds-alpha', 0, '{digest_a}', '{dest_a}', NULL, 'cardea:human:operator-example', 'Approve initial policy A', 5050, 9000),
+        ('appr_seq1_expired', 'ds-alpha', 0, '{digest_a}', '{dest_a}', NULL, 'cardea:human:operator-example', 'Expired approval', 5050, 5100),
+        ('appr_foreign_cat', 'ds-alpha', 0, '{digest_foreign_cat}', '{dest_a}', NULL, 'cardea:human:operator-example', 'Foreign catalog approval', 5050, 9000),
+        ('appr_seq3_revert', 'ds-alpha', 2, '{digest_a}', '{dest_a}', '{scope_d}', 'cardea:human:operator-example', 'Approve revert to A with scope', 5250, 9000)
+    """
+)
+
+expect_abort(
+    conn,
+    "initial_activation_declared_no_change_without_approval",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_a}', '{env_a}', '{dest_a}', 'no_change',
+        NULL, NULL, NULL, 'Attempt unapproved initial as no_change', 'control-api-token', 5200
+    )
+    """,
+    "CHECK constraint failed",
+)
+expect_abort(
+    conn,
+    "initial_activation_without_approval",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation',
+        NULL, NULL, NULL, 'Unapproved initial activation', 'control-api-token', 5200
+    )
+    """,
+    "CHECK constraint failed",
+)
+expect_abort(
+    conn,
+    "initial_activation_expired_approval",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation',
+        NULL, NULL, 'appr_seq1_expired', 'Expired approval activation', 'control-api-token', 5200
+    )
+    """,
+    "verified approval",
+)
+expect_abort(
+    conn,
+    "initial_activation_wrong_dest_digest",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_a}', '{env_a}', '{dest_b}', 'initial_activation',
+        NULL, NULL, 'appr_seq1_ok', 'Wrong destinations digest', 'control-api-token', 5200
+    )
+    """,
+    "verified approval",
+)
+expect_abort(
+    conn,
+    "activation_mismatched_hard_digest",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_b}', '{env_a}', '{dest_a}', 'initial_activation',
+        NULL, NULL, 'appr_seq1_ok', 'Mismatched hard digest', 'control-api-token', 5200
+    )
+    """,
+    "exact revision digest tuple",
+)
+expect_abort(
+    conn,
+    "activation_foreign_catalog",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_foreign_cat}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation',
+        NULL, NULL, 'appr_foreign_cat', 'Foreign catalog binding', 'control-api-token', 5200
+    )
+    """,
+    "owned catalogs",
+)
+
+conn.execute(
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation',
+        NULL, NULL, 'appr_seq1_ok', 'Initial approved activation of A', 'control-api-token', 5200
+    )
+    """
+)
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (6, 1)
+assert conn.execute(
+    "SELECT active_activation_seq, active_policy_content_digest_hex FROM dataset_active_policies WHERE dataset_id = 'ds-alpha'"
+).fetchone() == (1, digest_a)
+
+conn.execute(
+    f"""
+    INSERT INTO dataset_tunable_configs VALUES (
+        'ds-alpha', 1, '{env_a}', 1, '{{"warm_cache_ttl_ms":600000}}',
+        'control-api-token', 'Tune warm cache TTL inside envelope', 5210
+    )
+    """
+)
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (6, 2)
+assert conn.execute("SELECT COUNT(*) FROM dataset_policy_activations WHERE dataset_id = 'ds-alpha'").fetchone()[0] == 1
+expect_abort(
+    conn,
+    "tunables_wrong_envelope_digest",
+    f"UPDATE dataset_tunable_configs SET config_revision = 2, allowed_envelope_digest_hex = '{env_b}' WHERE dataset_id = 'ds-alpha'",
+    "active policy envelope",
+)
+expect_abort(
+    conn,
+    "tunables_skipped_revision",
+    "UPDATE dataset_tunable_configs SET config_revision = 3 WHERE dataset_id = 'ds-alpha'",
+    "monotonically",
+)
+expect_abort(conn, "tunables_no_delete", "DELETE FROM dataset_tunable_configs WHERE dataset_id = 'ds-alpha'", "cannot be deleted")
+
+# Finding #6: Even if Worker misclassifies a destination grant as immediate_reader_revocation
+# or strict_tightening without approval_ref, D1 MUST ABORT!
+expect_abort(
+    conn,
+    "unapproved_destination_grant_misclassified_as_revocation",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_grant}', '{hard_b}', '{env_b}', '{dest_grant}', 'immediate_reader_revocation',
+        NULL, NULL, NULL, 'Misclassified extra principal grant', 'control-api-token', 5219
+    )
+    """,
+    "privileged destination or immutable policy changes",
+)
+expect_abort(
+    conn,
+    "unapproved_destination_grant_misclassified_as_tightening",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_grant}', '{hard_b}', '{env_b}', '{dest_grant}', 'safety_tightening_existing_principals',
+        NULL, NULL, NULL, 'Misclassified extra principal tightening', 'control-api-token', 5219
+    )
+    """,
+    "privileged destination or immutable policy changes",
+)
+# Round-3 Finding #3: even if the writer SPOOFS approved_destinations_digest_hex to equal
+# predecessor's dest_a, D1 inspects r_new.payload_json directly and MUST ABORT!
+expect_abort(
+    conn,
+    "unapproved_destination_grant_with_spoofed_same_digest_column",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_grant}', '{hard_b}', '{env_b}', '{dest_a}', 'safety_tightening_existing_principals',
+        NULL, NULL, NULL, 'Spoofed same destinations digest column with extra principal in payload', 'control-api-token', 5219
+    )
+    """,
+    "privileged destination or immutable policy changes",
+)
+# Round-4 Finding #4 + Round-6 exact per-trigger message assertions:
+digest_widen = "e1" * 32
+payload_widen = payload_a.replace(digest_a, digest_widen).replace('"max":3600000', '"max":7200000')
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish widened tunable bounds policy', 5004)",
+    (f"effective:ds-alpha:{digest_widen}", digest_widen, payload_widen),
+)
+expect_abort(
+    conn,
+    "unapproved_widened_tunable_bounds_blocked_in_d1",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_widen}', '{hard_a}', '{env_a}', '{dest_a}', 'audited_structural_change',
+        NULL, NULL, NULL, 'Attempt widening tunable bounds without approval', 'control-api-token', 5219
+    )
+    """,
+    "widened resolved_tunable_bounds",
+)
+digest_enc = "d1" * 32
+payload_enc = payload_a.replace(digest_a, digest_enc).replace('"carrenc1_required"', '"plaintext_allowed"')
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish weakened encryption policy', 5005)",
+    (f"effective:ds-alpha:{digest_enc}", digest_enc, payload_enc),
+)
+expect_abort(
+    conn,
+    "unapproved_encryption_mode_change_blocked_in_d1",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_enc}', '{hard_a}', '{env_a}', '{dest_a}', 'audited_structural_change',
+        NULL, NULL, NULL, 'Attempt weakening encryption_mode without approval', 'control-api-token', 5219
+    )
+    """,
+    "privileged destination or immutable policy changes",
+)
+# Routing & lifecycle negative cases (matching exact routing trigger message!):
+digest_leg = "c1" * 32
+payload_leg_bad = payload_a.replace(digest_a, digest_leg).replace('"direct_only":true', '"direct_only":false')
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish direct_only=false leg bypass', 5006)",
+    (f"effective:ds-alpha:{digest_leg}", digest_leg, payload_leg_bad),
+)
+expect_abort(
+    conn,
+    "unapproved_topology_leg_direct_only_flip_blocked_in_d1",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_leg}', '{hard_a}', '{env_a}', '{dest_a}', 'audited_structural_change',
+        NULL, NULL, NULL, 'Attempt flipping direct_only=false without approval', 'control-api-token', 5219
+    )
+    """,
+    "topology_legs or archive_lifecycle",
+)
+# Round-6 Finding #1: cf_proxy max_concurrent_shards out-of-bounds, missing, string, and duplicate leg_id MUST ABORT!
+for suffix, d_hex, mut_fn, label in [
+    ("oob", "c2" * 32, lambda s: s.replace('"max_concurrent_shards":4', '"max_concurrent_shards":999'), "cf_proxy_shards_out_of_bounds"),
+    ("zero", "c3" * 32, lambda s: s.replace('"max_concurrent_shards":4', '"max_concurrent_shards":0'), "cf_proxy_shards_zero"),
+    ("str", "c4" * 32, lambda s: s.replace('"max_concurrent_shards":4', '"max_concurrent_shards":"4"'), "cf_proxy_shards_string"),
+    ("missing", "c5" * 32, lambda s: s.replace(',"max_concurrent_shards":4', ''), "cf_proxy_shards_missing"),
+]:
+    mut_payload = mut_fn(payload_a.replace(digest_a, d_hex))
+    conn.execute(
+        "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', ?, 5006)",
+        (f"effective:ds-alpha:{d_hex}", d_hex, mut_payload, f"Publish bad cf_proxy shards {suffix}"),
+    )
+    expect_abort(
+        conn,
+        label,
+        f"""
+        INSERT INTO dataset_policy_activations VALUES (
+            'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+            '{d_hex}', '{hard_a}', '{env_a}', '{dest_a}', 'tunable_scalar_only',
+            NULL, NULL, NULL, 'Attempt invalid cf_proxy shards without approval', 'control-api-token', 5219
+        )
+        """,
+        "topology_legs or archive_lifecycle",
+    )
+digest_dup_leg = "c6" * 32
+dup_obj = json.loads(payload_a.replace(digest_a, digest_dup_leg))
+dup_obj["policy"]["scheduling"]["topology_legs"].append(dict(dup_obj["policy"]["scheduling"]["topology_legs"][1], max_concurrent_shards=6))
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish duplicate leg_id', 5006)",
+    (f"effective:ds-alpha:{digest_dup_leg}", digest_dup_leg, json.dumps(dup_obj, separators=(",", ":"))),
+)
+expect_abort(
+    conn,
+    "cf_proxy_duplicate_leg_id_blocked",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_dup_leg}', '{hard_a}', '{env_a}', '{dest_a}', 'tunable_scalar_only',
+        NULL, NULL, NULL, 'Attempt duplicate leg_id without approval', 'control-api-token', 5219
+    )
+    """,
+    "topology_legs or archive_lifecycle",
+)
+digest_life = "b1" * 32
+payload_life_bad = payload_a.replace(digest_a, digest_life).replace('{"mode":"permanent"}', '{"mode":"logical_expiry_only","ttl_ms":86400000}')
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish relaxed archive_lifecycle', 5007)",
+    (f"effective:ds-alpha:{digest_life}", digest_life, payload_life_bad),
+)
+expect_abort(
+    conn,
+    "unapproved_archive_lifecycle_relaxation_blocked_in_d1",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_life}', '{hard_a}', '{env_a}', '{dest_a}', 'safety_tightening_existing_principals',
+        NULL, NULL, NULL, 'Attempt relaxing permanent archive_lifecycle without approval', 'control-api-token', 5219
+    )
+    """,
+    "topology_legs or archive_lifecycle",
+)
+digest_badtype = "a1" * 32
+payload_badtype = payload_a.replace(digest_a, digest_badtype).replace('"safety_delay_ms":86400000', '"safety_delay_ms":"86400000"')
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish string-typed safety_delay_ms', 5008)",
+    (f"effective:ds-alpha:{digest_badtype}", digest_badtype, payload_badtype),
+)
+expect_abort(
+    conn,
+    "unapproved_malformed_floor_type_fails_closed_in_d1",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_badtype}', '{hard_a}', '{env_a}', '{dest_a}', 'safety_tightening_existing_principals',
+        NULL, NULL, NULL, 'Attempt bypassing floor check via string type', 'control-api-token', 5219
+    )
+    """,
+    "safety floor relaxations",
+)
+
+conn.execute(
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 2, 1, 'arch-alpha', 'alpha-slug',
+        '{digest_b}', '{hard_b}', '{env_b}', '{dest_b}', 'immediate_reader_revocation',
+        NULL, NULL, NULL, 'Revoke delivery sink immediately', 'control-api-token', 5220
+    )
+    """
+)
+assert conn.execute("SELECT hold_epoch, policy_epoch FROM control_hold_state").fetchone() == (6, 3)
+conn.execute(
+    """
+    INSERT INTO dataset_policy_revocation_fences VALUES (
+        'fence_ds_alpha_2_deliv', 'ds-alpha', 2, 3, 'delivery_sink',
+        'hawk-posix-research', 'fenced_pending_reconcile', 5220, NULL
+    )
+    """
+)
+expect_abort(
+    conn,
+    "fence_no_delete",
+    "DELETE FROM dataset_policy_revocation_fences WHERE fence_id = 'fence_ds_alpha_2_deliv'",
+    "cannot be deleted",
+)
+conn.execute(
+    "UPDATE dataset_policy_revocation_fences SET state = 'reconciled', reconciled_at_ms = 5230 "
+    "WHERE fence_id = 'fence_ds_alpha_2_deliv'"
+)
+expect_abort(
+    conn,
+    "fence_reopen_after_reconciled",
+    "UPDATE dataset_policy_revocation_fences SET state = 'fenced_pending_reconcile', reconciled_at_ms = NULL "
+    "WHERE fence_id = 'fence_ds_alpha_2_deliv'",
+    "terminal",
+)
+
+expect_abort(
+    conn,
+    "active_policy_rollback_to_seq1",
+    f"UPDATE dataset_active_policies SET active_activation_seq = 1, active_policy_content_digest_hex = '{digest_a}', "
+    f"active_hard_policy_digest_hex = '{hard_a}', active_allowed_envelope_digest_hex = '{env_a}' "
+    "WHERE dataset_id = 'ds-alpha'",
+    "monotonically",
+)
+expect_abort(
+    conn,
+    "active_policy_delete",
+    "DELETE FROM dataset_active_policies WHERE dataset_id = 'ds-alpha'",
+    "cannot be deleted",
+)
+
+scope_json = '{"schema":"carrack-retrospective-policy-scope/v1","min_generation_number":1,"max_generation_number":2}'
+conn.execute(
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-alpha', 3, 2, 'arch-alpha', 'alpha-slug',
+        '{digest_a}', '{hard_a}', '{env_a}', '{dest_a}', 'privileged_authorization_or_relaxation',
+        '{scope_json}', '{scope_d}', 'appr_seq3_revert', 'Revert back to policy A', 'control-api-token', 5300
+    )
+    """
+)
+assert conn.execute(
+    "SELECT active_activation_seq, active_policy_content_digest_hex FROM dataset_active_policies WHERE dataset_id = 'ds-alpha'"
+).fetchone() == (3, digest_a)
+
+conn.execute(
+    f"""
+    INSERT INTO plan_envelopes_v2 VALUES (
+        'plan_v2_0001', 'ds-alpha', 3, '{hard_a}', '{env_a}',
+        'carrack-transfer-binding/v1', '{digest_a}', '{digest_b}', 5310
+    )
+    """
+)
+expect_abort(
+    conn,
+    "plan_envelope_mismatched_hard_digest_fk",
+    f"""
+    INSERT INTO plan_envelopes_v2 VALUES (
+        'plan_v2_bad_digest', 'ds-alpha', 3, '{hard_b}', '{env_a}',
+        'carrack-transfer-binding/v1', '{digest_a}', '{hard_b}', 5311
+    )
+    """,
+    "FOREIGN KEY",
+)
+
+for rec in ("OFF", "ON"):
+    conn.execute(f"PRAGMA recursive_triggers = {rec}")
+    expect_abort(
+        conn,
+        f"tunables_replace_reset_rev_{rec}",
+        f"INSERT OR REPLACE INTO dataset_tunable_configs VALUES "
+        f"('ds-alpha', 3, '{env_a}', 1, '{{}}', 'op', 'Reset tunables rev to 1', 6000)",
+        "config_revision=1",
+    )
+    expect_abort(
+        conn,
+        f"approval_replace_{rec}",
+        f"INSERT OR REPLACE INTO dataset_policy_approvals VALUES "
+        f"('appr_seq1_ok', 'ds-alpha', 0, '{digest_b}', '{dest_b}', NULL, 'cardea:human:operator-example', 'Tamper approval', 6000, 9999)",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"approval_update_{rec}",
+        "UPDATE dataset_policy_approvals SET expires_at_ms = 99999 WHERE approval_ref = 'appr_seq1_ok'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"approval_delete_{rec}",
+        "DELETE FROM dataset_policy_approvals WHERE approval_ref = 'appr_seq1_ok'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"id_res_replace_pk_{rec}",
+        "INSERT OR REPLACE INTO dataset_identity_reservations VALUES "
+        "('dataset_archive', '*', 'arch-alpha', 'ds-alpha', 'arch-alpha', 'mutated-slug', 1, 'v2_dataset_registry', 6000)",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"id_res_update_{rec}",
+        "UPDATE dataset_identity_reservations SET physical_root_slug = 'mutated' WHERE dataset_id = 'ds-alpha'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"id_res_delete_{rec}",
+        "DELETE FROM dataset_identity_reservations WHERE dataset_id = 'ds-alpha'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"rev_replace_key_{rec}",
+        f"INSERT OR REPLACE INTO policy_and_topology_revisions VALUES "
+        f"('effective_dataset_policy', 'effective:ds-alpha:{digest_a}', '{hard_b}', "
+        f"'carrack-effective-dataset-policy/v1', '{{}}', 'op', 'Mutate key', 6000)",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"rev_update_{rec}",
+        f"UPDATE policy_and_topology_revisions SET payload_json = '{{}}' WHERE content_digest_hex = '{digest_a}'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"rev_delete_{rec}",
+        f"DELETE FROM policy_and_topology_revisions WHERE content_digest_hex = '{digest_a}'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"act_replace_{rec}",
+        f"INSERT OR REPLACE INTO dataset_policy_activations VALUES "
+        f"('ds-alpha', 1, 0, 'arch-alpha', 'alpha-slug', '{digest_a}', '{hard_a}', '{env_a}', '{dest_a}', "
+        f"'initial_activation', NULL, NULL, 'appr_seq1_ok', 'Replay seq 1', 'control-api-token', 6000)",
+        "monotonic activation_seq",
+    )
+    expect_abort(
+        conn,
+        f"act_update_{rec}",
+        "UPDATE dataset_policy_activations SET audit_reason = 'Tampered reason' WHERE dataset_id = 'ds-alpha' AND activation_seq = 1",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"act_delete_{rec}",
+        "DELETE FROM dataset_policy_activations WHERE dataset_id = 'ds-alpha' AND activation_seq = 3",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"plan_replace_pk_{rec}",
+        f"INSERT OR REPLACE INTO plan_envelopes_v2 VALUES "
+        f"('plan_v2_0001', 'ds-alpha', 3, '{hard_a}', '{env_a}', 'carrack-transfer-binding/v1', '{digest_a}', '{hard_b}', 6000)",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"plan_update_{rec}",
+        "UPDATE plan_envelopes_v2 SET created_at_ms = 9999 WHERE plan_envelope_id = 'plan_v2_0001'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"plan_delete_{rec}",
+        "DELETE FROM plan_envelopes_v2 WHERE plan_envelope_id = 'plan_v2_0001'",
+        "append-only",
+    )
+
+# Finding #4: Audited legacy identity alias adoption (dataset_legacy_identity_aliases)
+# unlocks V2 activation for ineligible legacy archives with deterministic canonical slugs!
+conn.execute(
+    """
+    INSERT INTO catalogs (
+        catalog_id, dataset_id, source_bucket, source_scope_digest_hex,
+        policy_generation, active_generation, committed_sequence,
+        committed_state_root_hex, state, created_at_ms, updated_at_ms
+    ) VALUES (
+        'cat-inelig-1', 'ds-ineligible', 'carrack-staging-apac-tokyo',
+        'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+        1, 1, 0, NULL, 'active', 1000, 1000
+    )
+    """
+)
+legacy_slug = "arch-0123456789abcdef"
+# Cross-dataset theft MUST ABORT: another dataset cannot adopt ds-ineligible's owned 0095 legacy archive!
+expect_abort(
+    conn,
+    "cross_dataset_legacy_alias_theft",
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-beta', 'Legacy:Ineligible:Arch', 'arch-9999999999999999', 'appr_theft', 'cardea:human:operator-example', 'Attempt stealing another dataset legacy archive', 6099)",
+    "dataset_legacy_identity_aliases",
+)
+conn.execute(
+    f"""
+    INSERT INTO dataset_legacy_identity_aliases VALUES (
+        'ds-ineligible', 'Legacy:Ineligible:Arch', '{legacy_slug}',
+        'appr_adopt_legacy', 'cardea:human:operator-example', 'Adopt legacy archive into V2 with canonical arch- slug', 6100
+    )
+    """
+)
+# Colliding reservation on adopted canonical slug MUST ABORT!
+expect_abort(
+    conn,
+    "reservation_cannot_collide_with_adopted_legacy_slug",
+    f"INSERT INTO dataset_identity_reservations VALUES ('dataset_archive', '*', 'ds-beta', 'ds-beta', 'ds-beta', '{legacy_slug}', 1, 'v2_dataset_registry', 6101)",
+    "dataset_legacy_identity_aliases",
+)
+# Audited alias allows ds-ineligible to activate cleanly in D1!
+digest_leg = "9" * 64
+payload_leg = make_policy_json("ds-ineligible", "Legacy:Ineligible:Arch", legacy_slug, ["cat-inelig-1"], digest_leg, hard_a, env_a)
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish legacy adopted policy', 6102)",
+    (f"effective:ds-ineligible:{digest_leg}", digest_leg, payload_leg),
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_approvals VALUES ('appr_leg_init', 'ds-ineligible', 0, '{digest_leg}', '{dest_a}', NULL, 'cardea:human:operator-example', 'Approve adopted legacy policy', 6103, 9000)"
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-ineligible', 1, 0, 'Legacy:Ineligible:Arch', '{legacy_slug}', '{digest_leg}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation', NULL, NULL, 'appr_leg_init', 'Activate adopted legacy archive', 'control-api-token', 6105)"
+)
+# Append-only guards on dataset_legacy_identity_aliases under both recursive_triggers OFF and ON!
+for rec in ("OFF", "ON"):
+    conn.execute(f"PRAGMA recursive_triggers = {rec}")
+    expect_abort(
+        conn,
+        f"legacy_alias_replace_{rec}",
+        f"INSERT OR REPLACE INTO dataset_legacy_identity_aliases VALUES ('ds-ineligible', 'Legacy:Ineligible:Arch', 'arch-fedcba9876543210', 'appr_dup', 'cardea:human:operator-example', 'Mutate legacy alias', 6200)",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"legacy_alias_update_{rec}",
+        "UPDATE dataset_legacy_identity_aliases SET canonical_physical_root_slug = 'arch-fedcba9876543210' WHERE dataset_id = 'ds-ineligible'",
+        "append-only",
+    )
+    expect_abort(
+        conn,
+        f"legacy_alias_delete_{rec}",
+        "DELETE FROM dataset_legacy_identity_aliases WHERE dataset_id = 'ds-ineligible'",
+        "append-only",
+    )
+
+# Round-6 Finding #2: Positive approval-free activation tests under SQLITE_LIMIT_EXPR_DEPTH=100!
+# Proves in-bounds cf_proxy shard tuning, logical_expiry_only -> higher ttl_ms,
+# logical_expiry_only -> permanent, and narrowing resolved_tunable_bounds ALL succeed approval-free!
+conn.execute(
+    "INSERT INTO datasets (dataset_id, source_id, name, source_region, sync_policy_json, policy_generation, status, created_at_ms, updated_at_ms) "
+    "VALUES ('ds-tune-ok', 'src-p2a', 'tune-ok', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000)"
+)
+conn.execute(
+    "INSERT INTO catalogs (catalog_id, dataset_id, source_bucket, source_scope_digest_hex, policy_generation, active_generation, committed_sequence, committed_state_root_hex, state, created_at_ms, updated_at_ms) "
+    "VALUES ('cat-tune-1', 'ds-tune-ok', 'carrack-staging-apac-tokyo', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 1, 1, 0, NULL, 'active', 1000, 1000)"
+)
+conn.execute(
+    "INSERT INTO dataset_identity_reservations VALUES ('dataset_archive', '*', 'ds-tune-ok', 'ds-tune-ok', 'ds-tune-ok', 'ds-tune-ok', 1, 'v2_dataset_registry', 6300)"
+)
+d_t1, d_t2, d_t3, d_t4, d_t5 = "71" * 32, "72" * 32, "73" * 32, "74" * 32, "75" * 32
+p_t1 = make_policy_json("ds-tune-ok", "ds-tune-ok", "ds-tune-ok", ["cat-tune-1"], d_t1, hard_a, env_a).replace(
+    '{"mode":"permanent"}', '{"mode":"logical_expiry_only","ttl_ms":86400000}'
+)
+p_t2 = p_t1.replace(d_t1, d_t2).replace('"max_concurrent_shards":4', '"max_concurrent_shards":6')
+p_t3 = p_t2.replace(d_t2, d_t3).replace('"ttl_ms":86400000', '"ttl_ms":172800000')
+p_t4 = p_t3.replace(d_t3, d_t4).replace('{"mode":"logical_expiry_only","ttl_ms":172800000}', '{"mode":"permanent"}')
+p_t5 = p_t4.replace(d_t4, d_t5).replace('"min":60000,"max":3600000', '"min":120000,"max":1800000')
+for idx_t, (d_t, p_t, desc_t) in enumerate([
+    (d_t1, p_t1, "initial"),
+    (d_t2, p_t2, "in-bounds cf_proxy shards tuning"),
+    (d_t3, p_t3, "higher archive_lifecycle ttl_ms"),
+    (d_t4, p_t4, "logical_expiry_only -> permanent"),
+    (d_t5, p_t5, "narrowed resolved_tunable_bounds"),
+], start=1):
+    conn.execute(
+        "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', ?, ?)",
+        (f"effective:ds-tune-ok:{d_t}", d_t, p_t, f"Publish tune-ok {desc_t}", 6300 + idx_t),
+    )
+conn.execute(
+    f"INSERT INTO dataset_policy_approvals VALUES ('appr_tune_init', 'ds-tune-ok', 0, '{d_t1}', '{dest_a}', NULL, 'cardea:human:operator-example', 'Approve initial ds-tune-ok', 6310, 9999)"
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-tune-ok', 1, 0, 'ds-tune-ok', 'ds-tune-ok', '{d_t1}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation', NULL, NULL, 'appr_tune_init', 'Initial activation', 'control-api-token', 6311)"
+)
+# Seq 2..5 ALL succeed with approval_ref = NULL!
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-tune-ok', 2, 1, 'ds-tune-ok', 'ds-tune-ok', '{d_t2}', '{hard_a}', '{env_a}', '{dest_a}', 'tunable_scalar_only', NULL, NULL, NULL, 'Tune cf_proxy shards 4->6 within bounds', 'control-api-token', 6312)"
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-tune-ok', 3, 2, 'ds-tune-ok', 'ds-tune-ok', '{d_t3}', '{hard_a}', '{env_a}', '{dest_a}', 'safety_tightening_existing_principals', NULL, NULL, NULL, 'Increase archive_lifecycle ttl_ms', 'control-api-token', 6313)"
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-tune-ok', 4, 3, 'ds-tune-ok', 'ds-tune-ok', '{d_t4}', '{hard_a}', '{env_a}', '{dest_a}', 'safety_tightening_existing_principals', NULL, NULL, NULL, 'Tighten archive_lifecycle to permanent', 'control-api-token', 6314)"
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-tune-ok', 5, 4, 'ds-tune-ok', 'ds-tune-ok', '{d_t5}', '{hard_a}', '{env_a}', '{dest_a}', 'safety_tightening_existing_principals', NULL, NULL, NULL, 'Narrow warm_cache_ttl_ms bounds', 'control-api-token', 6315)"
+)
+
+# Same-length duplicate leg_id test: approved predecessor has 2 legs with duplicate leg_id
+# [r2-to-gd(4), r2-to-gd(5)]; approval-free successor keeps exact length 2 [r2-to-gd(4), r2-to-gd(6)],
+# exercising ONLY the duplicate-leg_id clause (length check and two-way leg_id match both pass)!
+conn.execute(
+    "INSERT INTO datasets (dataset_id, source_id, name, source_region, sync_policy_json, policy_generation, status, created_at_ms, updated_at_ms) "
+    "VALUES ('ds-dup-leg', 'src-p2a', 'dup-leg', 'ap-northeast-1', '{}', 1, 'active', 1000, 1000)"
+)
+conn.execute(
+    "INSERT INTO catalogs (catalog_id, dataset_id, source_bucket, source_scope_digest_hex, policy_generation, active_generation, committed_sequence, committed_state_root_hex, state, created_at_ms, updated_at_ms) "
+    "VALUES ('cat-dup-leg', 'ds-dup-leg', 'carrack-staging-apac-tokyo', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 1, 1, 0, NULL, 'active', 1000, 1000)"
+)
+conn.execute(
+    "INSERT INTO dataset_identity_reservations VALUES ('dataset_archive', '*', 'ds-dup-leg', 'ds-dup-leg', 'ds-dup-leg', 'ds-dup-leg', 1, 'v2_dataset_registry', 6400)"
+)
+d_dl1, d_dl2 = "81" * 32, "82" * 32
+dl_base = json.loads(make_policy_json("ds-dup-leg", "ds-dup-leg", "ds-dup-leg", ["cat-dup-leg"], d_dl1, hard_a, env_a))
+cf_leg = dl_base["policy"]["scheduling"]["topology_legs"][1]
+dl_base["policy"]["scheduling"]["topology_legs"] = [dict(cf_leg, max_concurrent_shards=4), dict(cf_leg, max_concurrent_shards=5)]
+dl_next = json.loads(json.dumps(dl_base))
+dl_next["policy_content_digest_hex"] = d_dl2
+dl_next["policy"]["scheduling"]["topology_legs"] = [dict(cf_leg, max_concurrent_shards=4), dict(cf_leg, max_concurrent_shards=6)]
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish dup-leg predecessor', 6401)",
+    (f"effective:ds-dup-leg:{d_dl1}", d_dl1, json.dumps(dl_base, separators=(",", ":"))),
+)
+conn.execute(
+    "INSERT INTO policy_and_topology_revisions VALUES ('effective_dataset_policy', ?, ?, 'carrack-effective-dataset-policy/v1', ?, 'control-api-token', 'Publish same-length dup-leg successor', 6402)",
+    (f"effective:ds-dup-leg:{d_dl2}", d_dl2, json.dumps(dl_next, separators=(",", ":"))),
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_approvals VALUES ('appr_dup_leg_init', 'ds-dup-leg', 0, '{d_dl1}', '{dest_a}', NULL, 'cardea:human:operator-example', 'Approve initial dup-leg fixture', 6403, 9999)"
+)
+conn.execute(
+    f"INSERT INTO dataset_policy_activations VALUES ('ds-dup-leg', 1, 0, 'ds-dup-leg', 'ds-dup-leg', '{d_dl1}', '{hard_a}', '{env_a}', '{dest_a}', 'initial_activation', NULL, NULL, 'appr_dup_leg_init', 'Initial dup-leg fixture', 'control-api-token', 6404)"
+)
+expect_abort(
+    conn,
+    "cf_proxy_same_length_duplicate_leg_id_blocked",
+    f"""
+    INSERT INTO dataset_policy_activations VALUES (
+        'ds-dup-leg', 2, 1, 'ds-dup-leg', 'ds-dup-leg',
+        '{d_dl2}', '{hard_a}', '{env_a}', '{dest_a}', 'tunable_scalar_only',
+        NULL, NULL, NULL, 'Same-length duplicate leg_id must still abort via duplicate clause', 'control-api-token', 6405
+    )
+    """,
+    "topology_legs or archive_lifecycle",
+)
+
+print("check-v2-phase2a-sqlite: ALL Phase 2a SQLite invariants verified cleanly")
+PY

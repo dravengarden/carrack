@@ -1,0 +1,13 @@
+[Unit]
+Description=Schedule low-cost Carrack executor heartbeats
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+RandomizedDelaySec=15s
+AccuracySec=5s
+Persistent=false
+Unit=carrack-agent-heartbeat.service
+
+[Install]
+WantedBy=timers.target

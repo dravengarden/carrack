@@ -1,0 +1,1493 @@
+{
+  "builtin_presets": [
+    {
+      "canonical_json": "{\"case_class\":\"gdrive_direct_download\",\"materialized\":{\"direction\":\"download\",\"profile\":{\"connect_timeout_ms\":30000,\"continuation_enabled\":true,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"idle_read_timeout_ms\":30000,\"max_active_ranged_objects\":2,\"max_concurrency\":8,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"max_ranges_per_object\":8,\"min_concurrency\":2,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"range_chunk_bytes\":16777216,\"range_deadline_ms\":120000,\"range_threshold_bytes\":16777216,\"rate_limit_backoff_enabled\":true,\"rate_limit_cooldown_ms\":30000,\"rate_limit_recovery_clean_ranges\":8,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"write_buffer_bytes\":1048576}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "gdrive_direct_download",
+      "digest": "7e37bc34a4e3d7e06fcd360c65b4159cda3dbcbaa5940c26251309a0b4c2d789",
+      "engine": {
+        "byte_budget": 157286400,
+        "connect_timeout_ms": 30000,
+        "continuation_enabled": true,
+        "error_body_bytes": 16384,
+        "eviction": {
+          "floor_bytes_per_sec": 65536,
+          "grace_ms": 15000,
+          "mode": "absolute_floor"
+        },
+        "hard_retry_after_ceiling_ms": 300000,
+        "http_version_policy": "http1_only",
+        "idle_read_timeout_ms": 30000,
+        "max_concurrency": 8,
+        "max_continuations_per_range": 4,
+        "max_memory_bytes": 67108864,
+        "max_opens_per_range": 9,
+        "max_range_attempts": 5,
+        "max_ranged_objects": 2,
+        "max_ranges_per_object": 8,
+        "min_concurrency": 2,
+        "min_continuation_progress_bytes": 65536,
+        "open_budget": 96,
+        "plans": [
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                1
+              ]
+            ],
+            "size_bytes": 1,
+            "whole_object_deadline_ms": 120000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                8388608
+              ]
+            ],
+            "size_bytes": 8388608,
+            "whole_object_deadline_ms": 128000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                16777215
+              ]
+            ],
+            "size_bytes": 16777215,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                16777216
+              ]
+            ],
+            "size_bytes": 16777216,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                16777216
+              ],
+              [
+                16777216,
+                1
+              ]
+            ],
+            "size_bytes": 16777217,
+            "whole_object_deadline_ms": 256001
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                16777216
+              ],
+              [
+                16777216,
+                16777216
+              ],
+              [
+                33554432,
+                16777216
+              ],
+              [
+                50331648,
+                16777216
+              ]
+            ],
+            "size_bytes": 67108864,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                16777216
+              ],
+              [
+                16777216,
+                16777216
+              ],
+              [
+                33554432,
+                16777216
+              ],
+              [
+                50331648,
+                16777216
+              ],
+              [
+                67108864,
+                16777216
+              ],
+              [
+                83886080,
+                16777216
+              ],
+              [
+                100663296,
+                4194305
+              ]
+            ],
+            "size_bytes": 104857601,
+            "whole_object_deadline_ms": 1600001
+          }
+        ],
+        "pool_count": 4,
+        "pool_max_idle_per_host": 2,
+        "range_chunk_bytes": 16777216,
+        "range_deadline_ms": 120000,
+        "range_threshold_bytes": 16777216,
+        "rate_limit_backoff_enabled": true,
+        "rate_limit_cooldown_ms": 30000,
+        "rate_limit_recovery_clean_ranges": 8,
+        "retry_backoff_ms": [
+          1000,
+          2000,
+          4000,
+          8000,
+          16000
+        ],
+        "slowness_step_down": false,
+        "streaming_memory_bytes": 10485760,
+        "worker_memory_bytes": 1310720,
+        "write_buffer_bytes": 1048576
+      },
+      "name": "default",
+      "telemetry_json": [
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"7e37bc34a4e3d7e06fcd360c65b4159cda3dbcbaa5940c26251309a0b4c2d789\",\"effective_config\":{\"max_concurrency\":8,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":16777216,\"max_ranges_per_object\":8,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":4,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"7e37bc34a4e3d7e06fcd360c65b4159cda3dbcbaa5940c26251309a0b4c2d789\",\"effective_config\":{\"max_concurrency\":8,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":16777216,\"max_ranges_per_object\":8,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":4,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"7e37bc34a4e3d7e06fcd360c65b4159cda3dbcbaa5940c26251309a0b4c2d789\",\"effective_config\":{\"max_concurrency\":8,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":16777216,\"max_ranges_per_object\":8,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":4,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+      ]
+    },
+    {
+      "canonical_json": "{\"case_class\":\"gdrive_direct_download\",\"materialized\":{\"direction\":\"download\",\"profile\":{\"connect_timeout_ms\":30000,\"continuation_enabled\":true,\"http_connection_pools\":1,\"http_version_policy\":\"http1_only\",\"idle_read_timeout_ms\":120000,\"max_active_ranged_objects\":2,\"max_concurrency\":8,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"max_ranges_per_object\":8,\"min_concurrency\":8,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":20000,\"range_chunk_bytes\":33554432,\"range_deadline_ms\":300000,\"range_threshold_bytes\":67108864,\"rate_limit_backoff_enabled\":false,\"rate_limit_cooldown_ms\":30000,\"rate_limit_recovery_clean_ranges\":8,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":30000,\"write_buffer_bytes\":1048576}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "gdrive_direct_download",
+      "digest": "728718ee9abd12ccfbf1ba502f744bf95569e5a14ff9ed8c8c1082337b357c79",
+      "engine": {
+        "byte_budget": 157286400,
+        "connect_timeout_ms": 30000,
+        "continuation_enabled": true,
+        "error_body_bytes": 16384,
+        "eviction": {
+          "floor_bytes_per_sec": 0,
+          "grace_ms": null,
+          "mode": "disabled"
+        },
+        "hard_retry_after_ceiling_ms": 300000,
+        "http_version_policy": "http1_only",
+        "idle_read_timeout_ms": 120000,
+        "max_concurrency": 8,
+        "max_continuations_per_range": 4,
+        "max_memory_bytes": 67108864,
+        "max_opens_per_range": 9,
+        "max_range_attempts": 5,
+        "max_ranged_objects": 2,
+        "max_ranges_per_object": 8,
+        "min_concurrency": 8,
+        "min_continuation_progress_bytes": 65536,
+        "open_budget": 96,
+        "plans": [
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                1
+              ]
+            ],
+            "size_bytes": 1,
+            "whole_object_deadline_ms": 300000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                8388608
+              ]
+            ],
+            "size_bytes": 8388608,
+            "whole_object_deadline_ms": 300000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                16777216
+              ]
+            ],
+            "size_bytes": 16777216,
+            "whole_object_deadline_ms": 300000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                67108863
+              ]
+            ],
+            "size_bytes": 67108863,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                33554432
+              ],
+              [
+                33554432,
+                33554432
+              ]
+            ],
+            "size_bytes": 67108864,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                33554432
+              ],
+              [
+                33554432,
+                33554432
+              ],
+              [
+                67108864,
+                1
+              ]
+            ],
+            "size_bytes": 67108865,
+            "whole_object_deadline_ms": 1024001
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 300000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                33554432
+              ],
+              [
+                33554432,
+                33554432
+              ],
+              [
+                67108864,
+                33554432
+              ],
+              [
+                100663296,
+                4194305
+              ]
+            ],
+            "size_bytes": 104857601,
+            "whole_object_deadline_ms": 1600001
+          }
+        ],
+        "pool_count": 1,
+        "pool_max_idle_per_host": 4,
+        "range_chunk_bytes": 33554432,
+        "range_deadline_ms": 300000,
+        "range_threshold_bytes": 67108864,
+        "rate_limit_backoff_enabled": false,
+        "rate_limit_cooldown_ms": 30000,
+        "rate_limit_recovery_clean_ranges": 8,
+        "retry_backoff_ms": [
+          1000,
+          2000,
+          4000,
+          8000,
+          16000
+        ],
+        "slowness_step_down": false,
+        "streaming_memory_bytes": 10485760,
+        "worker_memory_bytes": 1310720,
+        "write_buffer_bytes": 1048576
+      },
+      "name": "legacy_v030",
+      "telemetry_json": [
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"legacy_v030\",\"config_digest_hex\":\"728718ee9abd12ccfbf1ba502f744bf95569e5a14ff9ed8c8c1082337b357c79\",\"effective_config\":{\"max_concurrency\":8,\"min_concurrency\":8,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":67108864,\"range_chunk_bytes\":33554432,\"max_ranges_per_object\":8,\"http_connection_pools\":1,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":120000,\"range_deadline_ms\":300000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":20000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":30000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":8,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":4,\"failures\":1,\"duration_ms_p95\":200}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"legacy_v030\",\"config_digest_hex\":\"728718ee9abd12ccfbf1ba502f744bf95569e5a14ff9ed8c8c1082337b357c79\",\"effective_config\":{\"max_concurrency\":8,\"min_concurrency\":8,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":67108864,\"range_chunk_bytes\":33554432,\"max_ranges_per_object\":8,\"http_connection_pools\":1,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":120000,\"range_deadline_ms\":300000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":20000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":30000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":8,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":4,\"failures\":1,\"duration_ms_p95\":200}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"legacy_v030\",\"config_digest_hex\":\"728718ee9abd12ccfbf1ba502f744bf95569e5a14ff9ed8c8c1082337b357c79\",\"effective_config\":{\"max_concurrency\":8,\"min_concurrency\":8,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":67108864,\"range_chunk_bytes\":33554432,\"max_ranges_per_object\":8,\"http_connection_pools\":1,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":120000,\"range_deadline_ms\":300000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":20000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":30000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":8,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":4,\"failures\":1,\"duration_ms_p95\":200}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+      ]
+    },
+    {
+      "canonical_json": "{\"case_class\":\"r2_direct_download_whole\",\"materialized\":{\"direction\":\"download\",\"profile\":{\"connect_timeout_ms\":15000,\"continuation_enabled\":false,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"idle_read_timeout_ms\":30000,\"max_active_ranged_objects\":1,\"max_concurrency\":128,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"max_ranges_per_object\":1,\"min_concurrency\":128,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"range_chunk_bytes\":0,\"range_deadline_ms\":120000,\"range_threshold_bytes\":0,\"rate_limit_backoff_enabled\":false,\"rate_limit_cooldown_ms\":15000,\"rate_limit_recovery_clean_ranges\":16,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"write_buffer_bytes\":262144}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "r2_direct_download_whole",
+      "digest": "e1ecf7332780d7c2b028f22de7aad632e5c9db57e218ee9ce32762d927e724ad",
+      "engine": {
+        "byte_budget": 157286400,
+        "connect_timeout_ms": 15000,
+        "continuation_enabled": false,
+        "error_body_bytes": 16384,
+        "eviction": {
+          "floor_bytes_per_sec": 0,
+          "grace_ms": null,
+          "mode": "disabled"
+        },
+        "hard_retry_after_ceiling_ms": 300000,
+        "http_version_policy": "http1_only",
+        "idle_read_timeout_ms": 30000,
+        "max_concurrency": 128,
+        "max_continuations_per_range": 0,
+        "max_memory_bytes": 67108864,
+        "max_opens_per_range": 3,
+        "max_range_attempts": 3,
+        "max_ranged_objects": 1,
+        "max_ranges_per_object": 1,
+        "min_concurrency": 128,
+        "min_continuation_progress_bytes": 65536,
+        "open_budget": 96,
+        "plans": [
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                1
+              ]
+            ],
+            "size_bytes": 1,
+            "whole_object_deadline_ms": 120000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                8388608
+              ]
+            ],
+            "size_bytes": 8388608,
+            "whole_object_deadline_ms": 128000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                16777216
+              ]
+            ],
+            "size_bytes": 16777216,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                67108864
+              ]
+            ],
+            "size_bytes": 67108864,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                104857601
+              ]
+            ],
+            "size_bytes": 104857601,
+            "whole_object_deadline_ms": 1600001
+          }
+        ],
+        "pool_count": 4,
+        "pool_max_idle_per_host": 4,
+        "range_chunk_bytes": 0,
+        "range_deadline_ms": 120000,
+        "range_threshold_bytes": 0,
+        "rate_limit_backoff_enabled": false,
+        "rate_limit_cooldown_ms": 15000,
+        "rate_limit_recovery_clean_ranges": 16,
+        "retry_backoff_ms": [
+          250,
+          500,
+          1000
+        ],
+        "slowness_step_down": false,
+        "streaming_memory_bytes": 67108864,
+        "worker_memory_bytes": 524288,
+        "write_buffer_bytes": 262144
+      },
+      "name": "default",
+      "telemetry_json": [
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_whole\",\"profile_name\":\"default\",\"config_digest_hex\":\"e1ecf7332780d7c2b028f22de7aad632e5c9db57e218ee9ce32762d927e724ad\",\"effective_config\":{\"max_concurrency\":128,\"min_concurrency\":128,\"max_active_ranged_objects\":1,\"range_threshold_bytes\":0,\"range_chunk_bytes\":0,\"max_ranges_per_object\":1,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":262144},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":128,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_whole\",\"profile_name\":\"default\",\"config_digest_hex\":\"e1ecf7332780d7c2b028f22de7aad632e5c9db57e218ee9ce32762d927e724ad\",\"effective_config\":{\"max_concurrency\":128,\"min_concurrency\":128,\"max_active_ranged_objects\":1,\"range_threshold_bytes\":0,\"range_chunk_bytes\":0,\"max_ranges_per_object\":1,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":262144},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":128,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_whole\",\"profile_name\":\"default\",\"config_digest_hex\":\"e1ecf7332780d7c2b028f22de7aad632e5c9db57e218ee9ce32762d927e724ad\",\"effective_config\":{\"max_concurrency\":128,\"min_concurrency\":128,\"max_active_ranged_objects\":1,\"range_threshold_bytes\":0,\"range_chunk_bytes\":0,\"max_ranges_per_object\":1,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":262144},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":128,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+      ]
+    },
+    {
+      "canonical_json": "{\"case_class\":\"r2_direct_download_mixed\",\"materialized\":{\"direction\":\"download\",\"profile\":{\"connect_timeout_ms\":15000,\"continuation_enabled\":false,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"idle_read_timeout_ms\":20000,\"max_active_ranged_objects\":4,\"max_concurrency\":128,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"max_ranges_per_object\":32,\"min_concurrency\":128,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"range_chunk_bytes\":4194304,\"range_deadline_ms\":45000,\"range_threshold_bytes\":16777216,\"rate_limit_backoff_enabled\":false,\"rate_limit_cooldown_ms\":15000,\"rate_limit_recovery_clean_ranges\":16,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"write_buffer_bytes\":262144}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "r2_direct_download_mixed",
+      "digest": "42b150e34908e2039f434f533ca408232ff9b539f73a806ab7e203ea4a0dc3f1",
+      "engine": {
+        "byte_budget": 157286400,
+        "connect_timeout_ms": 15000,
+        "continuation_enabled": false,
+        "error_body_bytes": 16384,
+        "eviction": {
+          "floor_bytes_per_sec": 0,
+          "grace_ms": null,
+          "mode": "disabled"
+        },
+        "hard_retry_after_ceiling_ms": 300000,
+        "http_version_policy": "http1_only",
+        "idle_read_timeout_ms": 20000,
+        "max_concurrency": 128,
+        "max_continuations_per_range": 0,
+        "max_memory_bytes": 67108864,
+        "max_opens_per_range": 3,
+        "max_range_attempts": 3,
+        "max_ranged_objects": 4,
+        "max_ranges_per_object": 32,
+        "min_concurrency": 128,
+        "min_continuation_progress_bytes": 65536,
+        "open_budget": 96,
+        "plans": [
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                1
+              ]
+            ],
+            "size_bytes": 1,
+            "whole_object_deadline_ms": 45000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                8388608
+              ]
+            ],
+            "size_bytes": 8388608,
+            "whole_object_deadline_ms": 128000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                16777215
+              ]
+            ],
+            "size_bytes": 16777215,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ]
+            ],
+            "size_bytes": 16777216,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                1
+              ]
+            ],
+            "size_bytes": 16777217,
+            "whole_object_deadline_ms": 256001
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ]
+            ],
+            "size_bytes": 67108864,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ],
+              [
+                67108864,
+                4194304
+              ],
+              [
+                71303168,
+                4194304
+              ],
+              [
+                75497472,
+                4194304
+              ],
+              [
+                79691776,
+                4194304
+              ],
+              [
+                83886080,
+                4194304
+              ],
+              [
+                88080384,
+                4194304
+              ],
+              [
+                92274688,
+                4194304
+              ],
+              [
+                96468992,
+                4194304
+              ],
+              [
+                100663296,
+                4194304
+              ],
+              [
+                104857600,
+                1
+              ]
+            ],
+            "size_bytes": 104857601,
+            "whole_object_deadline_ms": 1600001
+          }
+        ],
+        "pool_count": 4,
+        "pool_max_idle_per_host": 4,
+        "range_chunk_bytes": 4194304,
+        "range_deadline_ms": 45000,
+        "range_threshold_bytes": 16777216,
+        "rate_limit_backoff_enabled": false,
+        "rate_limit_cooldown_ms": 15000,
+        "rate_limit_recovery_clean_ranges": 16,
+        "retry_backoff_ms": [
+          250,
+          500,
+          1000
+        ],
+        "slowness_step_down": false,
+        "streaming_memory_bytes": 67108864,
+        "worker_memory_bytes": 524288,
+        "write_buffer_bytes": 262144
+      },
+      "name": "default",
+      "telemetry_json": [
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_mixed\",\"profile_name\":\"default\",\"config_digest_hex\":\"42b150e34908e2039f434f533ca408232ff9b539f73a806ab7e203ea4a0dc3f1\",\"effective_config\":{\"max_concurrency\":128,\"min_concurrency\":128,\"max_active_ranged_objects\":4,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":32,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":20000,\"range_deadline_ms\":45000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":262144},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":128,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_mixed\",\"profile_name\":\"default\",\"config_digest_hex\":\"42b150e34908e2039f434f533ca408232ff9b539f73a806ab7e203ea4a0dc3f1\",\"effective_config\":{\"max_concurrency\":128,\"min_concurrency\":128,\"max_active_ranged_objects\":4,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":32,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":20000,\"range_deadline_ms\":45000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":262144},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":128,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_mixed\",\"profile_name\":\"default\",\"config_digest_hex\":\"42b150e34908e2039f434f533ca408232ff9b539f73a806ab7e203ea4a0dc3f1\",\"effective_config\":{\"max_concurrency\":128,\"min_concurrency\":128,\"max_active_ranged_objects\":4,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":32,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":20000,\"range_deadline_ms\":45000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":262144},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":128,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+      ]
+    },
+    {
+      "canonical_json": "{\"case_class\":\"r2_direct_download_large\",\"materialized\":{\"direction\":\"download\",\"profile\":{\"connect_timeout_ms\":15000,\"continuation_enabled\":false,\"http_connection_pools\":2,\"http_version_policy\":\"http1_only\",\"idle_read_timeout_ms\":30000,\"max_active_ranged_objects\":4,\"max_concurrency\":32,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"max_ranges_per_object\":32,\"min_concurrency\":32,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"range_chunk_bytes\":4194304,\"range_deadline_ms\":120000,\"range_threshold_bytes\":67108864,\"rate_limit_backoff_enabled\":false,\"rate_limit_cooldown_ms\":15000,\"rate_limit_recovery_clean_ranges\":16,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"write_buffer_bytes\":1048576}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "r2_direct_download_large",
+      "digest": "23b7c55d19e9c004578ae8f3ed8250b9cc5e8a0ef73d647e1b5c9847e920fd18",
+      "engine": {
+        "byte_budget": 157286400,
+        "connect_timeout_ms": 15000,
+        "continuation_enabled": false,
+        "error_body_bytes": 16384,
+        "eviction": {
+          "floor_bytes_per_sec": 0,
+          "grace_ms": null,
+          "mode": "disabled"
+        },
+        "hard_retry_after_ceiling_ms": 300000,
+        "http_version_policy": "http1_only",
+        "idle_read_timeout_ms": 30000,
+        "max_concurrency": 32,
+        "max_continuations_per_range": 0,
+        "max_memory_bytes": 67108864,
+        "max_opens_per_range": 3,
+        "max_range_attempts": 3,
+        "max_ranged_objects": 4,
+        "max_ranges_per_object": 32,
+        "min_concurrency": 32,
+        "min_continuation_progress_bytes": 65536,
+        "open_budget": 96,
+        "plans": [
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                1
+              ]
+            ],
+            "size_bytes": 1,
+            "whole_object_deadline_ms": 120000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                8388608
+              ]
+            ],
+            "size_bytes": 8388608,
+            "whole_object_deadline_ms": 128000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                16777216
+              ]
+            ],
+            "size_bytes": 16777216,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                67108863
+              ]
+            ],
+            "size_bytes": 67108863,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ]
+            ],
+            "size_bytes": 67108864,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ],
+              [
+                67108864,
+                1
+              ]
+            ],
+            "size_bytes": 67108865,
+            "whole_object_deadline_ms": 1024001
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 120000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ],
+              [
+                67108864,
+                4194304
+              ],
+              [
+                71303168,
+                4194304
+              ],
+              [
+                75497472,
+                4194304
+              ],
+              [
+                79691776,
+                4194304
+              ],
+              [
+                83886080,
+                4194304
+              ],
+              [
+                88080384,
+                4194304
+              ],
+              [
+                92274688,
+                4194304
+              ],
+              [
+                96468992,
+                4194304
+              ],
+              [
+                100663296,
+                4194304
+              ],
+              [
+                104857600,
+                1
+              ]
+            ],
+            "size_bytes": 104857601,
+            "whole_object_deadline_ms": 1600001
+          }
+        ],
+        "pool_count": 2,
+        "pool_max_idle_per_host": 4,
+        "range_chunk_bytes": 4194304,
+        "range_deadline_ms": 120000,
+        "range_threshold_bytes": 67108864,
+        "rate_limit_backoff_enabled": false,
+        "rate_limit_cooldown_ms": 15000,
+        "rate_limit_recovery_clean_ranges": 16,
+        "retry_backoff_ms": [
+          250,
+          500,
+          1000
+        ],
+        "slowness_step_down": false,
+        "streaming_memory_bytes": 41943040,
+        "worker_memory_bytes": 1310720,
+        "write_buffer_bytes": 1048576
+      },
+      "name": "default",
+      "telemetry_json": [
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_large\",\"profile_name\":\"default\",\"config_digest_hex\":\"23b7c55d19e9c004578ae8f3ed8250b9cc5e8a0ef73d647e1b5c9847e920fd18\",\"effective_config\":{\"max_concurrency\":32,\"min_concurrency\":32,\"max_active_ranged_objects\":4,\"range_threshold_bytes\":67108864,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":32,\"http_connection_pools\":2,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":32,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_large\",\"profile_name\":\"default\",\"config_digest_hex\":\"23b7c55d19e9c004578ae8f3ed8250b9cc5e8a0ef73d647e1b5c9847e920fd18\",\"effective_config\":{\"max_concurrency\":32,\"min_concurrency\":32,\"max_active_ranged_objects\":4,\"range_threshold_bytes\":67108864,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":32,\"http_connection_pools\":2,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":32,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"r2_direct_download_large\",\"profile_name\":\"default\",\"config_digest_hex\":\"23b7c55d19e9c004578ae8f3ed8250b9cc5e8a0ef73d647e1b5c9847e920fd18\",\"effective_config\":{\"max_concurrency\":32,\"min_concurrency\":32,\"max_active_ranged_objects\":4,\"range_threshold_bytes\":67108864,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":32,\"http_connection_pools\":2,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":0,\"progress_grace_ms\":15000,\"continuation_enabled\":false,\"max_continuations_per_range\":0,\"max_range_attempts\":3,\"retry_backoff_base_ms\":250,\"retry_backoff_max_ms\":4000,\"rate_limit_backoff_enabled\":false,\"rate_limit_recovery_clean_ranges\":16,\"rate_limit_cooldown_ms\":15000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":0,\"min_effective_concurrency\":32,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+      ]
+    },
+    {
+      "canonical_json": "{\"case_class\":\"aliyun_direct_download\",\"materialized\":{\"direction\":\"download\",\"profile\":{\"connect_timeout_ms\":15000,\"continuation_enabled\":true,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"idle_read_timeout_ms\":20000,\"max_active_ranged_objects\":2,\"max_concurrency\":16,\"max_continuations_per_range\":3,\"max_range_attempts\":5,\"max_ranges_per_object\":16,\"min_concurrency\":2,\"min_progress_bytes_per_sec\":32768,\"progress_grace_ms\":15000,\"range_chunk_bytes\":4194304,\"range_deadline_ms\":45000,\"range_threshold_bytes\":4194304,\"rate_limit_backoff_enabled\":true,\"rate_limit_cooldown_ms\":30000,\"rate_limit_recovery_clean_ranges\":8,\"retry_backoff_base_ms\":2000,\"retry_backoff_max_ms\":30000,\"write_buffer_bytes\":1048576}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "aliyun_direct_download",
+      "digest": "82aee316c2858e98f7bd72632e3aac4bdb16783249335749fdc7eabfef132652",
+      "engine": {
+        "byte_budget": 157286400,
+        "connect_timeout_ms": 15000,
+        "continuation_enabled": true,
+        "error_body_bytes": 16384,
+        "eviction": {
+          "floor_bytes_per_sec": 32768,
+          "grace_ms": 15000,
+          "mode": "absolute_floor"
+        },
+        "hard_retry_after_ceiling_ms": 300000,
+        "http_version_policy": "http1_only",
+        "idle_read_timeout_ms": 20000,
+        "max_concurrency": 16,
+        "max_continuations_per_range": 3,
+        "max_memory_bytes": 67108864,
+        "max_opens_per_range": 8,
+        "max_range_attempts": 5,
+        "max_ranged_objects": 2,
+        "max_ranges_per_object": 16,
+        "min_concurrency": 2,
+        "min_continuation_progress_bytes": 65536,
+        "open_budget": 96,
+        "plans": [
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                1
+              ]
+            ],
+            "size_bytes": 1,
+            "whole_object_deadline_ms": 45000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": false,
+            "ranges": [
+              [
+                0,
+                4194303
+              ]
+            ],
+            "size_bytes": 4194303,
+            "whole_object_deadline_ms": 64000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ]
+            ],
+            "size_bytes": 4194304,
+            "whole_object_deadline_ms": 64000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                1
+              ]
+            ],
+            "size_bytes": 4194305,
+            "whole_object_deadline_ms": 64001
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ]
+            ],
+            "size_bytes": 8388608,
+            "whole_object_deadline_ms": 128000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ]
+            ],
+            "size_bytes": 16777216,
+            "whole_object_deadline_ms": 256000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ]
+            ],
+            "size_bytes": 67108864,
+            "whole_object_deadline_ms": 1024000
+          },
+          {
+            "pinned_revision_attempt_deadline_ms": 45000,
+            "ranged": true,
+            "ranges": [
+              [
+                0,
+                4194304
+              ],
+              [
+                4194304,
+                4194304
+              ],
+              [
+                8388608,
+                4194304
+              ],
+              [
+                12582912,
+                4194304
+              ],
+              [
+                16777216,
+                4194304
+              ],
+              [
+                20971520,
+                4194304
+              ],
+              [
+                25165824,
+                4194304
+              ],
+              [
+                29360128,
+                4194304
+              ],
+              [
+                33554432,
+                4194304
+              ],
+              [
+                37748736,
+                4194304
+              ],
+              [
+                41943040,
+                4194304
+              ],
+              [
+                46137344,
+                4194304
+              ],
+              [
+                50331648,
+                4194304
+              ],
+              [
+                54525952,
+                4194304
+              ],
+              [
+                58720256,
+                4194304
+              ],
+              [
+                62914560,
+                4194304
+              ],
+              [
+                67108864,
+                4194304
+              ],
+              [
+                71303168,
+                4194304
+              ],
+              [
+                75497472,
+                4194304
+              ],
+              [
+                79691776,
+                4194304
+              ],
+              [
+                83886080,
+                4194304
+              ],
+              [
+                88080384,
+                4194304
+              ],
+              [
+                92274688,
+                4194304
+              ],
+              [
+                96468992,
+                4194304
+              ],
+              [
+                100663296,
+                4194304
+              ],
+              [
+                104857600,
+                1
+              ]
+            ],
+            "size_bytes": 104857601,
+            "whole_object_deadline_ms": 1600001
+          }
+        ],
+        "pool_count": 4,
+        "pool_max_idle_per_host": 4,
+        "range_chunk_bytes": 4194304,
+        "range_deadline_ms": 45000,
+        "range_threshold_bytes": 4194304,
+        "rate_limit_backoff_enabled": true,
+        "rate_limit_cooldown_ms": 30000,
+        "rate_limit_recovery_clean_ranges": 8,
+        "retry_backoff_ms": [
+          2000,
+          4000,
+          8000,
+          16000,
+          30000
+        ],
+        "slowness_step_down": false,
+        "streaming_memory_bytes": 20971520,
+        "worker_memory_bytes": 1310720,
+        "write_buffer_bytes": 1048576
+      },
+      "name": "default",
+      "telemetry_json": [
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"aliyun_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"82aee316c2858e98f7bd72632e3aac4bdb16783249335749fdc7eabfef132652\",\"effective_config\":{\"max_concurrency\":16,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":4194304,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":16,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":20000,\"range_deadline_ms\":45000,\"min_progress_bytes_per_sec\":32768,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":3,\"max_range_attempts\":5,\"retry_backoff_base_ms\":2000,\"retry_backoff_max_ms\":30000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":8,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"aliyun_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"82aee316c2858e98f7bd72632e3aac4bdb16783249335749fdc7eabfef132652\",\"effective_config\":{\"max_concurrency\":16,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":4194304,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":16,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":20000,\"range_deadline_ms\":45000,\"min_progress_bytes_per_sec\":32768,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":3,\"max_range_attempts\":5,\"retry_backoff_base_ms\":2000,\"retry_backoff_max_ms\":30000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":8,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+        "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"aliyun_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"82aee316c2858e98f7bd72632e3aac4bdb16783249335749fdc7eabfef132652\",\"effective_config\":{\"max_concurrency\":16,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":4194304,\"range_chunk_bytes\":4194304,\"max_ranges_per_object\":16,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":15000,\"idle_read_timeout_ms\":20000,\"range_deadline_ms\":45000,\"min_progress_bytes_per_sec\":32768,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":3,\"max_range_attempts\":5,\"retry_backoff_base_ms\":2000,\"retry_backoff_max_ms\":30000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":8,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+      ]
+    },
+    {
+      "canonical_json": "{\"case_class\":\"r2_staging_upload\",\"materialized\":{\"direction\":\"upload\",\"profile\":{\"connect_timeout_ms\":10000,\"http_connection_pools\":1,\"payload_time_target_secs\":90,\"request_timeout_ms\":120000}},\"schema\":\"carrack-transfer-profile/v1\"}",
+      "case_class": "r2_staging_upload",
+      "digest": "a96a702a73e6b188ae2b2e188621dc3a569690227eab48c3f7b80976e94a6c25",
+      "name": "default"
+    }
+  ],
+  "cli_override_telemetry_json": [
+    "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"305aab0eb3c3a353e2e8165449c92327267fe1ada409a6d0af7b7b884d2bb05a\",\"effective_config\":{\"max_concurrency\":4,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":16777216,\"max_ranges_per_object\":4,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"cli_concurrency_override\":4,\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":2097152,\"attempted_bytes_total\":3145728,\"discarded_bytes\":1048576,\"waste_amplification_ratio\":0.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":1.0,\"exact_verified\":true,\"outcome\":\"ok\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":2,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+    "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"305aab0eb3c3a353e2e8165449c92327267fe1ada409a6d0af7b7b884d2bb05a\",\"effective_config\":{\"max_concurrency\":4,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":16777216,\"max_ranges_per_object\":4,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"cli_concurrency_override\":4,\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"retry_exhausted\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":2,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}",
+    "{\"schema\":\"carrack-transfer-telemetry/v1\",\"authority_source\":\"builtin\",\"case_class\":\"gdrive_direct_download\",\"profile_name\":\"default\",\"config_digest_hex\":\"305aab0eb3c3a353e2e8165449c92327267fe1ada409a6d0af7b7b884d2bb05a\",\"effective_config\":{\"max_concurrency\":4,\"min_concurrency\":2,\"max_active_ranged_objects\":2,\"range_threshold_bytes\":16777216,\"range_chunk_bytes\":16777216,\"max_ranges_per_object\":4,\"http_connection_pools\":4,\"http_version_policy\":\"http1_only\",\"connect_timeout_ms\":30000,\"idle_read_timeout_ms\":30000,\"range_deadline_ms\":120000,\"min_progress_bytes_per_sec\":65536,\"progress_grace_ms\":15000,\"continuation_enabled\":true,\"max_continuations_per_range\":4,\"max_range_attempts\":5,\"retry_backoff_base_ms\":1000,\"retry_backoff_max_ms\":16000,\"rate_limit_backoff_enabled\":true,\"rate_limit_recovery_clean_ranges\":8,\"rate_limit_cooldown_ms\":30000,\"write_buffer_bytes\":1048576},\"cli_concurrency_override\":4,\"workload_digest_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"route_context_hint\":\"fixture-route\",\"objects_total\":2,\"objects_ranged\":1,\"verified_bytes\":0,\"attempted_bytes_total\":3145728,\"discarded_bytes\":3145728,\"waste_amplification_ratio\":1.5,\"elapsed_ms\":2000,\"verified_goodput_mib_per_sec\":0.0,\"exact_verified\":false,\"outcome\":\"fatal_error\",\"ranges\":{\"planned\":2,\"completed\":2,\"duration_ms_p50\":400,\"duration_ms_p95\":400,\"duration_ms_p99\":400,\"ttfb_ms_p50\":25,\"ttfb_ms_p95\":25},\"retries\":{\"http_requests_total\":4,\"timeout_deadline\":1,\"timeout_idle\":1,\"slow_stream_evicted\":1,\"http_429\":1,\"http_403_rate_limit\":1,\"http_403_interrupted\":1,\"http_5xx\":1,\"transport_error\":1,\"continuations\":1,\"continuation_saved_bytes\":65536},\"admission_cooldown_ms_total\":125,\"rate_limit_limiter\":{\"backoff_events\":1,\"min_effective_concurrency\":2,\"recovery_events\":0},\"pools\":[{\"pool\":0,\"requests\":2,\"failures\":1,\"duration_ms_p95\":100},{\"pool\":1,\"requests\":2,\"failures\":0,\"duration_ms_p95\":200},{\"pool\":2,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0},{\"pool\":3,\"requests\":0,\"failures\":0,\"duration_ms_p95\":0}],\"local_io\":{\"pwrite_ms_p50\":5,\"pwrite_ms_p95\":5,\"verify_and_fsync_ms_total\":12}}"
+  ]
+}

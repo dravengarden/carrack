@@ -1,0 +1,2617 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+
+python3 - "$repo_root" <<'PY'
+import glob
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from functools import partial
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+migrations_dir = repo_root / "apps/control-worker/migrations"
+migrations = sorted(migrations_dir.glob("*.sql"))
+assert migrations, "No migrations found"
+
+m0111_idx = next(
+    (i for i, m in enumerate(migrations) if m.name.startswith("0111_")),
+    None,
+)
+assert m0111_idx is not None, "Migration 0111 missing"
+m0114_idx = next(
+    (i for i, m in enumerate(migrations) if m.name.startswith("0114_")),
+    None,
+)
+assert m0114_idx is not None, "Migration 0114 missing"
+
+
+def strip_sql_comments(sql: str) -> str:
+    # Remove /* ... */ and -- ... comments without touching string literals.
+    out = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    while i < n:
+        ch = sql[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+# =============================================================================
+# 1. Zero post-0111 DDL/indexes/triggers/writes on archive_encryption_keys
+#    Enforced via SQLite set_authorizer + exact sqlite_master snapshot +
+#    negative self-tests (catching CREATE/DROP TRIGGER, INDEX, ALTER, DML).
+# =============================================================================
+FORBIDDEN_KEYRING_ACTIONS = {
+    sqlite3.SQLITE_CREATE_INDEX,
+    sqlite3.SQLITE_CREATE_TEMP_INDEX,
+    sqlite3.SQLITE_CREATE_TRIGGER,
+    sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+    sqlite3.SQLITE_DROP_INDEX,
+    sqlite3.SQLITE_DROP_TEMP_INDEX,
+    sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_DROP_TEMP_TABLE,
+    sqlite3.SQLITE_DROP_TRIGGER,
+    sqlite3.SQLITE_DROP_TEMP_TRIGGER,
+    sqlite3.SQLITE_ALTER_TABLE,
+    sqlite3.SQLITE_INSERT,
+    sqlite3.SQLITE_UPDATE,
+    sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_REINDEX,
+    sqlite3.SQLITE_CREATE_TABLE,
+}
+
+
+def make_keyring_authorizer(protected_objects: set[str], violations: list[str]):
+    def authorizer(action, arg1, arg2, dbname, trigger_name):
+        if action in FORBIDDEN_KEYRING_ACTIONS:
+            if (
+                arg1 == "archive_encryption_keys"
+                or arg2 == "archive_encryption_keys"
+                or (arg1 in protected_objects)
+            ):
+                violations.append(f"action={action} arg1={arg1!r} arg2={arg2!r}")
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    return authorizer
+
+
+def keyring_master_snapshot(conn: sqlite3.Connection) -> list[tuple]:
+    return conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE tbl_name = 'archive_encryption_keys' ORDER BY type, name"
+    ).fetchall()
+
+
+# =============================================================================
+# 2. Load 0001..0110 vs 0001..0111 vs 0001..latest under D1 EXPR_DEPTH = 100
+# =============================================================================
+db_pre = sqlite3.connect(":memory:")
+db_pre.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+db_pre.execute("PRAGMA foreign_keys = ON;")
+for m in migrations[:m0111_idx]:
+    db_pre.executescript(m.read_text())
+pre_tables = {
+    r[0]
+    for r in db_pre.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    )
+}
+pre_trigger_map = dict(
+    db_pre.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+)
+
+db = sqlite3.connect(":memory:")
+db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+db.execute("PRAGMA foreign_keys = ON;")
+for m in migrations[: m0111_idx + 1]:
+    db.executescript(m.read_text())
+
+post_0111_keyring_snapshot = keyring_master_snapshot(db)
+post_0111_keyring_objects = {row[1] for row in post_0111_keyring_snapshot}
+assert "archive_encryption_keys" in post_0111_keyring_objects
+
+# Negative self-test: prove the authorizer catches CREATE TRIGGER, DROP TRIGGER,
+# CREATE INDEX, ALTER TABLE, and INSERT/UPDATE/DELETE targeting the keyring.
+for evil_label, evil_sql in [
+    (
+        "evil_create_trigger_on_keyring",
+        "CREATE TRIGGER evil_kr AFTER INSERT ON archive_encryption_keys BEGIN SELECT 1; END;",
+    ),
+    (
+        "evil_drop_keyring_trigger",
+        "DROP TRIGGER archive_encryption_keys_no_delete;",
+    ),
+    (
+        "evil_create_index_on_keyring",
+        "CREATE INDEX evil_kr_idx ON archive_encryption_keys(status);",
+    ),
+    (
+        "evil_alter_keyring_table",
+        "ALTER TABLE archive_encryption_keys ADD COLUMN leaked TEXT;",
+    ),
+    (
+        "evil_insert_keyring_row",
+        "INSERT INTO archive_encryption_keys VALUES ('a','0123456789abcdef','AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',1,'active');",
+    ),
+]:
+    scratch = sqlite3.connect(":memory:")
+    scratch.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+    for m in migrations[: m0111_idx + 1]:
+        scratch.executescript(m.read_text())
+    evil_violations: list[str] = []
+    scratch.set_authorizer(make_keyring_authorizer(post_0111_keyring_objects, evil_violations))
+    try:
+        scratch.executescript(evil_sql)
+    except sqlite3.DatabaseError:
+        pass
+    assert evil_violations, f"Keyring authorizer failed to block {evil_label}"
+    scratch.close()
+
+# R2-M11 negative self-test: a trigger on ANOTHER table (`executors`) that mutates
+# `archive_encryption_keys` is NOT denied at CREATE TRIGGER time; prove that
+# compiling `EXPLAIN UPDATE` under the live authorizer catches the deferred write!
+scratch_def = sqlite3.connect(":memory:")
+scratch_def.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for m in migrations[: m0111_idx + 1]:
+    scratch_def.executescript(m.read_text())
+deferred_self_violations: list[str] = []
+scratch_def.set_authorizer(
+    make_keyring_authorizer(post_0111_keyring_objects, deferred_self_violations)
+)
+scratch_def.executescript(
+    "CREATE TRIGGER evil_deferred_kr AFTER UPDATE ON executors "
+    "BEGIN DELETE FROM archive_encryption_keys; END;"
+)
+try:
+    scratch_def.execute("EXPLAIN UPDATE executors SET updated_at_ms = 1").fetchall()
+except sqlite3.DatabaseError:
+    pass
+assert deferred_self_violations, (
+    "Keyring authorizer failed to catch deferred keyring write during EXPLAIN UPDATE"
+)
+scratch_def.close()
+
+# R3-L1 negative self-test: a view INSTEAD OF trigger mutating archive_encryption_keys
+# MUST be caught when compiling EXPLAIN INSERT on the writable view under the authorizer!
+scratch_view = sqlite3.connect(":memory:")
+scratch_view.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for m in migrations[: m0111_idx + 1]:
+    scratch_view.executescript(m.read_text())
+view_self_violations: list[str] = []
+scratch_view.set_authorizer(
+    make_keyring_authorizer(post_0111_keyring_objects, view_self_violations)
+)
+scratch_view.executescript(
+    "CREATE VIEW evil_view_kr AS SELECT 1 AS x; "
+    "CREATE TRIGGER evil_view_trig INSTEAD OF INSERT ON evil_view_kr "
+    "BEGIN DELETE FROM archive_encryption_keys; END;"
+)
+try:
+    scratch_view.execute("EXPLAIN INSERT INTO evil_view_kr (x) VALUES (1)").fetchall()
+except sqlite3.DatabaseError:
+    pass
+assert view_self_violations, (
+    "Keyring authorizer failed to catch deferred keyring write in view INSTEAD OF trigger"
+)
+scratch_view.close()
+
+# Apply all post-0111 migrations under the live keyring authorizer!
+keyring_violations: list[str] = []
+db.set_authorizer(make_keyring_authorizer(post_0111_keyring_objects, keyring_violations))
+post_0125_schema = None
+legacy_objects = set()
+legacy_tables = set()
+polling_migration = "0134_health_and_command_indexes.sql"
+polling_indexes = {
+    ("telemetry_reconciliation_runs_at", "telemetry_reconciliation_runs"),
+    ("automation_runs_failed_at", "automation_runs"),
+    ("agent_commands_active_expiry", "agent_commands"),
+    ("agent_commands_pending_sequence", "agent_commands"),
+}
+
+
+def shadow_migration_authorizer(migration, action, arg1, arg2, dbname, trigger_name):
+    # Reuse the long-standing post-0111 authorizer, including trigger/index
+    # identity checks. Deny even an otherwise permitted keyring read in a
+    # new migration. No diagnostic access to any key row is needed.
+    if action == sqlite3.SQLITE_READ and arg1 == "archive_encryption_keys":
+        keyring_violations.append("new migration tried to read historical key rows")
+        return sqlite3.SQLITE_DENY
+    result = make_keyring_authorizer(post_0111_keyring_objects, keyring_violations)(
+        action, arg1, arg2, dbname, trigger_name
+    )
+    if result != sqlite3.SQLITE_OK:
+        return result
+    if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) and arg1 in legacy_tables:
+        return sqlite3.SQLITE_DENY
+    if action in (
+        sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_CREATE_INDEX,
+    ) and (arg1 in legacy_objects or arg2 in legacy_objects):
+        if (
+            action == sqlite3.SQLITE_CREATE_INDEX
+            and migration == polling_migration
+            and dbname == "main"
+            and trigger_name is None
+            and (arg1, arg2) in polling_indexes
+        ):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_CREATE_TRIGGER and arg2 in (
+        "segment_stream_receipts", "task_materialization_receipts",
+    ):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+for post_m in migrations[m0111_idx + 1 :]:
+    sql = post_m.read_text()
+    if int(post_m.name[:4]) > 125:
+        if post_0125_schema is None:
+            post_0125_schema = db.execute(
+                "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+            ).fetchall()
+            legacy_objects = {row[1] for row in post_0125_schema}
+            legacy_tables = {row[1] for row in post_0125_schema if row[0] == "table" and not row[1].startswith("sqlite_")}
+        stripped = strip_sql_comments(sql).lower()
+        assert not re.search(r"\barchive_encryption_keys\b|\barchive_encryption_keys_", stripped), (
+            f"Forbidden historical keyring reference (including deferred SQL) in {post_m.name}"
+        )
+        # Wrangler's D1 compound-statement splitter recognizes CASE/END
+        # boundaries using whitespace. An expression END immediately before
+        # comma/paren can split a trigger body into incomplete statements.
+        code = re.sub(r"'(?:''|[^'])*'", "''", stripped)
+        assert not re.search(r"(?<!\s)\bcase\b|\bend(?=[),|])", code), (
+            f"D1 compound CASE/END requires separating whitespace in {post_m.name}"
+        )
+        # Workerd's D1 SQLite limit is five compound SELECT terms, not
+        # the desktop SQLite default. Keep the limit for deferred SQL too.
+        db.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 5)
+        db.set_authorizer(partial(shadow_migration_authorizer, post_m.name))
+    try:
+        db.executescript(sql)
+    except sqlite3.DatabaseError as exc:
+        raise AssertionError(
+            f"Forbidden post-0111 DDL/write targeting archive_encryption_keys in "
+            f"{post_m.name}: {exc} (violations={keyring_violations})"
+        ) from exc
+db.set_authorizer(None)
+if post_0125_schema is not None:
+    # The same index in a different migration, or a mismatched name or table,
+    # must still be denied even when the other arguments match.
+    for migration, index, table in [
+        ("0135_other.sql", "agent_commands_active_expiry", "agent_commands"),
+        (polling_migration, "agent_commands_other", "agent_commands"),
+        (polling_migration, "agent_commands_active_expiry", "automation_runs"),
+    ]:
+        assert shadow_migration_authorizer(
+            migration, sqlite3.SQLITE_CREATE_INDEX, index, table, "main", None
+        ) == sqlite3.SQLITE_DENY, (migration, index, table)
+    after_schema = {
+        (kind, name): (table, sql)
+        for kind,name,table,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master")
+    }
+    for kind,name,table,sql in post_0125_schema:
+        assert after_schema.get((kind,name)) == (table,sql), f"Shadow migration rewrote legacy object {kind} {name}"
+assert not keyring_violations, f"Keyring authorizer violations: {keyring_violations}"
+assert keyring_master_snapshot(db) == post_0111_keyring_snapshot, (
+    "archive_encryption_keys sqlite_master DDL/triggers/indexes drifted after Migration 0111"
+)
+
+all_tables = {
+    r[0]
+    for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    )
+}
+v2_tables = sorted(all_tables - pre_tables)
+
+# Verify archive_encryption_keys is WITHOUT ROWID and keeps all 3 abort triggers.
+aek_sql = db.execute(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name='archive_encryption_keys'"
+).fetchone()[0]
+assert "WITHOUT ROWID" in aek_sql.upper(), aek_sql
+aek_triggers = {
+    r[0]
+    for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='archive_encryption_keys'"
+    )
+}
+assert len(aek_triggers) == 3, f"Expected 3 keyring immutability triggers, got {aek_triggers}"
+
+# Verify Phase 1 cutover fences & dual-mode replay tables remain intact.
+assert "retention_holds" in all_tables
+assert "executor_request_nonces" in all_tables
+exec_cols = {r[1] for r in db.execute("PRAGMA table_info(executors)")}
+for col in ("boot_epoch", "max_seq", "replay_bitmap_64"):
+    assert col in exec_cols, f"executors missing in-place replay column {col}"
+
+dro_triggers = {
+    r[0]
+    for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' "
+        "AND tbl_name IN ('dataset_retention_owners', 'retention_holds')"
+    )
+}
+for req_trig in (
+    "dataset_retention_owners_no_downgrade_v2",
+    "dataset_retention_owners_v2_requires_hold_update",
+    "retention_holds_protect_v2_retention_owner_update",
+    "retention_holds_bump_hold_epoch_insert",
+    "retention_holds_bump_hold_epoch_update",
+    "retention_holds_bump_hold_epoch_delete",
+):
+    assert req_trig in dro_triggers, f"Missing required Phase 1/2a fence trigger: {req_trig}"
+
+# =============================================================================
+# 3. Exhaustive V2 + Reused Section 8.1 Table Lifecycle Classification
+# =============================================================================
+CLASS_A_V2_TABLES = {
+    "v2_shadow_capabilities",
+    "v2_shadow_capacity_revision",
+    "v2_shadow_current_attempt_slots",
+    "v2_shadow_current_claims",
+    "v2_shadow_current_policies",
+    "v2_shadow_due_cursors",
+    "v2_shadow_heads",
+    "v2_shadow_integrity_holds",
+    "v2_shadow_retirement_authority",
+    "v2_shadow_retirement_cursors",
+    "v2_shadow_retirement_lock",
+    "v2_shadow_scrub_schedule",
+    "v2_shadow_successor_capacity",
+    "v2_shadow_tuning_freeze",
+    "v2_shadow_tuning_scopes",
+    "dataset_retention_owners",
+    "control_hold_state",
+    "v2_archive_sink_inventory",
+    "dataset_active_policies",
+    "dataset_tunable_configs",
+    "dataset_policy_revocation_fences",
+    "credential_health",
+    "v2_extended_holds",
+    "crypto_keyring_cutover_state",
+    "v2_gc_authority_state",
+    "tier1_tuning_freeze_state",
+    "tier1_tuning_scopes",
+    "v2_replica_scrub_schedule",
+    "v2_temp_retirement_authority",
+    "v2_temp_retirement_executor_lock",
+}
+
+CLASS_B_V2_TABLES = {
+    "v2_shadow_cost_rollups",
+    "v2_shadow_meter_observations",
+    "ingest_copy_deletions",
+    "clio_delivery_claims",
+    "clio_episode_budgets",
+    "v2_l1_safety_rollups",
+    "v2_copy_active_references",
+    "v2_attempt_pins",
+    "v2_cf_cost_perf_rollups",
+    "tier1_tuning_audit_events",
+    "tier1_tuning_requests",
+    "v2_attempt_grants",
+}
+
+CLASS_C_V2_TABLES = {
+    "v2_shadow_precommit_executions",
+    "v2_shadow_capability_history",
+    "v2_shadow_retirement_inspections",
+    "v2_shadow_fence_start_reconciliations",
+    "v2_shadow_ordinal_source_pins",
+    "v2_shadow_replacement_releases",
+    "v2_shadow_fence_transitions",
+    "v2_shadow_fence_transition_acks",
+    "v2_shadow_fence_transition_completions",
+    "v2_shadow_abandonment_intents",
+    "v2_shadow_abandonment_reconciliations",
+    "v2_shadow_absence_receipts",
+    "v2_shadow_anchor_receipts",
+    "v2_shadow_attempt_grants",
+    "v2_shadow_attempt_reconciliations",
+    "v2_shadow_attempt_sets",
+    "v2_shadow_attempt_winners",
+    "v2_shadow_attempts",
+    "v2_shadow_baseline_captures",
+    "v2_shadow_capture_steps",
+    "v2_shadow_baseline_members",
+    "v2_shadow_baseline_pages",
+    "v2_shadow_baseline_seals",
+    "v2_shadow_campaign_enrollments",
+    "v2_shadow_campaigns",
+    "v2_shadow_commit_attestations",
+    "v2_shadow_copy_references",
+    "v2_shadow_dispatch_attempts",
+    "v2_shadow_dispatch_outbox",
+    "v2_shadow_dispatch_reconciliations",
+    "v2_shadow_dispatch_results",
+    "v2_shadow_drill_batch_completions",
+    "v2_shadow_drill_batch_seals",
+    "v2_shadow_drill_batches",
+    "v2_shadow_drill_generation_evidence",
+    "v2_shadow_drill_receipts",
+    "v2_shadow_drill_seals",
+    "v2_shadow_drill_targets",
+    "v2_shadow_enrollments",
+    "v2_shadow_fence_acknowledgements",
+    "v2_shadow_generation_escrow_bindings",
+    "v2_shadow_generation_signing_keys",
+    "v2_shadow_generations",
+    "v2_shadow_grant_reconciliations",
+    "v2_shadow_head_anchors",
+    "v2_shadow_headroom_observations",
+    "v2_shadow_hold_releases",
+    "v2_shadow_holds",
+    "v2_shadow_incident_resolutions",
+    "v2_shadow_intake",
+    "v2_shadow_keyring_audits",
+    "v2_shadow_loss_incidents",
+    "v2_shadow_marker_evidence",
+    "v2_shadow_marker_intents",
+    "v2_shadow_marker_plans",
+    "v2_shadow_marker_verifications",
+    "v2_shadow_object_plan",
+    "v2_shadow_occupancy",
+    "v2_shadow_policy_activations",
+    "v2_shadow_policy_approvals",
+    "v2_shadow_policy_state_events",
+    "v2_shadow_precommit_verifications",
+    "v2_shadow_proofs",
+    "v2_shadow_r2_evidence",
+    "v2_shadow_repair_authorities",
+    "v2_shadow_repair_source_pins",
+    "v2_shadow_replacement_capacity",
+    "v2_shadow_retirement_allowlist",
+    "v2_shadow_retirement_decisions",
+    "v2_shadow_retirement_fence_log",
+    "v2_shadow_retirement_lookups",
+    "v2_shadow_scrub_executions",
+    "v2_shadow_scrub_intents",
+    "v2_shadow_scrub_results",
+    "v2_shadow_sink_evidence",
+    "v2_shadow_spend_ledger",
+    "v2_shadow_successor_claims",
+    "v2_shadow_supersession_links",
+    "v2_shadow_task_lease_bindings",
+    "v2_shadow_task_specs",
+    "v2_shadow_tuning_audit_events",
+    "v2_shadow_tuning_freeze_events",
+    "v2_shadow_wave2_acceptances",
+    "v2_shadow_window_members",
+    "v2_shadow_windows",
+    "v2_shadow_work_results",
+    "archive_encryption_keys",
+    "v2_rollout_budget_stop",
+    "task_raw_retirement_v2_quarantines",
+    "dataset_identity_reservations",
+    "dataset_legacy_identity_aliases",
+    "policy_and_topology_revisions",
+    "dataset_policy_approvals",
+    "dataset_policy_activations",
+    "plan_envelopes_v2",
+    "archive_generations_v2",
+    "replica_proofs_v2",
+    "discard_evidence_receipts",
+    "recovery_verification_receipts",
+    "staging_copies",
+    "repack_coverage_links",
+    "archive_generation_members_v2",
+    "v2_backup_repair_tasks",
+    "v2_superseded_attempt_evidence",
+    "archive_vfs_sunset",
+    "lightsail_network_observation_metadata",
+    "crypto_attested_archive_keys",
+    "crypto_key_retirement_events",
+    "crypto_keyring_issuer_recovery_authorizations",
+    "v2_write_attempts",
+    "v2_publication_winners",
+    "v2_published_r2_identities",
+    "v2_committed_r2_retirement_fences",
+    "v2_generation_object_plan",
+    "v2_generation_signing_keys",
+    "v2_stage_task_specs",
+    "v2_seal_publication_evidence",
+    "v2_sink_publication_evidence",
+    "v2_canary_grant_sources",
+    "v2_generation_commit_attestations",
+    "v2_keyring_audits",
+    "v2_admission_hold_observations",
+    "v2_generation_escrow_bindings",
+    "v2_canary_drill_evidence",
+    "v2_canary_grant_capability",
+    "v2_admission_holds",
+    "v2_spend_ledger",
+    "v2_occupancy",
+    "v2_staging_upload_sessions",
+    "v2_staging_presign_checks",
+    "v2_scrub_executions",
+    "v2_temp_copy_retirements",
+    "v2_temp_retirement_fence_log",
+    "v2_temp_fence_transitions",
+    "v2_temp_quarantine_resolutions",
+    "v2_temp_retirement_inspections",
+    "v2_gc_sweep_decisions",
+    "credential_refresh_interlocks",
+}
+
+# Reused physical tables participating in Section 8.1 V2 lifecycle accounting.
+REUSED_SECTION_8_1_TABLES = {
+    "executors": "Class A",
+    "datasets": "Class A",
+    "storage_pools": "Class A",
+    "retention_holds": "Class A",
+    "control_retention_policies": "Class A",
+    "control_cleanup_cursors": "Class A",
+    "control_cleanup_holds": "Class A",
+    "tasks": "Class B/C-reused",
+    "task_attempts": "Class B/C-reused",
+    "task_attempt_results": "Class B/C-reused",
+    "placement_plans": "Class B/C-reused",
+    "idempotency_records": "Class B",
+    "alert_delivery_outbox": "Class B",
+    "executor_request_nonces": "Class B",
+    "telemetry_batch_receipts": "Class B",
+    "control_alerts": "Class B",
+    "cleanup_runs": "Class B",
+    "task_events": "Class B",
+    "artifact_copy_leases": "Class B",
+}
+missing_reused = sorted(set(REUSED_SECTION_8_1_TABLES) - all_tables)
+assert not missing_reused, f"Expected Section 8.1 reused tables missing: {missing_reused}"
+
+# R2-M12: Explicit mapping of ALL 7 Section 8.1 logical Class B families to concrete
+# physical tables (while keeping `tasks`/`task_attempts`/`task_attempt_results` as
+# permanent Class C attempt evidence).
+SECTION_8_1_CLASS_B_LOGICAL_MAP = {
+    "task_leases": ("artifact_copy_leases",),
+    "task_progress_events": ("task_events", "telemetry_batch_receipts"),
+    "ingest_copy_deletions": ("ingest_copy_deletions",),
+    "core_events": (
+        "v2_l1_safety_rollups",
+        "v2_copy_active_references",
+        "v2_attempt_pins",
+        "v2_cf_cost_perf_rollups",
+        "v2_shadow_meter_observations",
+        "v2_shadow_cost_rollups",
+        "tier1_tuning_audit_events",
+        "tier1_tuning_requests",
+        "v2_attempt_grants",
+        "executor_request_nonces",
+        "idempotency_records",
+    ),
+    "control_alerts": ("control_alerts",),
+    "alert_delivery_outbox": (
+        "alert_delivery_outbox",
+        "clio_delivery_claims",
+        "clio_episode_budgets",
+    ),
+    "cleanup_runs": ("cleanup_runs",),
+}
+
+# Disjointness and 100% coverage over every table created in 0111..latest.
+assert not (CLASS_A_V2_TABLES & CLASS_B_V2_TABLES)
+assert not (CLASS_A_V2_TABLES & CLASS_C_V2_TABLES)
+assert not (CLASS_B_V2_TABLES & CLASS_C_V2_TABLES)
+classified = CLASS_A_V2_TABLES | CLASS_B_V2_TABLES | CLASS_C_V2_TABLES
+unclassified = set(v2_tables) - classified
+missing_from_db = classified - set(v2_tables)
+assert not unclassified, f"Unclassified V2 tables violate D1 lifecycle contract: {sorted(unclassified)}"
+assert not missing_from_db, f"Expected V2 tables missing from schema: {sorted(missing_from_db)}"
+
+# Every Class C table MUST enforce permanent retention (BEFORE DELETE abort trigger)
+# and immutability / FSM guard (BEFORE UPDATE trigger).
+for tbl in sorted(CLASS_C_V2_TABLES):
+    trigs = db.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+        (tbl,),
+    ).fetchall()
+    has_del_abort = any(
+        re.search(r"BEFORE\s+DELETE", sql, re.I) and "RAISE(ABORT" in sql.upper()
+        for _, sql in trigs
+    )
+    has_upd_guard = any(
+        re.search(r"BEFORE\s+UPDATE", sql, re.I) and "RAISE(ABORT" in sql.upper()
+        for _, sql in trigs
+    )
+    assert has_del_abort, f"Class C table {tbl} lacks BEFORE DELETE abort trigger"
+    assert has_upd_guard, f"Class C table {tbl} lacks BEFORE UPDATE immutability/FSM guard trigger"
+
+
+def extract_rust_sql_const(path: Path, const_name: str) -> str:
+    text = path.read_text()
+    m = re.search(
+        rf'const\s+{re.escape(const_name)}\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
+        text,
+        re.DOTALL,
+    )
+    assert m is not None, f"Could not extract Rust SQL const {const_name} from {path}"
+    return bytes(m.group(1), "utf-8").decode("unicode_escape")
+
+
+def extract_ingest_compaction_sql(path: Path) -> str:
+    text = path.read_text()
+    m = re.search(
+        r'"(DELETE FROM ingest_copy_deletions(?:\\.|[^"\\])*)"',
+        text,
+        re.DOTALL,
+    )
+    assert m is not None, f"Could not extract ingest_copy_deletions compaction SQL from {path}"
+    return bytes(m.group(1), "utf-8").decode("unicode_escape")
+
+
+d1_maint_rs = repo_root / "apps/control-worker/src/d1_maintenance.rs"
+v2_del_rs = repo_root / "apps/control-worker/src/v2_linearized_delete.rs"
+
+# Every Class B table (V2 + V1 managed by d1_maintenance / v2_linearized_delete)
+# MUST prune using its EXACT production SQL via a dedicated index with ZERO
+# TEMP B-TREE and ZERO full-table SCAN!
+CLASS_B_PRUNE_PLANS = [
+    # P2-02 owns runtime ingestion/pruning. Freeze the schema owner's exact
+    # bounded expiry query shape (rollups before their source observations).
+    (
+        "v2_shadow_cost_rollups",
+        "v2_shadow_rollups_expiry",
+        "DELETE FROM v2_shadow_cost_rollups WHERE rollup_id IN (SELECT rollup_id FROM v2_shadow_cost_rollups WHERE expires_at_ms<=? ORDER BY expires_at_ms,rollup_id LIMIT ?)",
+        (1_000_000, 250),
+    ),
+    (
+        "v2_shadow_meter_observations",
+        "v2_shadow_meter_expiry",
+        "DELETE FROM v2_shadow_meter_observations WHERE observation_id IN (SELECT observation_id FROM v2_shadow_meter_observations WHERE expires_at_ms<=? AND NOT EXISTS(SELECT 1 FROM v2_shadow_cost_rollups r WHERE r.observation_id=v2_shadow_meter_observations.observation_id) ORDER BY expires_at_ms,observation_id LIMIT ?)",
+        (1_000_000, 250),
+    ),
+    (
+        "ingest_copy_deletions",
+        "ingest_copy_deletions_verified_compact_idx",
+        extract_ingest_compaction_sql(v2_del_rs),
+        (1_000_000, 1_000_000, "k", "i", "scope", "idem"),
+    ),
+    (
+        "clio_delivery_claims",
+        "clio_delivery_claims_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_DELIVERY_CLAIMS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "clio_episode_budgets",
+        "clio_episode_budgets_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_EPISODE_BUDGETS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "v2_l1_safety_rollups",
+        "v2_l1_safety_rollups_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_L1_ROLLUPS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "v2_copy_active_references",
+        "v2_copy_active_references_released_prune_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_RELEASED_COPY_REFS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "v2_attempt_pins",
+        "v2_attempt_pins_released_prune_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_RELEASED_ATTEMPT_PINS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "v2_cf_cost_perf_rollups",
+        "v2_cf_cost_perf_rollups_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_CF_COST_PERF_ROLLUPS_SQL"),
+        (1_000_000, 1, 5_000_000, 250),
+    ),
+    (
+        "tier1_tuning_audit_events",
+        "tier1_tuning_audit_events_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_TIER1_TUNING_AUDIT_SQL"),
+        (1_000_000, 1, 5_000_000, 250),
+    ),
+    (
+        "tier1_tuning_requests",
+        "tier1_tuning_requests_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_TIER1_TUNING_REQUESTS_SQL"),
+        (1_000_000, 1, 5_000_000, 250),
+    ),
+    (
+        "v2_attempt_grants",
+        "v2_attempt_grants_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_ATTEMPT_GRANTS_SQL"),
+        (1_000_000, 1, 5_000_000, 250),
+    ),
+    (
+        "executor_request_nonces",
+        "executor_request_nonces_expiry",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_NONCES_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "alert_delivery_outbox",
+        "alert_delivery_outbox_delivered_age",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_DELIVERED_ALERT_OUTBOX_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "alert_delivery_outbox",
+        "alert_delivery_outbox_dead_letter_prune_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_DEAD_LETTER_ALERT_OUTBOX_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "telemetry_batch_receipts",
+        "telemetry_batch_receipts_reported_age",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_AGED_TELEMETRY_RECEIPTS_SQL"),
+        (1_000_000, 1, 5_000_000, 250),
+    ),
+    (
+        "control_alerts",
+        "control_alerts_resolved_prune_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_RESOLVED_CONTROL_ALERTS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "cleanup_runs",
+        "cleanup_runs_finished_prune_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_AGED_CLEANUP_RUNS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "idempotency_records",
+        "idempotency_records_expires_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_EXPIRED_IDEMPOTENCY_RECORDS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "task_events",
+        "task_events_event_at_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_AGED_TASK_EVENTS_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+    (
+        "artifact_copy_leases",
+        "artifact_copy_leases_prune_idx",
+        extract_rust_sql_const(d1_maint_rs, "PRUNE_RELEASED_ARTIFACT_COPY_LEASES_SQL"),
+        (1_000_000, 1, 5_000_000, 500),
+    ),
+]
+
+pruned_tables = {row[0] for row in CLASS_B_PRUNE_PLANS}
+for logical_family, mapped_tables in SECTION_8_1_CLASS_B_LOGICAL_MAP.items():
+    for mt in mapped_tables:
+        assert mt in pruned_tables, (
+            f"Section 8.1 Class B family {logical_family!r} table {mt!r} lacks a verified pruner"
+        )
+
+for tbl, expected_idx, sql, params in CLASS_B_PRUNE_PLANS:
+    steps = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+    assert any(expected_idx in s for s in steps), f"{tbl}: expected index {expected_idx} in {steps}"
+    assert not any("TEMP B-TREE" in s for s in steps), f"{tbl}: forbidden TEMP B-TREE in {steps}"
+    assert not any(f"SCAN {tbl}" in s for s in steps), f"{tbl}: forbidden table SCAN in {steps}"
+
+# H1: Every 0117 bidirectional dead/sweep fence trigger and sweep-admission
+# reference lookup MUST execute via a dedicated key-leading covering index with
+# ZERO table SCAN and ZERO state-only range scan!
+H1_FENCE_LOOKUP_PLANS = [
+    (
+        "v2_write_attempts",
+        "v2_write_attempts_physical_key_state_idx",
+        "physical_key=?",
+        "SELECT 1 FROM v2_write_attempts a WHERE a.physical_key = ? AND a.state = 'dead'",
+        ("k",),
+    ),
+    (
+        "v2_gc_sweep_decisions",
+        "v2_gc_sweep_decisions_physical_key_state_idx",
+        "physical_key=?",
+        "SELECT 1 FROM v2_gc_sweep_decisions d WHERE d.physical_key = ? AND d.state != 'sweep_superseded'",
+        ("k",),
+    ),
+    (
+        "artifact_copies",
+        "artifact_copies_object_key_state_idx",
+        "object_key=?",
+        "SELECT 1 FROM artifact_copies ac WHERE ac.object_key = ? AND ac.verification_state != 'retired'",
+        ("k",),
+    ),
+    (
+        "v2_copy_active_references",
+        "v2_copy_active_references_physical_key_released_idx",
+        "physical_key=?",
+        "SELECT 1 FROM v2_copy_active_references ref WHERE ref.physical_key = ? AND ref.released_at_ms IS NULL",
+        ("k",),
+    ),
+]
+for tbl, expected_idx, key_predicate, sql, params in H1_FENCE_LOOKUP_PLANS:
+    steps = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+    assert any(expected_idx in s and key_predicate in s for s in steps), (
+        f"H1 fence lookup on {tbl}: expected covering key seek via {expected_idx} ({key_predicate}) in {steps}"
+    )
+    assert not any("TEMP B-TREE" in s for s in steps), f"H1 {tbl}: forbidden TEMP B-TREE in {steps}"
+    assert not any(s.startswith("SCAN ") for s in steps), f"H1 {tbl}: forbidden table SCAN in {steps}"
+
+# =============================================================================
+# 4. Zero unindexed MIN()/MAX() triggers (added OR replaced since 0111) &
+#    D1 EXPR_DEPTH <= 100 audit
+# =============================================================================
+v2_triggers = db.execute(
+    "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' ORDER BY name"
+).fetchall()
+INDEXED_V2_TRIGGER_AGGREGATES = {
+    "MAX(a.activation_seq)",
+    "MAX(a2.activation_seq)",
+    "MAX(gov.activation_seq)",
+    "MAX(ovr.activation_seq)",
+    "MAX(m.recorded_at_ms)",
+    "MAX(q.evidence_accepted_at_ms)",
+}
+for tname, tbl, tsql in v2_triggers:
+    # Inspect BOTH newly added AND replaced/modified triggers since Migration 0110!
+    if tname in pre_trigger_map and pre_trigger_map[tname] == tsql:
+        continue
+    cleaned_t = strip_sql_comments(tsql)
+    for mm_match in re.finditer(r"\b(?:MIN|MAX)\s*\(", cleaned_t, re.I):
+        depth = 1
+        j = mm_match.end()
+        has_top_comma = False
+        while j < len(cleaned_t) and depth > 0:
+            ch = cleaned_t[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 1:
+                has_top_comma = True
+            j += 1
+        if not has_top_comma:
+            expr = re.sub(r"\s+", " ", cleaned_t[mm_match.start() : j]).strip()
+            assert expr in INDEXED_V2_TRIGGER_AGGREGATES, (
+                f"V2 trigger {tbl}.{tname} contains unindexed/unverified aggregate "
+                f"MIN()/MAX() scan: {expr!r}"
+            )
+
+# Verify each allowlisted MIN/MAX aggregate executes via an ordered covering
+# index/PK lookup (O(log N) single-leaf probe, never an unordered prefix scan).
+for label, sql, params, required_plan_substr in [
+    (
+        "dataset_policy_activations_max_seq",
+        "SELECT MAX(a.activation_seq) FROM dataset_policy_activations a WHERE a.dataset_id = ?",
+        ("d",),
+        "COVERING INDEX sqlite_autoindex_dataset_policy_activations",
+    ),
+    (
+        "archive_generation_members_max_recorded",
+        "SELECT MAX(m.recorded_at_ms) FROM archive_generation_members_v2 m WHERE m.dataset_id = ? AND m.generation_seq = ?",
+        ("d", 1),
+        "COVERING INDEX archive_generation_members_v2_recorded_idx",
+    ),
+    (
+        "v2_live_qualifying_replicas_max_evidence",
+        "SELECT MAX(q.evidence_accepted_at_ms) FROM v2_live_qualifying_replicas q WHERE q.dataset_id = ? AND q.generation_seq = ?",
+        ("d", 1),
+        "USING INDEX",
+    ),
+]:
+    steps = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+    assert any(required_plan_substr in st for st in steps), (
+        f"{label}: expected {required_plan_substr!r} in {steps}"
+    )
+    assert not any("TEMP B-TREE" in st for st in steps), f"{label}: TEMP B-TREE in {steps}"
+    for st in steps:
+        if "SCAN " in st:
+            assert "VIRTUAL TABLE" in st, f"{label}: unindexed real-table SCAN in {steps}"
+
+# R2-M11: Compile EXPLAIN INSERT/UPDATE/DELETE over EVERY non-keyring table in
+# the database under BOTH D1 EXPR_DEPTH <= 100 AND the live keyring authorizer,
+# proving zero deferred trigger writes to `archive_encryption_keys` exist anywhere.
+audit_tables = sorted(all_tables - {"archive_encryption_keys"})
+deferred_keyring_violations: list[str] = []
+db.set_authorizer(
+    make_keyring_authorizer(post_0111_keyring_objects, deferred_keyring_violations)
+)
+try:
+    for tbl in audit_tables:
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({tbl})")]
+        placeholders = ",".join("?" for _ in cols)
+        sets = ", ".join(f"{c} = ?" for c in cols)
+        db.execute(
+            f"EXPLAIN INSERT INTO {tbl} ({','.join(cols)}) VALUES ({placeholders})",
+            ("x",) * len(cols),
+        ).fetchall()
+        db.execute(f"EXPLAIN UPDATE {tbl} SET {sets}", ("x",) * len(cols)).fetchall()
+        db.execute(f"EXPLAIN DELETE FROM {tbl}").fetchall()
+    # R3-L1: Also compile EXPLAIN DML on every view (covers INSTEAD OF triggers!).
+    audit_views = [
+        r[0]
+        for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name"
+        ).fetchall()
+    ]
+    for vw in audit_views:
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({vw})")]
+        if not cols:
+            continue
+        placeholders = ",".join("?" for _ in cols)
+        sets = ", ".join(f"{c} = ?" for c in cols)
+        for sql, bind in [
+            (f"EXPLAIN INSERT INTO {vw} ({','.join(cols)}) VALUES ({placeholders})", ("x",) * len(cols)),
+            (f"EXPLAIN UPDATE {vw} SET {sets}", ("x",) * len(cols)),
+            (f"EXPLAIN DELETE FROM {vw}", ()),
+        ]:
+            try:
+                db.execute(sql, bind).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "because it is a view" in str(exc):
+                    continue
+                raise
+finally:
+    db.set_authorizer(None)
+assert not deferred_keyring_violations, (
+    f"Deferred trigger write to archive_encryption_keys detected: {deferred_keyring_violations}"
+)
+
+# =============================================================================
+# 5. Functional SQLite Contract Tests for Migration 0114
+# =============================================================================
+def expect_abort(label: str, sql: str, params=()):
+    try:
+        db.execute(sql, params)
+    except sqlite3.IntegrityError:
+        return
+    raise AssertionError(f"Expected SQLite abort for {label}, but statement succeeded")
+
+
+now_ms = int(time.time() * 1000)
+future_ms = now_ms + 3_600_000
+hex1 = "11" * 32
+hex2 = "22" * 32
+hex3 = "33" * 32
+hex4 = "44" * 32
+hex5 = "55" * 32
+hex6 = "66" * 32
+
+# Seed Hawk executor, worker executor, datasets (one V2, one V1), sink, policy, generation.
+db.execute(
+    """INSERT INTO executors (
+         executor_id, name, kind, provider, source_region, failure_domain,
+         generation, status, capabilities_digest_hex, last_observed_at_ms,
+         created_at_ms, updated_at_ms
+       ) VALUES
+         ('hawk-d1', 'Hawk D1', 'hawk', 'local', 'home', 'fd-home', 1, 'ready', ?, ?, ?, ?),
+         ('worker-v2', 'Worker V2', 'vps', 'vultr', 'us-east', 'fd-us', 1, 'ready', ?, ?, ?, ?)""",
+    (hex1, now_ms, now_ms, now_ms, hex2, now_ms, now_ms, now_ms),
+)
+
+# 5a. In-place replay bitmap + anti-regression trigger
+replay_sql = """UPDATE executors
+   SET boot_epoch = CASE WHEN ?3 > boot_epoch THEN ?3 ELSE boot_epoch END,
+       max_seq = CASE WHEN ?3 > boot_epoch THEN ?4 WHEN ?4 > max_seq THEN ?4 ELSE max_seq END,
+       replay_bitmap_64 = CASE
+         WHEN ?3 > boot_epoch THEN 1
+         WHEN ?4 > max_seq AND (?4 - max_seq) >= 64 THEN 1
+         WHEN ?4 > max_seq THEN ((replay_bitmap_64 << (?4 - max_seq)) | 1)
+         ELSE (replay_bitmap_64 | (1 << (max_seq - ?4)))
+       END
+ WHERE executor_id = ?1 AND generation = ?2 AND status IN ('ready', 'draining', 'offline')
+   AND ?3 > 0 AND ?4 > 0
+   AND (?3 > boot_epoch OR (?3 = boot_epoch AND (?4 > max_seq OR (?4 <= max_seq AND (max_seq - ?4) < 64 AND (replay_bitmap_64 & (1 << (max_seq - ?4))) = 0))))"""
+
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 1)).rowcount == 1
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 1)).rowcount == 0
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 64)).rowcount == 1
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 1)).rowcount == 0
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 2)).rowcount == 1
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 65)).rowcount == 1
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 2)).rowcount == 0
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 1)).rowcount == 0
+assert db.execute(replay_sql, ("worker-v2", 1, 2, 1)).rowcount == 1
+assert db.execute(replay_sql, ("worker-v2", 1, 1, 999)).rowcount == 0
+
+# Anti-regression trigger blocks manual rollback or bit-clearing or un-reset generation bump.
+expect_abort(
+    "boot_epoch_regression",
+    "UPDATE executors SET boot_epoch = 1 WHERE executor_id = 'worker-v2'",
+)
+# M4: Advancing max_seq MUST preserve every surviving consumed bit inside the 64-bit window!
+expect_abort(
+    "replay_bitmap_drops_shifted_bits_on_advance",
+    "UPDATE executors SET max_seq = 5, replay_bitmap_64 = 1 WHERE executor_id = 'worker-v2'",
+)
+# Preserving bit 4 (1<<4 | 1 = 17) succeeds cleanly.
+db.execute(
+    "UPDATE executors SET max_seq = 5, replay_bitmap_64 = 17 WHERE executor_id = 'worker-v2'"
+)
+# Advancing by exactly 63 (max_seq = 68) MUST retain bit 63 (signed i64 (1<<63) | 1 = -9223372036854775807).
+expect_abort(
+    "replay_bitmap_drops_bit63_on_shift_63",
+    "UPDATE executors SET max_seq = 68, replay_bitmap_64 = 1 WHERE executor_id = 'worker-v2'",
+)
+db.execute(
+    "UPDATE executors SET max_seq = 68, replay_bitmap_64 = ((1 << 63) | 1) WHERE executor_id = 'worker-v2'"
+)
+expect_abort(
+    "replay_bitmap_bit_clear",
+    "UPDATE executors SET replay_bitmap_64 = 0 WHERE executor_id = 'worker-v2'",
+)
+expect_abort(
+    "generation_bump_without_replay_reset",
+    "UPDATE executors SET generation = 2 WHERE executor_id = 'worker-v2'",
+)
+db.execute(
+    "UPDATE executors SET generation = 2, boot_epoch = 0, max_seq = 0, replay_bitmap_64 = 0 WHERE executor_id = 'worker-v2'"
+)
+
+# 5b. Seed V2 sink, V2 dataset, active policy, generation, and V1 dataset.
+db.execute(
+    """INSERT INTO v2_archive_sink_inventory (
+         sink_id, observed_by_executor_id, observed_by_executor_generation,
+         account_id, physical_destination_key, endpoint_generation, capability_revision,
+         authority_class, transport_class, failure_domain,
+         is_non_deletable_or_local, uses_managed_third_party_issuer, carrenc1_supported,
+         max_encoded_pack_bytes, status, tags_json, observed_at_ms, observation_ttl_ms,
+         updated_at_ms
+       ) VALUES (
+         'sink-gdrive-0114', 'hawk-d1', 1, 'acct-gd', 'gdrive://root/1', 'eg-1', ?,
+         'authoritative_backup', 'cloud_api', 'fd-google', 0, 0, 1,
+         1073741824, 'observed', '{}', ?, 300000, ?
+       )""",
+    (hex3, now_ms, now_ms),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'op', activated_at_ms = ?, updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms, now_ms),
+)
+db.execute(
+    """INSERT INTO v2_archive_sink_inventory (
+         sink_id, observed_by_executor_id, observed_by_executor_generation,
+         account_id, physical_destination_key, endpoint_generation, capability_revision,
+         authority_class, transport_class, failure_domain,
+         is_non_deletable_or_local, uses_managed_third_party_issuer, carrenc1_supported,
+         max_encoded_pack_bytes, status, tags_json, observed_at_ms, observation_ttl_ms,
+         updated_at_ms
+       ) VALUES
+         ('sink-source-0114', 'hawk-d1', 1, 'acct-src', 'zfs://hawk/src-0114', 'eg-src-1', ?,
+          'authoritative_backup', 'local_archive', 'fd-local-0114', 1, 0, 1,
+          1073741824, 'observed', '{}', ?, 300000, ?),
+         ('sink-retired-0114', 'hawk-d1', 1, 'acct-ret', 'gdrive://root/ret-0114', 'eg-ret-1', ?,
+          'authoritative_backup', 'cloud_api', 'fd-ret-0114', 0, 0, 1,
+          1073741824, 'observed', '{}', ?, 300000, ?)""",
+    (hex3, now_ms, now_ms, hex3, now_ms, now_ms),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'active', activated_by = 'op', activated_at_ms = ?, updated_at_ms = ? WHERE sink_id IN ('sink-source-0114', 'sink-retired-0114')",
+    (now_ms, now_ms),
+)
+db.execute(
+    """INSERT INTO credential_health (
+         grant_id, sink_id, observed_by_executor_id, observed_by_executor_generation,
+         grant_revision, account_id, endpoint_generation, auth_state,
+         last_probe_ok_at_ms, refresh_expires_at_ms, observer_seen_at_ms,
+         probe_max_age_ms, grant_count_on_client, volume_uuid_matched,
+         last_error_code, last_observation_request_id, updated_at_ms
+       ) VALUES
+         ('grant-gd-0114', 'sink-gdrive-0114', 'hawk-d1', 1,
+          1, 'acct-gd', 'eg-1', 'healthy', ?, ?, ?, 300000, 1, 1, NULL, ?, ?),
+         ('grant-src-0114', 'sink-source-0114', 'hawk-d1', 1,
+          1, 'acct-src', 'eg-src-1', 'healthy', ?, ?, ?, 300000, 1, 1, NULL, ?, ?),
+         ('grant-ret-0114', 'sink-retired-0114', 'hawk-d1', 1,
+          1, 'acct-ret', 'eg-ret-1', 'healthy', ?, ?, ?, 300000, 1, 1, NULL, ?, ?)""",
+    (now_ms, future_ms, now_ms, hex1, now_ms, now_ms, future_ms, now_ms, hex2, now_ms, now_ms, future_ms, now_ms, hex3, now_ms),
+)
+db.execute(
+    "INSERT INTO sources VALUES ('src', 'Test Source', 's3', 'active', ?, ?)",
+    (now_ms, now_ms),
+)
+db.execute(
+    """INSERT INTO datasets VALUES
+         ('ds-v2-0114', 'src', 'ds-v2-0114', 'ap-northeast-1', '{}', 1, 'active', ?, ?),
+         ('ds-v1-0114', 'src', 'ds-v1-0114', 'ap-northeast-1', '{}', 1, 'active', ?, ?)""",
+    (now_ms, now_ms, now_ms, now_ms),
+)
+db.execute(
+    """INSERT INTO task_raw_retention_worker (
+         worker_id, lease_owner, lease_expires_at_ms, last_started_at_ms,
+         last_completed_at_ms, last_report_json
+       ) VALUES ('raw-retention', 'cutover:0114', ?, ?, ?, '{}')
+       ON CONFLICT(worker_id) DO UPDATE SET
+         lease_owner = excluded.lease_owner,
+         lease_expires_at_ms = excluded.lease_expires_at_ms""",
+    (future_ms, now_ms, now_ms),
+)
+db.execute(
+    "INSERT INTO retention_holds VALUES ('hold-v2-0114', 'dataset', 'ds-v2-0114', 'V2 cutover hold', 'op', ?, NULL, NULL)",
+    (now_ms,),
+)
+db.execute(
+    "INSERT INTO dataset_retention_owners VALUES ('ds-v2-0114', 'v2_quorum_controller', 'hold-v2-0114', 'cutover:0114', ?, 'Cutover ds-v2-0114')",
+    (now_ms,),
+)
+db.execute(
+    "INSERT INTO dataset_retention_owners VALUES ('ds-v1-0114', 'v1_hawk_only', NULL, NULL, ?, 'Keep ds-v1-0114 V1')",
+    (now_ms,),
+)
+db.execute(
+    """INSERT INTO dataset_identity_reservations VALUES
+         ('dataset_archive', '*', 'arch-v2-0114', 'ds-v2-0114', 'arch-v2-0114', 'arch-v2-0114', 1, 'v2_dataset_registry', ?)""",
+    (now_ms,),
+)
+import hashlib
+
+db.execute(
+    """INSERT INTO catalogs (
+         catalog_id, dataset_id, source_bucket, source_scope_digest_hex,
+         policy_generation, active_generation, committed_sequence,
+         committed_state_root_hex, state, created_at_ms, updated_at_ms
+       ) VALUES ('cat-0114', 'ds-v2-0114', 'src-bucket', ?, 1, 1, 0, NULL, 'active', ?, ?)""",
+    (hex1, now_ms, now_ms),
+)
+eff_doc = {
+    "schema": "carrack-effective-dataset-policy/v1",
+    "dataset_id": "ds-v2-0114",
+    "archive_id": "arch-v2-0114",
+    "physical_root_slug": "arch-v2-0114",
+    "catalog_ids": ["cat-0114"],
+    "source_preset_ref": {"preset_id": "p0114", "preset_revision": 1, "preset_digest_hex": hex1},
+    "override_digest_hex": hex2,
+    "policy": {
+        "replayability": "unreplayable_realtime",
+        "ingest_mode": "stream_collector",
+        "layout_spec_ref": "layout:v1",
+        "packing": {"pack_format": "carrpkv2", "compaction_enabled": True},
+        "encryption": {"mode": "carrenc1_required", "require_key_backup_verified_receipt": True},
+        "backup": {
+            "required_authoritative_sinks": ["sink-gdrive-0114"],
+            "optional_authoritative_sinks": [],
+            "min_authoritative_replicas": 1,
+            "min_distinct_failure_domains": 1,
+            "min_non_deletable_or_local_domains": 0,
+            "allow_managed_third_party_issuer": False,
+            "discard_policy": None,
+            "single_sink_recovery": None,
+            "async_mirrors": [],
+            "read_preference": [],
+        },
+        "scheduling": {"topology_legs": [], "executor_pool_id": "default", "priority_class": "normal", "quota_share": {"weight": 100}},
+        "delivery_subscriptions": [],
+        "retention": {
+            "safety_delay_ms": 60000,
+            "warm_cache_ttl_ms": 0,
+            "max_staging_bytes": 1073741824,
+            "archive_lifecycle": {"mode": "permanent"},
+            "deletion_protection": "none",
+        },
+        "scrub": {"inventory_cadence_days": 7, "full_scrub_cycle_days": 30},
+        "slo_cost": {
+            "freshness_alert_tier": "l2_digest",
+            "freshness_slo": {"max_ingest_lag_ms": 600000, "max_backup_rpo_lag_ms": 3600000, "max_consumer_lag_ms": 3600000},
+            "cost_guardrails": {"monthly_staging_budget_cents": 500, "monthly_transfer_budget_cents": 500, "over_budget_action": "alert_only"},
+        },
+    },
+    "resolved_tunable_bounds": {},
+    "approved_sink_principals": [
+        {"sink_id": "sink-gdrive-0114", "account_id": "acct-gd", "endpoint_generation": "eg-1", "capability_revision": hex3},
+        {"sink_id": "sink-source-0114", "account_id": "acct-src", "endpoint_generation": "eg-src-1", "capability_revision": hex3},
+        {"sink_id": "sink-retired-0114", "account_id": "acct-ret", "endpoint_generation": "eg-ret-1", "capability_revision": hex3},
+    ],
+    "selected_placement_sinks": ["sink-gdrive-0114"],
+    "effective_max_encoded_pack_bytes": 268435456,
+    "hard_policy_digest_hex": hex5,
+    "allowed_envelope_digest_hex": hex6,
+    "policy_content_digest_hex": hex3,
+}
+eff_payload = json.dumps(eff_doc, sort_keys=True, separators=(",", ":"))
+db.execute(
+    """INSERT INTO policy_and_topology_revisions (
+         record_kind, record_key, content_digest_hex, schema_id,
+         payload_json, created_by, audit_reason, created_at_ms
+       ) VALUES (
+         'effective_dataset_policy', 'effective:ds-v2-0114:' || ?, ?,
+         'carrack-effective-dataset-policy/v1', ?, 'op',
+         'Seed effective policy for 0114 check', ?
+       )""",
+    (hex3, hex3, eff_payload, now_ms),
+)
+db.execute(
+    """INSERT INTO dataset_policy_approvals (
+         approval_ref, dataset_id, expected_predecessor_seq,
+         proposed_policy_content_digest_hex, approved_destinations_digest_hex,
+         retrospective_scope_digest_hex, approved_by, audit_reason,
+         approved_at_ms, expires_at_ms
+       ) VALUES (
+         'appr-0114-init', 'ds-v2-0114', 0, ?, ?, NULL,
+         'cardea:human:operator-example', 'Approve initial policy activation for 0114 check',
+         ?, ?
+       )""",
+    (hex3, hex1, now_ms, future_ms),
+)
+db.execute(
+    """INSERT INTO dataset_policy_activations (
+         dataset_id, activation_seq, predecessor_seq,
+         archive_id, physical_root_slug, policy_content_digest_hex,
+         hard_policy_digest_hex, allowed_envelope_digest_hex,
+         approved_destinations_digest_hex, change_class,
+         retrospective_scope_json, retrospective_scope_digest_hex,
+         approval_ref, audit_reason, activated_by, activated_at_ms
+       ) VALUES (
+         'ds-v2-0114', 1, 0,
+         'arch-v2-0114', 'arch-v2-0114', ?,
+         ?, ?, ?, 'initial_activation',
+         NULL, NULL,
+         'appr-0114-init', 'Initial activation for 0114 check', 'op', ?
+       )""",
+    (hex3, hex5, hex6, hex1, now_ms),
+)
+db.execute(
+    """INSERT INTO archive_encryption_keys VALUES
+         ('arch-v2-0114', 'a1b2c3d4e5f60708', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', ?, 'active')""",
+    (now_ms,),
+)
+kset_digest = hashlib.sha256(b"carrack-key-id-set/v1\x00a1b2c3d4e5f60708").hexdigest()
+db.execute(
+    """INSERT INTO archive_generations_v2 (
+         dataset_id, generation_seq, generation_id, predecessor_generation_seq,
+         generation_kind, archive_id, physical_root_slug, activation_seq,
+         catalog_ids_json, state, reserved_checkpoint_sha256,
+         namespace_root_sha256, logical_membership_root_sha256,
+         key_ids_json, key_id_set_digest_hex,
+         commit_attestation_sha256, commit_attestation_sig_b64,
+         commit_attestation_signer_key_id, reserved_at_ms, committed_at_ms
+       ) VALUES (
+         'ds-v2-0114', 1, 'gen-0114-1', 0,
+         'standard', 'arch-v2-0114', 'arch-v2-0114', 1,
+         '["cat-0114"]', 'reserved', ?, ?, ?,
+         '["a1b2c3d4e5f60708"]', ?, NULL, NULL, NULL, ?, NULL
+       )""",
+    (hex1, hex2, hex3, kset_digest, now_ms),
+)
+
+# 5c. 7-state task engine: blocked transitions, sink health guard, backup.repair, fenced audit.
+# R2-H2: VFS sunset MUST abort while V2 generation is still 'reserved' (not committed)!
+expect_abort(
+    "vfs_sunset_rejects_reserved_only_v2_gen",
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-0114', 'ds-v2-0114', 'ds-v2-0114', 1, 'Cannot sunset before V2 commit', 'op', ?)",
+    (now_ms,),
+)
+
+repair_task_id = "task_" + "aa" * 20
+db.execute(
+    """INSERT INTO tasks (
+         task_id, task_kind, task_schema, source, dataset, source_region,
+         observation_id, member_set_root_hex, member_count, source_bytes,
+         destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+         not_before_ms, deadline_ms, state, idempotency_key, created_by,
+         audit_reason, created_at_ms, updated_at_ms, frozen_plan_digest_hex
+       ) VALUES (
+         ?, 'backup.repair', 1, 'src', 'ds-v2-0114', 'ap-northeast-1',
+         'repair_gen_1', ?, 2, 1024, 2048, 4096, 60000,
+         ?, ?, 'pending', 'idem-repair-0114', 'op',
+         'Repair missing packs', ?, ?, ?
+       )""",
+    (repair_task_id, hex4, now_ms, future_ms, now_ms, now_ms, hex5),
+)
+# R3-M3: backup.repair MUST reject NULL source_sink_id AND uncommitted (reserved) generation!
+expect_abort(
+    "v2_backup_repair_rejects_null_source_sink",
+    "INSERT INTO v2_backup_repair_tasks VALUES (?, 'ds-v2-0114', 1, 'sink-gdrive-0114', NULL, ?, 2, ?, 'Missing source sink', ?)",
+    (repair_task_id, hex5, hex4, now_ms),
+)
+expect_abort(
+    "v2_backup_repair_rejects_reserved_generation",
+    "INSERT INTO v2_backup_repair_tasks VALUES (?, 'ds-v2-0114', 1, 'sink-gdrive-0114', 'sink-source-0114', ?, 2, ?, 'Reserved generation cannot repair', ?)",
+    (repair_task_id, hex5, hex4, now_ms),
+)
+# Commit gen-0114-1 with verified replica_proofs_v2 on sink-gdrive-0114 and sink-retired-0114 first
+# (NOT yet on sink-source-0114) to prove R3-M3 rejects a source_sink_id lacking a verified proof!
+db.execute(
+    """INSERT INTO recovery_verification_receipts (
+         receipt_id, receipt_kind, archive_id, key_id_set_digest_hex, key_ids_json,
+         export_bundle_sha256, offline_copy_count, offline_failure_domains_json,
+         generation_seq, sink_id, endpoint_generation, grant_id, driver_revision,
+         checkpoint_sha256, namespace_root_sha256, replica_root_sha256,
+         verified_by, audit_reason, verified_at_ms, expires_at_ms
+       ) VALUES (
+         'rcpt-kb-0114', 'key_backup_verified_receipt', 'arch-v2-0114', ?, '["a1b2c3d4e5f60708"]',
+         ?, 2, '["offline-a","offline-b"]',
+         NULL, NULL, NULL, NULL, NULL,
+         NULL, NULL, NULL,
+         'cardea:human:operator-example', 'Verified offline key backup', ?, NULL
+       )""",
+    (kset_digest, hex4, now_ms),
+)
+db.execute(
+    """INSERT INTO replica_proofs_v2 (
+         proof_id, dataset_id, generation_seq, sink_id, account_id, physical_root_slug,
+         endpoint_generation, codec, reserved_checkpoint_sha256, namespace_root_sha256,
+         logical_membership_root_sha256, replica_root_sha256, key_id, key_ids_json,
+         key_id_set_digest_hex, encoded_bytes, cipher_sha256, provider_file_id,
+         provider_version, verified_at_ms
+       ) VALUES
+         ('proof-0114-1', 'ds-v2-0114', 1, 'sink-gdrive-0114', 'acct-gd', 'arch-v2-0114',
+          'eg-1', 'carrenc1', ?, ?, ?, ?, 'a1b2c3d4e5f60708', '["a1b2c3d4e5f60708"]',
+          ?, 4096, ?, 'file-0114-1', 'v1', ?),
+         ('proof-0114-ret', 'ds-v2-0114', 1, 'sink-retired-0114', 'acct-ret', 'arch-v2-0114',
+          'eg-ret-1', 'carrenc1', ?, ?, ?, ?, 'a1b2c3d4e5f60708', '["a1b2c3d4e5f60708"]',
+          ?, 4096, ?, 'file-0114-ret', 'v1', ?)""",
+    (hex1, hex2, hex3, hex6, kset_digest, hex5, now_ms, hex1, hex2, hex3, hex6, kset_digest, hex5, now_ms),
+)
+db.execute(
+    """UPDATE archive_generations_v2
+       SET state = 'committed',
+           commit_attestation_sha256 = ?,
+           commit_attestation_sig_b64 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+           commit_attestation_signer_key_id = 'key-1',
+           committed_at_ms = ?
+       WHERE dataset_id = 'ds-v2-0114' AND generation_seq = 1""",
+    (hex4, now_ms),
+)
+expect_abort(
+    "v2_backup_repair_rejects_unverified_source_sink",
+    "INSERT INTO v2_backup_repair_tasks VALUES (?, 'ds-v2-0114', 1, 'sink-gdrive-0114', 'sink-source-0114', ?, 2, ?, 'Source lacks verified replica proof', ?)",
+    (repair_task_id, hex5, hex4, now_ms),
+)
+# Now record verified replica_proofs_v2 on sink-source-0114 -> backup.repair admission succeeds!
+db.execute(
+    """INSERT INTO replica_proofs_v2 (
+         proof_id, dataset_id, generation_seq, sink_id, account_id, physical_root_slug,
+         endpoint_generation, codec, reserved_checkpoint_sha256, namespace_root_sha256,
+         logical_membership_root_sha256, replica_root_sha256, key_id, key_ids_json,
+         key_id_set_digest_hex, encoded_bytes, cipher_sha256, provider_file_id,
+         provider_version, verified_at_ms
+       ) VALUES (
+         'proof-0114-src', 'ds-v2-0114', 1, 'sink-source-0114', 'acct-src', 'arch-v2-0114',
+         'eg-src-1', 'carrenc1', ?, ?, ?, ?, 'a1b2c3d4e5f60708', '["a1b2c3d4e5f60708"]',
+         ?, 4096, ?, 'file-0114-src', 'v1', ?
+       )""",
+    (hex1, hex2, hex3, hex6, kset_digest, hex5, now_ms),
+)
+db.execute(
+    """INSERT INTO v2_backup_repair_tasks VALUES
+         (?, 'ds-v2-0114', 1, 'sink-gdrive-0114', 'sink-source-0114', ?, 2, ?, 'Repair missing packs', ?)""",
+    (repair_task_id, hex5, hex4, now_ms),
+)
+expect_abort(
+    "v2_backup_repair_tasks_immutable",
+    "UPDATE v2_backup_repair_tasks SET repair_reason = 'tamper' WHERE task_id = ?",
+    (repair_task_id,),
+)
+expect_abort(
+    "v2_backup_repair_tasks_permanent",
+    "DELETE FROM v2_backup_repair_tasks WHERE task_id = ?",
+    (repair_task_id,),
+)
+expect_abort(
+    "frozen_plan_digest_immutable",
+    "UPDATE tasks SET frozen_plan_digest_hex = ? WHERE task_id = ?",
+    (hex6, repair_task_id),
+)
+
+# Block task on tripped sink without burning attempt_count.
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET circuit_state = 'tripped_open', updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms,),
+)
+expect_abort(
+    "block_cannot_burn_attempt_count",
+    "UPDATE tasks SET state = 'blocked', attempt_count = 1, blocked_reason = 'sink tripped', blocked_sink_id = 'sink-gdrive-0114', blocked_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+db.execute(
+    "UPDATE tasks SET state = 'blocked', blocked_reason = 'sink tripped open', blocked_sink_id = 'sink-gdrive-0114', blocked_at_ms = ?, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, now_ms, repair_task_id),
+)
+# Unblock MUST fail while circuit_state = tripped_open!
+expect_abort(
+    "unblock_rejected_while_sink_tripped_open",
+    "UPDATE tasks SET state = 'pending', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+# Restore circuit_state = healthy, then attach sink hold -> unblock STILL fails!
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET circuit_state = 'healthy', updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms,),
+)
+db.execute(
+    """INSERT INTO v2_extended_holds (
+         v2_hold_id, scope_kind, scope_id, dataset_id, target_copy_table, target_physical_key,
+         target_incarnation_id, delivery_sink_id, reason, created_by, created_at_ms,
+         expires_at_ms, released_at_ms
+       ) VALUES (
+         'syshold_sink_0114', 'sink', 'sink-gdrive-0114', NULL, NULL, NULL,
+         NULL, NULL, 'Sink under temporary hold', 'op', ?, NULL, NULL
+       )""",
+    (now_ms,),
+)
+expect_abort(
+    "unblock_rejected_while_sink_hold_active",
+    "UPDATE tasks SET state = 'pending', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+# Release sink hold -> check R2-M2 draining / stale / unhealthy credential_health guards!
+db.execute(
+    "UPDATE v2_extended_holds SET released_at_ms = ? WHERE v2_hold_id = 'syshold_sink_0114'",
+    (now_ms,),
+)
+# R2-M6: blocked -> failed MUST abort while task deadline has NOT elapsed!
+expect_abort(
+    "blocked_to_failed_rejected_before_deadline",
+    "UPDATE tasks SET state = 'failed', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+# R2-M2: draining sink blocks unblock!
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'draining', updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms,),
+)
+expect_abort(
+    "unblock_rejected_while_sink_draining",
+    "UPDATE tasks SET state = 'pending', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'active', observed_at_ms = ?, observation_ttl_ms = 60000, updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms - 600_000, now_ms),
+)
+# R2-M2: stale sink observation blocks unblock!
+expect_abort(
+    "unblock_rejected_while_sink_observation_stale",
+    "UPDATE tasks SET state = 'pending', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET observed_at_ms = ?, observation_ttl_ms = 300000, updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms, now_ms),
+)
+# R2-M2: expired/unhealthy credential_health blocks unblock!
+db.execute(
+    "UPDATE credential_health SET grant_revision = 2, auth_state = 'reauthorization_required', updated_at_ms = ? WHERE grant_id = 'grant-gd-0114'",
+    (now_ms,),
+)
+expect_abort(
+    "unblock_rejected_while_credential_health_expired",
+    "UPDATE tasks SET state = 'pending', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+db.execute(
+    "UPDATE credential_health SET grant_revision = 3, auth_state = 'healthy', last_probe_ok_at_ms = ?, observer_seen_at_ms = ?, refresh_expires_at_ms = ?, updated_at_ms = ? WHERE grant_id = 'grant-gd-0114'",
+    (now_ms, now_ms, future_ms, now_ms),
+)
+# Fresh active sink + healthy endpoint-bound credential_health -> unblock succeeds with attempt_count still 0!
+db.execute(
+    "UPDATE tasks SET state = 'pending', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+assert db.execute("SELECT state, attempt_count FROM tasks WHERE task_id = ?", (repair_task_id,)).fetchone() == ("pending", 0)
+
+# R2-H1: Emergency executor revocation MUST succeed cleanly when a pending backup.repair
+# task is assigned to the revoked executor (transitioning pending -> blocked with
+# blocked_reason = 'executor_identity_revoked' and non-null blocked_at_ms).
+revoked_repair_id = "task_" + "cc" * 20
+db.execute(
+    """INSERT INTO tasks (
+         task_id, task_kind, task_schema, source, dataset, source_region,
+         observation_id, member_set_root_hex, member_count, source_bytes,
+         destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+         not_before_ms, deadline_ms, state, selected_executor_id,
+         selected_executor_generation, idempotency_key, created_by,
+         audit_reason, created_at_ms, updated_at_ms, frozen_plan_digest_hex
+       ) VALUES (
+         ?, 'backup.repair', 1, 'src', 'ds-v2-0114', 'ap-northeast-1',
+         'repair_gen_1', ?, 2, 1024, 2048, 4096, 60000,
+         ?, ?, 'pending', 'worker-v2', 1, 'idem-repair-rev-0114', 'op',
+         'Repair for revocation test', ?, ?, ?
+       )""",
+    (revoked_repair_id, hex4, now_ms - 60_000, now_ms - 10_000, now_ms, now_ms, hex5),
+)
+db.execute(
+    """INSERT INTO v2_backup_repair_tasks VALUES
+         (?, 'ds-v2-0114', 1, 'sink-gdrive-0114', 'sink-source-0114', ?, 2, ?, 'Repair for revocation test', ?)""",
+    (revoked_repair_id, hex5, hex4, now_ms),
+)
+db.execute(
+    """UPDATE tasks
+       SET state = CASE WHEN state = 'pending' THEN 'blocked' ELSE state END,
+           blocked_reason = CASE WHEN state = 'pending' THEN 'executor_identity_revoked' ELSE NULL END,
+           blocked_sink_id = NULL,
+           blocked_at_ms = CASE WHEN state = 'pending' THEN ? ELSE NULL END,
+           lease_token_hash_hex = NULL,
+           lease_expires_at_ms = NULL,
+           updated_at_ms = ?
+       WHERE selected_executor_id = 'worker-v2' AND task_id = ?""",
+    (now_ms, now_ms, revoked_repair_id),
+)
+assert db.execute(
+    "SELECT state, blocked_reason, blocked_at_ms FROM tasks WHERE task_id = ?",
+    (revoked_repair_id,),
+).fetchone() == ("blocked", "executor_identity_revoked", now_ms)
+# R2-M6: Because revoked_repair_id's deadline_ms <= live_now, blocked -> failed succeeds!
+db.execute(
+    "UPDATE tasks SET state = 'failed', blocked_reason = NULL, blocked_sink_id = NULL, blocked_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, revoked_repair_id),
+)
+assert db.execute("SELECT state FROM tasks WHERE task_id = ?", (revoked_repair_id,)).fetchone() == ("failed",)
+
+# H4: Direct backup.repair lease acquisition MUST fail while sink is tripped_open or held,
+# and half_open MUST allow at most ONE active bounded probe lease!
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET circuit_state = 'tripped_open', updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms,),
+)
+expect_abort(
+    "backup_repair_lease_blocked_when_sink_tripped",
+    "UPDATE tasks SET state = 'leased', lease_token_hash_hex = ?, lease_expires_at_ms = ?, attempt_count = 1, updated_at_ms = ? WHERE task_id = ?",
+    (hex1, future_ms, now_ms, repair_task_id),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET circuit_state = 'half_open', updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms,),
+)
+repair_task_id_2 = "task_" + "bb" * 20
+db.execute(
+    """INSERT INTO tasks (
+         task_id, task_kind, task_schema, source, dataset, source_region,
+         observation_id, member_set_root_hex, member_count, source_bytes,
+         destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+         not_before_ms, deadline_ms, state, idempotency_key, created_by,
+         audit_reason, created_at_ms, updated_at_ms, frozen_plan_digest_hex
+       ) VALUES (
+         ?, 'backup.repair', 1, 'src', 'ds-v2-0114', 'ap-northeast-1',
+         'repair_gen_1', ?, 2, 1024, 2048, 4096, 60000,
+         ?, ?, 'pending', 'idem-repair-0114-2', 'op',
+         'Second repair probe', ?, ?, ?
+       )""",
+    (repair_task_id_2, hex4, now_ms, future_ms, now_ms, now_ms, hex6),
+)
+db.execute(
+    """INSERT INTO v2_backup_repair_tasks VALUES
+         (?, 'ds-v2-0114', 1, 'sink-gdrive-0114', 'sink-source-0114', ?, 2, ?, 'Second repair probe', ?)""",
+    (repair_task_id_2, hex6, hex4, now_ms),
+)
+# First probe acquires cleanly in half_open.
+db.execute(
+    "UPDATE tasks SET state = 'leased', lease_token_hash_hex = ?, lease_expires_at_ms = ?, attempt_count = 1, updated_at_ms = ? WHERE task_id = ?",
+    (hex1, future_ms, now_ms, repair_task_id),
+)
+# Second concurrent probe on the same half_open sink MUST abort!
+expect_abort(
+    "half_open_rejects_second_concurrent_probe",
+    "UPDATE tasks SET state = 'leased', lease_token_hash_hex = ?, lease_expires_at_ms = ?, attempt_count = 1, updated_at_ms = ? WHERE task_id = ?",
+    (hex2, future_ms, now_ms, repair_task_id_2),
+)
+# Clean up probe state back to pending/healthy for remaining checks.
+db.execute(
+    "UPDATE tasks SET state = 'pending', lease_token_hash_hex = NULL, lease_expires_at_ms = NULL, updated_at_ms = ? WHERE task_id = ?",
+    (now_ms, repair_task_id),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET circuit_state = 'healthy', updated_at_ms = ? WHERE sink_id = 'sink-gdrive-0114'",
+    (now_ms,),
+)
+
+# Fenced superseded-attempt audit requires genuine task_attempt match and is immutable.
+db.execute(
+    "INSERT INTO task_attempts (task_id, attempt, executor_id, executor_generation, lease_token_hash_hex, leased_at_ms, lease_expires_at_ms, started_at_ms, finished_at_ms, outcome, receipt_digest_hex) VALUES (?, 1, 'worker-v2', 2, ?, ?, ?, NULL, NULL, NULL, NULL)",
+    (repair_task_id, hex1, now_ms, future_ms),
+)
+expect_abort(
+    "fenced_evidence_wrong_generation",
+    "INSERT INTO v2_superseded_attempt_evidence VALUES (?, 1, 'worker-v2', 1, 'attempt_superseded', 'succeeded', ?, ?, 'repair/v1', ?, ?)",
+    (repair_task_id, hex5, hex2, hex3, now_ms),
+)
+db.execute(
+    "INSERT INTO v2_superseded_attempt_evidence VALUES (?, 1, 'worker-v2', 2, 'attempt_superseded', 'succeeded', ?, ?, 'repair/v1', ?, ?)",
+    (repair_task_id, hex5, hex2, hex3, now_ms),
+)
+expect_abort(
+    "fenced_evidence_no_duplicate",
+    "INSERT INTO v2_superseded_attempt_evidence VALUES (?, 1, 'worker-v2', 2, 'attempt_superseded', 'succeeded', ?, ?, 'repair/v1', ?, ?)",
+    (repair_task_id, hex5, hex2, hex3, now_ms),
+)
+expect_abort(
+    "fenced_evidence_immutable",
+    "UPDATE v2_superseded_attempt_evidence SET fenced_reason = 'lease_expired' WHERE task_id = ?",
+    (repair_task_id,),
+)
+expect_abort(
+    "fenced_evidence_permanent",
+    "DELETE FROM v2_superseded_attempt_evidence WHERE task_id = ?",
+    (repair_task_id,),
+)
+
+# 5d. Per-archive VFS sunset: rejects V1-only dataset, accepts bound V2 archive,
+# blocks VFS writes ONLY for sunset archive while preserving V1 0094/0095.
+expect_abort(
+    "vfs_sunset_rejects_v1_dataset",
+    "INSERT INTO archive_vfs_sunset VALUES ('ds-v1-0114', 'ds-v1-0114', 'ds-v1-0114', 1, 'Cannot sunset V1-only archive', 'op', ?)",
+    (now_ms,),
+)
+expect_abort(
+    "vfs_sunset_rejects_unbound_archive",
+    "INSERT INTO archive_vfs_sunset VALUES ('unrelated-archive', 'ds-v2-0114', 'ds-v2-0114', 1, 'Cannot sunset unbound archive', 'op', ?)",
+    (now_ms,),
+)
+# R2-H2: STILL aborts without an unexpired api_clean_restore / local_dir_restore receipt!
+expect_abort(
+    "vfs_sunset_rejects_without_clean_restore_receipt",
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-0114', 'ds-v2-0114', 'ds-v2-0114', 1, 'Missing clean restore receipt', 'op', ?)",
+    (now_ms,),
+)
+# Expired clean restore receipt STILL aborts!
+db.execute(
+    """INSERT INTO recovery_verification_receipts (
+         receipt_id, receipt_kind, archive_id, key_id_set_digest_hex, key_ids_json,
+         export_bundle_sha256, offline_copy_count, offline_failure_domains_json,
+         generation_seq, sink_id, endpoint_generation, grant_id, driver_revision,
+         checkpoint_sha256, namespace_root_sha256, replica_root_sha256,
+         verified_by, audit_reason, verified_at_ms, expires_at_ms
+       ) VALUES (
+         'rcpt-restore-expired-0114', 'api_clean_restore', 'arch-v2-0114', ?, '["a1b2c3d4e5f60708"]',
+         NULL, NULL, NULL,
+         1, 'sink-gdrive-0114', 'eg-1', 'grant-gd-0114', 'drv-v1',
+         ?, ?, ?,
+         'cardea:human:operator-example', 'Expired clean restore receipt', ?, ?
+       )""",
+    (kset_digest, hex1, hex2, hex6, now_ms - 5_000, now_ms - 1_000),
+)
+expect_abort(
+    "vfs_sunset_rejects_expired_clean_restore_receipt",
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-0114', 'ds-v2-0114', 'ds-v2-0114', 1, 'Expired clean restore receipt', 'op', ?)",
+    (now_ms,),
+)
+# R3-H1: An unexpired clean restore receipt on a RETIRED sink MUST NOT authorize VFS sunset!
+db.execute(
+    """INSERT INTO recovery_verification_receipts (
+         receipt_id, receipt_kind, archive_id, key_id_set_digest_hex, key_ids_json,
+         export_bundle_sha256, offline_copy_count, offline_failure_domains_json,
+         generation_seq, sink_id, endpoint_generation, grant_id, driver_revision,
+         checkpoint_sha256, namespace_root_sha256, replica_root_sha256,
+         verified_by, audit_reason, verified_at_ms, expires_at_ms
+       ) VALUES (
+         'rcpt-restore-retired-0114', 'api_clean_restore', 'arch-v2-0114', ?, '["a1b2c3d4e5f60708"]',
+         NULL, NULL, NULL,
+         1, 'sink-retired-0114', 'eg-ret-1', 'grant-ret-0114', 'drv-v1',
+         ?, ?, ?,
+         'cardea:human:operator-example', 'Live receipt on sink that is later retired', ?, ?
+       )""",
+    (kset_digest, hex1, hex2, hex6, now_ms, future_ms),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'draining', updated_at_ms = ? WHERE sink_id = 'sink-retired-0114'",
+    (now_ms,),
+)
+db.execute(
+    "UPDATE v2_archive_sink_inventory SET status = 'retired', updated_at_ms = ? WHERE sink_id = 'sink-retired-0114'",
+    (now_ms,),
+)
+expect_abort(
+    "vfs_sunset_rejects_retired_qualifying_sink",
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-0114', 'ds-v2-0114', 'ds-v2-0114', 1, 'Retired sink cannot authorize sunset', 'op', ?)",
+    (now_ms,),
+)
+# Unexpired clean restore receipt matching committed generation + verified proof on ACTIVE sink -> SUCCEEDS!
+db.execute(
+    """INSERT INTO recovery_verification_receipts (
+         receipt_id, receipt_kind, archive_id, key_id_set_digest_hex, key_ids_json,
+         export_bundle_sha256, offline_copy_count, offline_failure_domains_json,
+         generation_seq, sink_id, endpoint_generation, grant_id, driver_revision,
+         checkpoint_sha256, namespace_root_sha256, replica_root_sha256,
+         verified_by, audit_reason, verified_at_ms, expires_at_ms
+       ) VALUES (
+         'rcpt-restore-live-0114', 'api_clean_restore', 'arch-v2-0114', ?, '["a1b2c3d4e5f60708"]',
+         NULL, NULL, NULL,
+         1, 'sink-gdrive-0114', 'eg-1', 'grant-gd-0114', 'drv-v1',
+         ?, ?, ?,
+         'cardea:human:operator-example', 'Live clean restore receipt for VFS cutover', ?, ?
+       )""",
+    (kset_digest, hex1, hex2, hex6, now_ms, future_ms),
+)
+db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-0114', 'ds-v2-0114', 'ds-v2-0114', 1, 'Cut over archive browse VFS to R2 cache', 'op', ?)",
+    (now_ms,),
+)
+expect_abort(
+    "vfs_sunset_immutable",
+    "UPDATE archive_vfs_sunset SET sunset_reason = 'changed' WHERE archive_id = 'arch-v2-0114'",
+)
+expect_abort(
+    "vfs_sunset_permanent",
+    "DELETE FROM archive_vfs_sunset WHERE archive_id = 'arch-v2-0114'",
+)
+
+# Functional proof of per-archive VFS sunset write blocking vs V1 preservation:
+# Use an isolated in-memory DB with foreign_keys=OFF just for minimal synthetic
+# backup_replica_publish_tasks / backup_replica_plans / backup_sets fixtures to
+# verify the exact sunset triggers fire ONLY for sunset archives!
+vfs_db = sqlite3.connect(":memory:")
+vfs_db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for m in migrations:
+    vfs_db.executescript(m.read_text())
+vfs_db.execute("PRAGMA foreign_keys = OFF;")
+# Drop non-sunset 0094 validation triggers in this focused isolation check so we
+# test ONLY the 0114 sunset triggers directly for sunset vs non-sunset archives!
+# Keep ONLY the three 0114 sunset write-blocking triggers active in this isolated
+# synthetic VFS check so we prove they fire strictly for sunset archives while
+# letting non-sunset V1 archives pass unchanged.
+keep_sunset_triggers = {
+    "backup_publish_vfs_evidence_pages_block_sunset_archive",
+    "backup_publish_vfs_artifacts_block_sunset_archive",
+    "backup_vfs_finalizations_block_sunset_archive",
+    "backup_replica_plans_block_sunset_archive",
+    "backup_replica_publish_tasks_block_sunset_archive",
+    "archive_vfs_sunset_no_inflight_v1_publish",
+} | post_0111_keyring_objects
+for (tname,) in vfs_db.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+    if tname not in keep_sunset_triggers:
+        vfs_db.execute(f"DROP TRIGGER IF EXISTS {tname}")
+
+# H1: An in-flight V1 backup replica plan MUST block archive VFS sunset!
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-inflight', 'mr-0', 'z/i', 's0', 'g0', ?, ?, 'publishing', ?, 'ds-inflight', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    """INSERT INTO backup_replica_plans (
+         backup_replica_plan_id, contract_digest_hex, backup_set_id,
+         materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+         backup_destination_id, destination_generation,
+         destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+         destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+         source_membership_root_hex, layout_registry_root_hex,
+         logical_index_root_hex, logical_manifest_root_hex,
+         physical_plan_digest_hex, physical_policy_digest_hex,
+         content_manifest_root_hex, member_count, total_logical_bytes,
+         content_object_count, total_stored_bytes,
+         physical_planner_revision, packer_revision,
+         content_verification_level, restore_drill_required,
+         verification_policy_revision, state,
+         prepared_by_executor_id, prepared_by_executor_generation,
+         prepared_at_ms, accepted_at_ms
+       ) VALUES (
+         'plan-inflight', ?, 'bs-inflight', 'mr', 'g', 'pol', 'dst', 'g1',
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+         'p1', 'pk1', 'full_readback', 0, 'vp1', 'accepted',
+         'hawk', 1, ?, ?
+       )""",
+    (hex3, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms, now_ms),
+)
+try:
+    vfs_db.execute(
+        "INSERT INTO archive_vfs_sunset VALUES ('arch-inflight', 'ds-inflight', 'arch-inflight', 1, 'Should fail while plan in flight', 'op', ?)",
+        (now_ms,),
+    )
+except sqlite3.IntegrityError as exc:
+    assert "in-flight" in str(exc).lower(), exc
+else:
+    raise AssertionError("Expected archive_vfs_sunset_no_inflight_v1_publish abort")
+
+# R4-M7: When V2 archive_id differs from the V1 writer's COALESCE(dataset_id, backup_set_id)
+# key (both dataset_id and NULL-dataset_id legacy backup_set_id), sunset MUST STILL block on
+# in-flight V1 work AND fence later V1 writes!
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-diff-v1', 'mr-diff', 'z/diff', 's-diff', 'g-diff', ?, ?, 'publishing', ?, 'ds-diff-key', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    """INSERT INTO backup_replica_plans (
+         backup_replica_plan_id, contract_digest_hex, backup_set_id,
+         materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+         backup_destination_id, destination_generation,
+         destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+         destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+         source_membership_root_hex, layout_registry_root_hex,
+         logical_index_root_hex, logical_manifest_root_hex,
+         physical_plan_digest_hex, physical_policy_digest_hex,
+         content_manifest_root_hex, member_count, total_logical_bytes,
+         content_object_count, total_stored_bytes,
+         physical_planner_revision, packer_revision,
+         content_verification_level, restore_drill_required,
+         verification_policy_revision, state,
+         prepared_by_executor_id, prepared_by_executor_generation,
+         prepared_at_ms, accepted_at_ms
+       ) VALUES (
+         'plan-diff-inflight', ?, 'bs-diff-v1', 'mr', 'g', 'pol', 'dst', 'g1',
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+         'p1', 'pk1', 'full_readback', 0, 'vp1', 'accepted',
+         'hawk', 1, ?, ?
+       )""",
+    (hex4, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms, now_ms),
+)
+try:
+    vfs_db.execute(
+        "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-distinct', 'ds-diff-key', 'ds-diff-key', 1, 'Must block on V1 dataset_id key', 'op', ?)",
+        (now_ms,),
+    )
+except sqlite3.IntegrityError as exc:
+    assert "in-flight" in str(exc).lower(), exc
+else:
+    raise AssertionError("R4-M7: expected in-flight V1 plan on ds-diff-key to block sunset of arch-v2-distinct")
+
+# R5-H1: Prove an UNMAPPED NULL-dataset_id backup_set CANNOT be hijacked as v1_publication_key
+# by archive_vfs_sunset_authority_guard, whereas an audited dataset_legacy_identity_aliases
+# mapping is accepted and fences later V1 writes!
+auth_check_db = sqlite3.connect(":memory:")
+auth_check_db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for m in migrations:
+    auth_check_db.executescript(m.read_text())
+auth_check_db.execute("PRAGMA foreign_keys = OFF;")
+auth_keep = {"archive_vfs_sunset_authority_guard"} | post_0111_keyring_objects
+for (tname,) in auth_check_db.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+    if tname not in auth_keep:
+        auth_check_db.execute(f"DROP TRIGGER IF EXISTS {tname}")
+auth_check_db.execute(
+    "INSERT INTO dataset_retention_owners (dataset_id, retention_owner, hold_id, cutover_lease_owner, opted_in_at_ms, audit_reason) VALUES ('ds-leg-bound', 'v2_quorum_controller', 'hold-leg-1', 'cutover:lease-leg-1', ?, 'R5-H1 authority check fixture')",
+    (now_ms,),
+)
+auth_check_db.execute(
+    "INSERT INTO dataset_active_policies (dataset_id, archive_id, physical_root_slug, active_activation_seq, active_policy_content_digest_hex, active_hard_policy_digest_hex, active_allowed_envelope_digest_hex, updated_at_ms) VALUES ('ds-leg-bound', 'arch-v2-legacy-bound', 'arch-v2-legacy-bound', 1, ?, ?, ?, ?)",
+    (hex1, hex2, hex3, now_ms),
+)
+auth_check_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-unrelated-null-ds', 'mr-unr', 'z/unr', 's-unr', 'g-unr', ?, ?, 'publishing', ?, NULL, 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+try:
+    auth_check_db.execute(
+        "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-legacy-bound', 'ds-leg-bound', 'bs-unrelated-null-ds', 1, 'Attempt to fence unrelated NULL-ds backup set', 'op', ?)",
+        (now_ms,),
+    )
+except sqlite3.IntegrityError as exc:
+    assert "v1 publication" in str(exc).lower() or "authority" in str(exc).lower() or "bound" in str(exc).lower(), exc
+else:
+    raise AssertionError("R5-H1: unmapped NULL-dataset_id backup_set must NOT be accepted as v1_publication_key")
+# F1: A NULL-dataset legacy backup_set sharing its backup_set_id with a V2 dataset_id
+# MUST NOT be accepted via the bare dataset_id shortcut without a reservation or audited alias!
+auth_check_db.execute(
+    "INSERT INTO backup_sets VALUES ('ds-leg-bound', 'mr-coll', 'z/coll', 's-coll', 'g-coll', ?, ?, 'publishing', ?, NULL, 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+try:
+    auth_check_db.execute(
+        "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-legacy-bound', 'ds-leg-bound', 'ds-leg-bound', 1, 'Must not sunset colliding unbound NULL-ds legacy key', 'op', ?)",
+        (now_ms,),
+    )
+except sqlite3.IntegrityError as exc:
+    assert "v1 publication" in str(exc).lower() or "authority" in str(exc).lower() or "bound" in str(exc).lower(), exc
+else:
+    raise AssertionError("F1: colliding NULL-dataset backup_set sharing dataset_id must be rejected without reservation/alias")
+
+auth_check_db.execute(
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-leg-bound', 'bs-legacy-only-key', 'bs-legacy-only-key', 'appr_r5_h1', 'cardea:human:operator-example', 'Audited mapping of legacy V1 publication key', ?)",
+    (now_ms,),
+)
+auth_check_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-legacy-bound', 'ds-leg-bound', 'bs-legacy-only-key', 1, 'Sunset bound via audited legacy alias', 'op', ?)",
+    (now_ms,),
+)
+auth_check_db.close()
+
+# F1 downstream fence check: even after V2 dataset ds-v2-coll sunsets its own archive,
+# an unrelated NULL-dataset backup_set whose backup_set_id == 'ds-v2-coll' (with NO
+# reservation or audited alias) MUST NOT be fenced by backup_replica_plans_block_sunset_archive!
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('ds-v2-coll', 'mr-c1', 'z/c1', 's-c1', 'g-c1', ?, ?, 'publishing', ?, NULL, 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-coll', 'ds-v2-coll', 'arch-v2-coll', 1, 'Sunset own V2 archive only', 'op', ?)",
+    (now_ms,),
+)
+vfs_db.execute(
+    """INSERT INTO backup_replica_plans (
+         backup_replica_plan_id, contract_digest_hex, backup_set_id,
+         materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+         backup_destination_id, destination_generation,
+         destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+         destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+         source_membership_root_hex, layout_registry_root_hex,
+         logical_index_root_hex, logical_manifest_root_hex,
+         physical_plan_digest_hex, physical_policy_digest_hex,
+         content_manifest_root_hex, member_count, total_logical_bytes,
+         content_object_count, total_stored_bytes,
+         physical_planner_revision, packer_revision,
+         content_verification_level, restore_drill_required,
+         verification_policy_revision, state,
+         prepared_by_executor_id, prepared_by_executor_generation,
+         prepared_at_ms, accepted_at_ms
+       ) VALUES (
+         'plan-unbound-null-ds-coll', ?, 'ds-v2-coll', 'mr', 'g', 'pol', 'dst', 'g1',
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+         'p1', 'pk1', 'full_readback', 0, 'vp1', 'prepared',
+         'hawk', 1, ?, NULL
+       )""",
+    ("7" * 64, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms),
+)
+
+# F4 upgrade reconciliation proof: a legacy open pool with a pre-existing positive
+# billed_overage_microusd observation MUST be frozen when Migration 0114 applies!
+upg_db = sqlite3.connect(":memory:")
+upg_db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for m in migrations:
+    if m.name.startswith("0114_"):
+        upg_db.execute(
+            """INSERT INTO lightsail_allowance_pools (
+                 allowance_pool_id, aws_account_id, aws_region, bundle_id,
+                 billing_month, included_transfer_bytes, safety_reserve_bytes,
+                 state, model_revision, created_at_ms, updated_at_ms
+               ) VALUES (
+                 'pool-legacy-overage', '123456789012', 'ap-northeast-1', 'nano_3_0',
+                 '2026-11', 1000000, 10000, 'open', 'v1', ?, ?
+               )""",
+            (now_ms, now_ms),
+        )
+        upg_db.execute(
+            """INSERT INTO lightsail_network_observations (
+                 observation_id, allowance_pool_id, source_kind,
+                 coverage_start_ms, coverage_end_ms, observed_at_ms,
+                 complete, network_out_bytes, billed_overage_microusd,
+                 payload_digest_hex, producer_executor_id, producer_revision
+               ) VALUES (
+                 'obs-legacy-overage', 'pool-legacy-overage', 'billing',
+                 1, 100, 200, 1, 50, 250, ?, NULL, 'rev-1'
+               )""",
+            (hex1,),
+        )
+    upg_db.executescript(m.read_text())
+upg_state = upg_db.execute(
+    "SELECT state FROM lightsail_allowance_pools WHERE allowance_pool_id = 'pool-legacy-overage'"
+).fetchone()[0]
+assert upg_state == "frozen", f"F4: expected Migration 0114 to freeze legacy overage pool, got {upg_state}"
+upg_db.close()
+
+# J2, K1, K4 & K5 in-place upgrade proof across BOTH Migration 0114 variants
+# (base c3c23d57 without obs.overstated_withholding_bytes AND intermediate
+# 35f28037 with obs.overstated_withholding_bytes): Migration 0115 MUST succeed
+# on both, preserve positive pool-level withholding into Class C metadata,
+# accept a 128-character model_revision, and enforce Class C immutability!
+m0115_idx = next(
+    (i for i, m in enumerate(migrations) if m.name.startswith("0115_")),
+    None,
+)
+assert m0115_idx is not None, "Migration 0115 missing"
+for variant_name, add_intermediate_col in (
+    ("c3c23d57-base-0114", False),
+    ("35f28037-intermediate-0114", True),
+):
+    upg115_db = sqlite3.connect(":memory:")
+    upg115_db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+    for m in migrations:
+        if m.name.startswith("0115_"):
+            if add_intermediate_col:
+                upg115_db.execute(
+                    "ALTER TABLE lightsail_network_observations ADD COLUMN overstated_withholding_bytes INTEGER CHECK (overstated_withholding_bytes IS NULL OR overstated_withholding_bytes >= 0)"
+                )
+            upg115_db.execute(
+                """INSERT INTO lightsail_allowance_pools (
+                     allowance_pool_id, aws_account_id, aws_region, bundle_id,
+                     billing_month, included_transfer_bytes, safety_reserve_bytes,
+                     overstated_withholding_bytes, state, model_revision, created_at_ms, updated_at_ms
+                   ) VALUES
+                     ('pool-0114-pos', '123456789012', 'ap-northeast-1', 'nano_3_0',
+                      '2026-11', 1000000, 10000, 60000, 'open', 'v1', ?, ?),
+                     ('pool-0114-zero', '123456789012', 'ap-northeast-1', 'micro_3_0',
+                      '2026-11', 1000000, 10000, 0, 'open', 'v1', ?, ?)""",
+                (now_ms, now_ms, now_ms, now_ms),
+            )
+            upg115_db.execute(
+                """INSERT INTO lightsail_network_observations (
+                     observation_id, allowance_pool_id, source_kind,
+                     coverage_start_ms, coverage_end_ms, observed_at_ms,
+                     complete, network_out_bytes, billed_overage_microusd,
+                     payload_digest_hex, producer_executor_id, producer_revision
+                   ) VALUES
+                     ('obs-0114-pos', 'pool-0114-pos', 'cloudwatch', 1, 100, 200, 1, 50, 0, ?, NULL, 'rev-1'),
+                     ('obs-0114-zero', 'pool-0114-zero', 'cloudwatch', 1, 100, 200, 1, 50, 0, ?, NULL, 'rev-1')""",
+                (hex1, hex1),
+            )
+        upg115_db.executescript(m.read_text())
+    pos_row = upg115_db.execute(
+        "SELECT overstated_withholding_bytes, model_revision, model_generation FROM lightsail_network_observation_metadata WHERE observation_id = 'obs-0114-pos'"
+    ).fetchone()
+    zero_row = upg115_db.execute(
+        "SELECT overstated_withholding_bytes, model_revision, model_generation FROM lightsail_network_observation_metadata WHERE observation_id = 'obs-0114-zero'"
+    ).fetchone()
+    assert pos_row == (60000, None, None), f"K1 ({variant_name}): expected backfilled metadata (60000, None, None), got {pos_row}"
+    assert zero_row is None, f"K1 ({variant_name}): expected uninitialized zero-withholding obs to have no metadata row, got {zero_row}"
+    # K4: 128-character model_revision MUST be accepted in lightsail_network_observation_metadata!
+    rev_128 = "r" * 128
+    upg115_db.execute(
+        """INSERT INTO lightsail_network_observations (
+             observation_id, allowance_pool_id, source_kind,
+             coverage_start_ms, coverage_end_ms, observed_at_ms,
+             complete, network_out_bytes, billed_overage_microusd,
+             payload_digest_hex, producer_executor_id, producer_revision
+           ) VALUES ('obs-128', 'pool-0114-zero', 'cloudwatch', 1, 200, 300, 1, 60, 0, ?, NULL, 'rev-1')""",
+        (hex1,),
+    )
+    upg115_db.execute(
+        "INSERT INTO lightsail_network_observation_metadata VALUES ('obs-128', 'pool-0114-zero', 0, ?, 1, ?)",
+        (rev_128, hex2),
+    )
+    assert upg115_db.execute(
+        "SELECT length(model_revision), model_generation FROM lightsail_network_observation_metadata WHERE observation_id = 'obs-128'"
+    ).fetchone() == (128, 1), f"K4 ({variant_name}): 128-char model_revision failed"
+    # L7: lightsail_network_observation_metadata MUST be WITHOUT ROWID, reject
+    # INSERT OR REPLACE even with recursive_triggers = OFF, reject UPDATE/DELETE,
+    # and enforce lowercase 64-hex on contributor_model_digest_hex.
+    meta_ddl = upg115_db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'lightsail_network_observation_metadata'"
+    ).fetchone()[0]
+    assert "WITHOUT ROWID" in meta_ddl.upper(), f"L7 ({variant_name}): metadata table must be WITHOUT ROWID: {meta_ddl}"
+    for recursive in ("OFF", "ON"):
+        upg115_db.execute(f"PRAGMA recursive_triggers = {recursive}")
+        for label, sql, params in (
+            (
+                "INSERT OR REPLACE migrated row",
+                "INSERT OR REPLACE INTO lightsail_network_observation_metadata VALUES ('obs-0114-pos', 'pool-0114-pos', 0, 'v1', 1, ?)",
+                (hex2,),
+            ),
+            (
+                "UPDATE migrated row",
+                "UPDATE lightsail_network_observation_metadata SET overstated_withholding_bytes = 0, model_revision = 'v1', model_generation = 1 WHERE observation_id = 'obs-0114-pos'",
+                (),
+            ),
+            (
+                "DELETE migrated row",
+                "DELETE FROM lightsail_network_observation_metadata WHERE observation_id = 'obs-0114-pos'",
+                (),
+            ),
+        ):
+            failed = False
+            try:
+                upg115_db.execute(sql, params)
+            except sqlite3.IntegrityError:
+                failed = True
+            assert failed, f"L7 ({variant_name}, recursive_triggers={recursive}): {label} must abort"
+    assert upg115_db.execute(
+        "SELECT overstated_withholding_bytes, model_revision, model_generation FROM lightsail_network_observation_metadata WHERE observation_id = 'obs-0114-pos'"
+    ).fetchone() == (60000, None, None), f"L7 ({variant_name}): migrated row was mutated"
+    for bad_idx, (bad_label, bad_digest) in enumerate((
+        ("non-hex g*64", "g" * 64),
+        ("uppercase hex A*64", "A" * 64),
+        ("embedded NUL trailing bytes", hex2 + "\x00trailing"),
+        ("raw BLOB digest", hex2.encode("ascii")),
+    )):
+        bad_obs_id = f"obs-bad-{bad_idx}"
+        upg115_db.execute(
+            """INSERT INTO lightsail_network_observations (
+                 observation_id, allowance_pool_id, source_kind,
+                 coverage_start_ms, coverage_end_ms, observed_at_ms,
+                 complete, network_out_bytes, billed_overage_microusd,
+                 payload_digest_hex, producer_executor_id, producer_revision
+               ) VALUES (?, 'pool-0114-zero', 'cloudwatch', 1, 200, 300, 1, 60, 0, ?, NULL, 'rev-1')""",
+            (bad_obs_id, hex1),
+        )
+        failed = False
+        try:
+            upg115_db.execute(
+                "INSERT INTO lightsail_network_observation_metadata VALUES (?, 'pool-0114-zero', 0, 'v1', 1, ?)",
+                (bad_obs_id, bad_digest),
+            )
+        except sqlite3.IntegrityError:
+            failed = True
+        assert failed, f"L7 ({variant_name}): {bad_label} contributor_model_digest_hex must abort"
+    upg115_db.close()
+
+# Also prove a NULL-dataset_id backup_set bound via audited legacy alias / v1_publication_key fences later V1 writes!
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-legacy-only-key', 'mr-leg', 'z/leg', 's-leg', 'g-leg', ?, ?, 'publishing', ?, NULL, 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO dataset_legacy_identity_aliases VALUES ('ds-leg-bound', 'bs-legacy-only-key', 'bs-legacy-only-key', 'appr_r5_h1', 'cardea:human:operator-example', 'Audited mapping of legacy V1 publication key', ?)",
+    (now_ms,),
+)
+vfs_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-v2-legacy-bound', 'ds-leg-bound', 'bs-legacy-only-key', 1, 'Sunset bound to legacy backup_set_id key', 'op', ?)",
+    (now_ms,),
+)
+try:
+    vfs_db.execute(
+        """INSERT INTO backup_replica_plans (
+             backup_replica_plan_id, contract_digest_hex, backup_set_id,
+             materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+             backup_destination_id, destination_generation,
+             destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+             destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+             source_membership_root_hex, layout_registry_root_hex,
+             logical_index_root_hex, logical_manifest_root_hex,
+             physical_plan_digest_hex, physical_policy_digest_hex,
+             content_manifest_root_hex, member_count, total_logical_bytes,
+             content_object_count, total_stored_bytes,
+             physical_planner_revision, packer_revision,
+             content_verification_level, restore_drill_required,
+             verification_policy_revision, state,
+             prepared_by_executor_id, prepared_by_executor_generation,
+             prepared_at_ms, accepted_at_ms
+           ) VALUES (
+             'plan-after-legacy-key-sunset', ?, 'bs-legacy-only-key', 'mr', 'g', 'pol', 'dst', 'g1',
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+             'p1', 'pk1', 'full_readback', 0, 'vp1', 'prepared',
+             'hawk', 1, ?, NULL
+           )""",
+        (hex5, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms),
+    )
+except sqlite3.IntegrityError as exc:
+    assert "fenced" in str(exc).lower(), exc
+else:
+    raise AssertionError("R4-M7: expected V1 plan on bound v1_publication_key to be fenced")
+
+# Seed sunset record directly for arch-sunset (no in-flight plan).
+vfs_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-sunset', 'ds-sunset', 'arch-sunset', 1, 'Sunset this archive only', 'op', ?)",
+    (now_ms,),
+)
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-sunset', 'mr-1', 'z/s', 's1', 'g1', ?, ?, 'publishing', ?, 'ds-sunset', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-v1-live', 'mr-2', 'z/l', 's2', 'g2', ?, ?, 'publishing', ?, 'arch-v1-live', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+# H1: New V1 backup_replica_plans MUST abort once archive_vfs_sunset is recorded!
+try:
+    vfs_db.execute(
+        """INSERT INTO backup_replica_plans (
+             backup_replica_plan_id, contract_digest_hex, backup_set_id,
+             materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+             backup_destination_id, destination_generation,
+             destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+             destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+             source_membership_root_hex, layout_registry_root_hex,
+             logical_index_root_hex, logical_manifest_root_hex,
+             physical_plan_digest_hex, physical_policy_digest_hex,
+             content_manifest_root_hex, member_count, total_logical_bytes,
+             content_object_count, total_stored_bytes,
+             physical_planner_revision, packer_revision,
+             content_verification_level, restore_drill_required,
+             verification_policy_revision, state,
+             prepared_by_executor_id, prepared_by_executor_generation,
+             prepared_at_ms, accepted_at_ms
+           ) VALUES (
+             'plan-after-sunset', ?, 'bs-sunset', 'mr', 'g', 'pol', 'dst', 'g1',
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+             'p1', 'pk1', 'full_readback', 0, 'vp1', 'accepted',
+             'hawk', 1, ?, ?
+           )""",
+        ("8" * 64, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms, now_ms),
+    )
+except sqlite3.IntegrityError as exc:
+    assert "sunset" in str(exc).lower(), exc
+else:
+    raise AssertionError("Expected backup_replica_plans_block_sunset_archive abort")
+
+# Seed a historical finalized plan for 'arch-sunset-2' BEFORE sunsetting it,
+# then sunset it, then prove all 3 VFS tables abort for it while non-sunset
+# 'arch-v1-live' continues writing cleanly.
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-sunset-2', 'mr-3', 'z/s2', 's3', 'g3', ?, ?, 'publishing', ?, 'ds-sunset-2', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+for plan_id, bs_id, task_id in [
+    ("plan-sunset", "bs-sunset-2", "task-sunset"),
+    ("plan-v1-live", "bs-v1-live", "task-v1-live"),
+]:
+    vfs_db.execute(
+        """INSERT INTO backup_replica_plans (
+             backup_replica_plan_id, contract_digest_hex, backup_set_id,
+             materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+             backup_destination_id, destination_generation,
+             destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+             destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+             source_membership_root_hex, layout_registry_root_hex,
+             logical_index_root_hex, logical_manifest_root_hex,
+             physical_plan_digest_hex, physical_policy_digest_hex,
+             content_manifest_root_hex, member_count, total_logical_bytes,
+             content_object_count, total_stored_bytes,
+             physical_planner_revision, packer_revision,
+             content_verification_level, restore_drill_required,
+             verification_policy_revision, state,
+             prepared_by_executor_id, prepared_by_executor_generation,
+             prepared_at_ms, accepted_at_ms
+           ) VALUES (
+             ?, ?, ?, 'mr', 'g', 'pol', 'dst', 'g1',
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+             'p1', 'pk1', 'full_readback', 0, 'vp1', 'accepted',
+             'hawk', 1, ?, ?
+           )""",
+        (
+            plan_id,
+            hex1 if plan_id == "plan-sunset" else hex2,
+            bs_id,
+            hex1, hex2, hex3, hex4, hex5, hex6,
+            hex1, hex2, hex3, hex4, hex5,
+            now_ms, now_ms,
+        ),
+    )
+    vfs_db.execute(
+        "INSERT INTO backup_replica_publish_tasks VALUES (?, ?, ?)",
+        (task_id, plan_id, now_ms),
+    )
+# Mark plan-sunset's task as terminal 'failed' (so no VFS write is in flight
+# and sunset is allowed), then sunset arch-sunset-2 and verify any subsequent
+# VFS write attempt for task-sunset aborts while non-sunset arch-v1-live succeeds!
+vfs_db.execute(
+    """INSERT INTO tasks (
+         task_id, task_kind, task_schema, source, dataset, source_region,
+         observation_id, member_set_root_hex, member_count, source_bytes,
+         destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+         not_before_ms, deadline_ms, state, idempotency_key, created_by,
+         audit_reason, created_at_ms, updated_at_ms
+       ) VALUES (
+         'task-sunset', 'hawk.backup.publish', 1, 'src', 'arch-sunset-2', 'home',
+         'obs', ?, 1, 100, 200, 400, 60000, ?, ?, 'failed', 'idem-vfs-sunset',
+         'op', 'Terminal failed task before sunset', ?, ?
+       )""",
+    (hex1, now_ms, future_ms, now_ms, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-sunset-2', 'ds-sunset-2', 'arch-sunset-2', 1, 'Sunset after terminal publish', 'op', ?)",
+    (now_ms,),
+)
+
+# R2-M3(a): An EXPIRED unleased V1 hawk.backup.publish task MUST NOT block archive_vfs_sunset!
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-exp-v1', 'mr-exp', 'z/exp', 's-exp', 'g-exp', ?, ?, 'publishing', ?, 'ds-exp-v1', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    """INSERT INTO backup_replica_plans (
+         backup_replica_plan_id, contract_digest_hex, backup_set_id,
+         materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+         backup_destination_id, destination_generation,
+         destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+         destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+         source_membership_root_hex, layout_registry_root_hex,
+         logical_index_root_hex, logical_manifest_root_hex,
+         physical_plan_digest_hex, physical_policy_digest_hex,
+         content_manifest_root_hex, member_count, total_logical_bytes,
+         content_object_count, total_stored_bytes,
+         physical_planner_revision, packer_revision,
+         content_verification_level, restore_drill_required,
+         verification_policy_revision, state,
+         prepared_by_executor_id, prepared_by_executor_generation,
+         prepared_at_ms, accepted_at_ms
+       ) VALUES (
+         'plan-exp-v1', ?, 'bs-exp-v1', 'mr', 'g', 'pol', 'dst', 'g1',
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+         'p1', 'pk1', 'full_readback', 0, 'vp1', 'accepted',
+         'hawk', 1, ?, ?
+       )""",
+    (hex5, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO backup_replica_publish_tasks VALUES ('task-exp-v1', 'plan-exp-v1', ?)",
+    (now_ms,),
+)
+vfs_db.execute(
+    """INSERT INTO tasks (
+         task_id, task_kind, task_schema, source, dataset, source_region,
+         observation_id, member_set_root_hex, member_count, source_bytes,
+         destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+         not_before_ms, deadline_ms, state, idempotency_key, created_by,
+         audit_reason, created_at_ms, updated_at_ms
+       ) VALUES (
+         'task-exp-v1', 'hawk.backup.publish', 1, 'src', 'arch-exp-v1', 'home',
+         'obs', ?, 1, 100, 200, 400, 60000, ?, ?, 'pending', 'idem-exp-v1',
+         'op', 'Expired unleased V1 task', ?, ?
+       )""",
+    (hex1, now_ms - 120_000, now_ms - 60_000, now_ms - 120_000, now_ms - 120_000),
+)
+vfs_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-exp-v1', 'ds-exp-v1', 'arch-exp-v1', 1, 'Sunset allowed over expired unleased V1 task', 'op', ?)",
+    (now_ms,),
+)
+
+# R2-M3(b): A historical pre-0094 finalized publication (backup_publish_finalizations +
+# tasks.state = 'verified' + zero staged VFS evidence pages) MUST NOT block sunset!
+vfs_db.execute(
+    "INSERT INTO backup_sets VALUES ('bs-hist-v1', 'mr-hist', 'z/hist', 's-hist', 'g-hist', ?, ?, 'publishing', ?, 'ds-hist-v1', 'task_materialization')",
+    (hex1, hex2, now_ms),
+)
+vfs_db.execute(
+    """INSERT INTO backup_replica_plans (
+         backup_replica_plan_id, contract_digest_hex, backup_set_id,
+         materialization_receipt_id, zfs_snapshot_guid, backup_policy_id,
+         backup_destination_id, destination_generation,
+         destination_account_identity_digest_hex, destination_root_identity_digest_hex,
+         destination_capability_digest_hex, accepted_member_manifest_digest_hex,
+         source_membership_root_hex, layout_registry_root_hex,
+         logical_index_root_hex, logical_manifest_root_hex,
+         physical_plan_digest_hex, physical_policy_digest_hex,
+         content_manifest_root_hex, member_count, total_logical_bytes,
+         content_object_count, total_stored_bytes,
+         physical_planner_revision, packer_revision,
+         content_verification_level, restore_drill_required,
+         verification_policy_revision, state,
+         prepared_by_executor_id, prepared_by_executor_generation,
+         prepared_at_ms, accepted_at_ms
+       ) VALUES (
+         'plan-hist-v1', ?, 'bs-hist-v1', 'mr', 'g', 'pol', 'dst', 'g1',
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 100, 1, 100,
+         'p1', 'pk1', 'full_readback', 0, 'vp1', 'accepted',
+         'hawk', 1, ?, ?
+       )""",
+    (hex6, hex1, hex2, hex3, hex4, hex5, hex6, hex1, hex2, hex3, hex4, hex5, now_ms, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO backup_replica_publish_tasks VALUES ('task-hist-v1', 'plan-hist-v1', ?)",
+    (now_ms,),
+)
+vfs_db.execute(
+    """INSERT INTO tasks (
+         task_id, task_kind, task_schema, source, dataset, source_region,
+         observation_id, member_set_root_hex, member_count, source_bytes,
+         destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+         not_before_ms, deadline_ms, state, idempotency_key, created_by,
+         audit_reason, created_at_ms, updated_at_ms
+       ) VALUES (
+         'task-hist-v1', 'hawk.backup.publish', 1, 'src', 'arch-hist-v1', 'home',
+         'obs', ?, 1, 100, 200, 400, 60000, ?, ?, 'verified', 'idem-hist-v1',
+         'op', 'Historical pre-0094 finalized publication', ?, ?
+       )""",
+    (hex1, now_ms - 120_000, future_ms, now_ms - 120_000, now_ms - 120_000),
+)
+vfs_db.execute(
+    """INSERT INTO backup_publish_finalizations VALUES (
+         'task-hist-v1', 1, 'plan-hist-v1', 'hawk', 1, ?, ?, ?, ?, ?, ?, 1, 1, ?, 1, ?
+       )""",
+    (hex6, hex1, hex2, hex3, hex4, hex5, hex6, now_ms - 60_000),
+)
+vfs_db.execute(
+    "INSERT INTO archive_vfs_sunset VALUES ('arch-hist-v1', 'ds-hist-v1', 'arch-hist-v1', 1, 'Sunset allowed over pre-0094 finalized publication', 'op', ?)",
+    (now_ms,),
+)
+
+# Sunset archive MUST abort on all 3 VFS tables!
+for label, sql, params in [
+    (
+        "sunset_blocks_evidence_page",
+        "INSERT INTO backup_publish_vfs_evidence_pages VALUES ('task-sunset', 1, 0, 'hawk', 1, ?, ?, ?, 1, ?, 128, ?, ?)",
+        (hex1, hex2, hex3, hex4, hex5, now_ms),
+    ),
+    (
+        "sunset_blocks_artifact",
+        "INSERT INTO backup_publish_vfs_artifacts VALUES ('task-sunset', 1, 0, 'archive_root', ?, NULL, NULL, NULL, 2, '{}')",
+        (hex3,),
+    ),
+    (
+        "sunset_blocks_finalization",
+        "INSERT INTO backup_vfs_finalizations VALUES ('task-sunset', 1, 'plan-sunset', ?, ?, ?, ?, ?, ?, 1, 1, 1, 1, 100, ?)",
+        (hex3, hex2, hex4, hex5, hex6, hex1, now_ms),
+    ),
+]:
+    try:
+        vfs_db.execute(sql, params)
+    except sqlite3.IntegrityError as exc:
+        assert "sunset" in str(exc).lower(), exc
+    else:
+        raise AssertionError(f"Expected sunset trigger abort for {label}")
+
+# Non-sunset V1 archive MUST succeed on all 3 VFS tables (0094/0095 preserved)!
+vfs_db.execute(
+    "INSERT INTO backup_publish_vfs_evidence_pages VALUES ('task-v1-live', 1, 0, 'hawk', 1, ?, ?, ?, 1, ?, 128, ?, ?)",
+    (hex1, hex2, hex3, hex4, hex5, now_ms),
+)
+vfs_db.execute(
+    "INSERT INTO backup_publish_vfs_artifacts VALUES ('task-v1-live', 1, 0, 'archive_root', ?, NULL, NULL, NULL, 2, '{}')",
+    (hex3,),
+)
+vfs_db.execute(
+    "INSERT INTO backup_vfs_finalizations VALUES ('task-v1-live', 1, 'plan-v1-live', ?, ?, ?, ?, ?, ?, 1, 1, 1, 1, 100, ?)",
+    (hex3, hex2, hex4, hex5, hex6, hex1, now_ms),
+)
+
+# M7: L1 safety rollup aligned 5m/15m window & overlap trigger checks.
+db.execute(
+    """INSERT INTO v2_l1_safety_rollups (
+         rollup_id, executor_id, executor_generation, window_start_ms, window_end_ms,
+         running_release_id, config_rev, r2_class_a, r2_class_b, r2_gb_hours_milli,
+         do_wall_ms, quota_utilization_bps, goodput_kib_s, p99_chunk_ms,
+         retry_amplification_bps, http_429_count, risk_control_trip_count,
+         local_log_dropped_bytes, pressure_level, payload_sha256_hex,
+         received_at_ms, expires_at_ms
+       ) VALUES (
+         'l1r_contract_01', 'worker-v2', 1, 300000, 600000,
+         'rel-1', 'cfg-1', 10, 20, 30, 40, 500, 100, 50, 10, 1, 0, 0, 'normal', ?, ?, ?
+       )""",
+    (hex1, now_ms, future_ms),
+)
+expect_abort(
+    "l1_rollup_unaligned_window",
+    """INSERT INTO v2_l1_safety_rollups (
+         rollup_id, executor_id, executor_generation, window_start_ms, window_end_ms,
+         running_release_id, config_rev, r2_class_a, r2_class_b, r2_gb_hours_milli,
+         do_wall_ms, quota_utilization_bps, goodput_kib_s, p99_chunk_ms,
+         retry_amplification_bps, http_429_count, risk_control_trip_count,
+         local_log_dropped_bytes, pressure_level, payload_sha256_hex,
+         received_at_ms, expires_at_ms
+       ) VALUES (
+         'l1r_contract_bad', 'worker-v2', 1, 100000, 400000,
+         'rel-1', 'cfg-1', 10, 20, 30, 40, 500, 100, 50, 10, 1, 0, 0, 'normal', ?, ?, ?
+       )""",
+    (hex2, now_ms, future_ms),
+)
+expect_abort(
+    "l1_rollup_overlapping_15m_window",
+    """INSERT INTO v2_l1_safety_rollups (
+         rollup_id, executor_id, executor_generation, window_start_ms, window_end_ms,
+         running_release_id, config_rev, r2_class_a, r2_class_b, r2_gb_hours_milli,
+         do_wall_ms, quota_utilization_bps, goodput_kib_s, p99_chunk_ms,
+         retry_amplification_bps, http_429_count, risk_control_trip_count,
+         local_log_dropped_bytes, pressure_level, payload_sha256_hex,
+         received_at_ms, expires_at_ms
+       ) VALUES (
+         'l1r_contract_ovl', 'worker-v2', 1, 0, 900000,
+         'rel-1', 'cfg-1', 10, 20, 30, 40, 500, 100, 50, 10, 1, 0, 0, 'normal', ?, ?, ?
+       )""",
+    (hex3, now_ms, future_ms),
+)
+
+# Verify control_retention_policies & cursors registered for ALL 0114 Class B tables.
+for rk in (
+    "clio_delivery_claims",
+    "clio_episode_budgets",
+    "v2_l1_safety_rollups",
+    "v2_copy_active_references",
+    "control_alerts",
+    "cleanup_runs",
+    "task_events",
+    "artifact_copy_leases",
+):
+    pol = db.execute(
+        "SELECT disposition, enabled FROM control_retention_policies WHERE record_kind = ?",
+        (rk,),
+    ).fetchone()
+    assert pol == ("delete", 0), f"Unexpected retention policy for {rk}: {pol}"
+    cur = db.execute(
+        "SELECT record_kind FROM control_cleanup_cursors WHERE record_kind = ?",
+        (rk,),
+    ).fetchone()
+    assert cur == (rk,), f"Missing cleanup cursor for {rk}"
+
+# R2-1: task_attempts_monotonic_max_granted_lease_expiry preserves the highest
+# granted lease expiry when lease_expires_at_ms is shortened and rejects lowering it.
+db.execute(
+    "UPDATE task_attempts SET lease_expires_at_ms = ? WHERE task_id = ? AND attempt = 1",
+    (now_ms + 1000, repair_task_id),
+)
+row_r2_1 = db.execute(
+    "SELECT lease_expires_at_ms, max_granted_lease_expires_at_ms FROM task_attempts WHERE task_id = ? AND attempt = 1",
+    (repair_task_id,),
+).fetchone()
+assert row_r2_1[0] == now_ms + 1000 and row_r2_1[1] >= future_ms, (
+    f"R2-1: shortening lease_expires_at_ms must keep max_granted_lease_expires_at_ms monotonic: {row_r2_1}"
+)
+expect_abort(
+    "r2_1_lower_max_granted_lease_expiry",
+    "UPDATE task_attempts SET max_granted_lease_expires_at_ms = ? WHERE task_id = ? AND attempt = 1",
+    (now_ms + 1000, repair_task_id),
+)
+
+# R2-6: Verify the exact Rust backup_replica_admission / backup_replica_publish
+# ownership predicate does NOT match the unrelated colliding NULL-dataset row
+# 'ds-v2-coll' while matching sunset-owned 'bs-sunset' in vfs_db.
+r2_6_sql = """SELECT COUNT(*)
+                FROM backup_sets bs
+                JOIN archive_vfs_sunset s
+                  ON bs.dataset_id = s.dataset_id
+                  OR (
+                      bs.dataset_id IS NULL
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM dataset_identity_reservations r
+                               WHERE r.reservation_kind = 'dataset_archive'
+                                 AND r.scope_id = '*'
+                                 AND r.dataset_id = s.dataset_id
+                                 AND r.identity_value = bs.backup_set_id
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM dataset_legacy_identity_aliases a
+                               WHERE a.dataset_id = s.dataset_id
+                                 AND a.legacy_archive_id = bs.backup_set_id
+                          )
+                      )
+                  )
+               WHERE bs.backup_set_id = ?"""
+assert vfs_db.execute(r2_6_sql, ("ds-v2-coll",)).fetchone()[0] == 0, (
+    "R2-6: unrelated NULL-dataset backup_set_id colliding with dataset_id must not match sunset"
+)
+assert vfs_db.execute(r2_6_sql, ("bs-sunset",)).fetchone()[0] == 1, (
+    "R2-6: dataset-bound sunset backup_set must match sunset predicate"
+)
+
+# R2-13: Upgrade-path simulation (0001..0113 -> seed pre-upgrade under-budgeted
+# hawk.backup.canary tasks -> apply 0114 -> verify under-budgeted tasks are
+# retired to cancelled while adequately budgeted tasks remain pending).
+up_db = sqlite3.connect(":memory:")
+up_db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for mig in migrations[:m0114_idx]:
+    up_db.executescript(mig.read_text())
+up_db.execute("PRAGMA foreign_keys = OFF;")
+for bs_id, t_id, ver_lvl, net_limit in [
+    ("bs_up_full_1x", "tsk_up_full_1x", "full_readback", 10000),
+    ("bs_up_det_1x", "tsk_up_det_1x", "deterministic_ranges", 15000),
+    ("bs_up_full_2x", "tsk_up_full_2x", "full_readback", 20000),
+]:
+    up_db.execute(
+        """INSERT INTO tasks (
+             task_id, task_kind, task_schema, source, dataset, source_region,
+             observation_id, member_set_root_hex, member_count, source_bytes,
+             destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+             not_before_ms, deadline_ms, state, idempotency_key, created_by,
+             audit_reason, created_at_ms, updated_at_ms
+           ) VALUES (
+             ?, 'hawk.backup.canary', 1, ?, 'dest_up_1', 'us-east-1',
+             'obs_up_1', ?, 0, 10000, 10000, ?, 60000,
+             ?, ?, 'pending', ?, 'test', 'r2-13 upgrade test', ?, ?
+           )""",
+        (t_id, bs_id, hex1, net_limit, now_ms, future_ms, f"idem-{t_id}", now_ms, now_ms),
+    )
+    up_db.execute(
+        """INSERT INTO backup_canary_tasks (
+             task_id, backup_set_id, backup_policy_id, backup_destination_id,
+             destination_generation, logical_index_root_hex, replica_plan_root_hex,
+             physical_plan_root_hex, location_root_hex, adapter_kind, adapter_version,
+             verification_level, expected_content_objects, expected_bytes, created_at_ms
+           ) VALUES (
+             ?, ?, 'pol_up_1', 'dest_up_1', 'gen-1', ?, ?, ?, ?,
+             'aliyun-drive-open', '1', ?, 3, 10000, ?
+           )""",
+        (t_id, bs_id, hex1, hex2, hex3, hex1, ver_lvl, now_ms),
+    )
+up_db.executescript(migrations[m0114_idx].read_text())
+up_states = dict(
+    up_db.execute(
+        "SELECT task_id, state FROM tasks WHERE task_id IN ('tsk_up_full_1x', 'tsk_up_det_1x', 'tsk_up_full_2x')"
+    ).fetchall()
+)
+assert up_states == {
+    "tsk_up_full_1x": "cancelled",
+    "tsk_up_det_1x": "cancelled",
+    "tsk_up_full_2x": "pending",
+}, f"R2-13 upgrade retirement mismatch: {up_states}"
+up_db.close()
+
+print(
+    f"check-d1-lifecycle-contract: ALL {len(v2_tables)} V2 tables "
+    f"(Class A={len(CLASS_A_V2_TABLES)}, Class B={len(CLASS_B_V2_TABLES)}, "
+    f"Class C={len(CLASS_C_V2_TABLES)}), zero post-0111 keyring DDL, "
+    "zero TEMP B-TREE Class B pruners, zero MIN/MAX V2 triggers, "
+    "D1 EXPR_DEPTH<=100, and Migration 0114 invariants verified cleanly"
+)
+PY

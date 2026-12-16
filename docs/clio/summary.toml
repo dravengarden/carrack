@@ -1,0 +1,23 @@
+version = 1
+group_by = ["kind", "outcome", "reason", "disposition"]
+max_groups = 128
+select = "outcome != 'started'"
+
+[fields]
+disposition = { attr = "attributes.disposition", type = "string" }
+work = { attr = "attributes.work_outcome", type = "string" }
+kind = { attr = "msg", type = "string" }
+outcome = { attr = "attributes.outcome", type = "string" }
+reason = { attr = "attributes.code", type = "string" }
+latency = { attr = "attributes.elapsed_ms", type = "int" }
+volume = { attr = "attributes.bytes", type = "int" }
+attempts = { attr = "attributes.submit_attempts", type = "int" }
+
+[reduce]
+work_failures = { op = "count_if", expr = "work == 'failed'" }
+runs = { op = "count" }
+bytes_total = { op = "sum", expr = "volume" }
+retries = { op = "count_if", expr = "attempts > 1" }
+timed = { op = "count_if", expr = "latency >= 0" }
+max_ms = { op = "max", expr = "latency" }
+latency_ms = { op = "histogram", expr = "latency", bounds = [-1, 100, 1000, 10000, 60000, 300000] }

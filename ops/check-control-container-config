@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temporary="$(mktemp -d)"
+trap 'rm -rf -- "$temporary"' EXIT
+base_config="$temporary/base.jsonc"
+container_config="$temporary/container.jsonc"
+account_id=0123456789abcdef0123456789abcdef
+
+jq -n --arg account "$account_id" --arg root "$repo_root" '{
+  account_id: $account,
+  build: {command: ("cd " + $root + " && pnpm web:build && cd " + $root + "/apps/control-worker && worker-build --release")},
+  vars: {CARRACK_ENVIRONMENT: "parity"},
+  observability: {logs: {enabled: true, invocation_logs: false, head_sampling_rate: 1}},
+  analytics_engine_datasets: [{binding: "CONTROL_ANALYTICS", dataset: "carrack_control_operations"}]
+}' >"$base_config"
+
+CARRACK_CONTROL_CALLBACK_ORIGIN=https://carrack-control.example.com \
+CARRACK_R2_ENDPOINT="https://${account_id}.r2.cloudflarestorage.com" \
+CARRACK_CATALOG_ENAM_INSTANCE_TYPE=standard-1 \
+  "$repo_root/ops/prepare-control-container-config" \
+  "$base_config" "$container_config" >/dev/null
+
+[[ $(stat -c '%a' "$container_config") == 600 ]] || {
+  echo "generated Container config is not mode 0600" >&2
+  exit 1
+}
+
+jq -e \
+  --arg repo_root "$repo_root" \
+  --arg worker_root "$repo_root/apps/control-worker" \
+  --arg account_id "$account_id" \
+  '
+    .main == ($worker_root + "/src/runtime.mjs") and
+    .build.command ==
+      ("cd " + $repo_root + " && just container-smoke && just catalog-transfer-container-smoke && cd " + $repo_root +
+       " && pnpm web:build && cd " + $worker_root +
+       " && worker-build --release") and
+    .dev.enable_containers == false and
+    .observability == {
+      enabled: true,
+      logs: {
+        enabled: true,
+        invocation_logs: false,
+        head_sampling_rate: 1
+      }
+    } and
+    .analytics_engine_datasets == [{
+      binding: "CONTROL_ANALYTICS",
+      dataset: "carrack_control_operations"
+    }] and
+    .r2_buckets == [{
+      binding: "CATALOG_R2_APAC",
+      bucket_name: "carrack-example-staging-apac"
+    }, {
+      binding: "CATALOG_R2_ENAM",
+      bucket_name: "carrack-example-staging-enam"
+    }] and
+    .containers == [{
+      class_name: "CatalogScanApacContainer",
+      image: ($repo_root + "/Dockerfile.catalog-scan"),
+      instance_type: "lite",
+      max_instances: 8,
+      constraints: {regions: ["APAC"]}
+    }, {
+      class_name: "CatalogScanEnamContainer",
+      image: ($repo_root + "/Dockerfile.catalog-scan"),
+      instance_type: "standard-1",
+      max_instances: 8,
+      constraints: {regions: ["ENAM"]}
+    }, {
+      class_name: "CatalogTransferPlanApacContainer",
+      image: ($repo_root + "/Dockerfile.catalog-transfer-plan"),
+      instance_type: "lite",
+      max_instances: 4,
+      constraints: {regions: ["APAC"]}
+    }, {
+      class_name: "CatalogTransferPlanEnamContainer",
+      image: ($repo_root + "/Dockerfile.catalog-transfer-plan"),
+      instance_type: "lite",
+      max_instances: 4,
+      constraints: {regions: ["ENAM"]}
+    }] and
+    .durable_objects.bindings == [
+      {
+        name: "CATALOG_SCAN_CONTAINER_APAC",
+        class_name: "CatalogScanApacContainer"
+      },
+      {
+        name: "CATALOG_SCAN_CONTAINER_ENAM",
+        class_name: "CatalogScanEnamContainer"
+      },
+      {
+        name: "CATALOG_TRANSFER_PLAN_CONTAINER_APAC",
+        class_name: "CatalogTransferPlanApacContainer"
+      },
+      {
+        name: "CATALOG_TRANSFER_PLAN_CONTAINER_ENAM",
+        class_name: "CatalogTransferPlanEnamContainer"
+      },
+      {
+        name: "AGENT_SOCKET",
+        class_name: "AgentSocket"
+      }
+    ] and
+    .migrations == [{
+      tag: "catalog-scan-container-v1",
+      new_sqlite_classes: [
+        "CatalogScanApacContainer",
+        "CatalogScanEnamContainer"
+      ]
+    }, {
+      tag: "agent-socket-v1",
+      new_sqlite_classes: ["AgentSocket"]
+    }, {
+      tag: "catalog-transfer-plan-container-v1",
+      new_sqlite_classes: [
+        "CatalogTransferPlanApacContainer",
+        "CatalogTransferPlanEnamContainer"
+      ]
+    }] and
+    .vars.CARRACK_CONTAINER_LAUNCH_ENABLED == "false" and
+    .vars.CARRACK_CATALOG_TRANSFER_PLANNING_ENABLED == "false" and
+    .vars.CARRACK_CONTROL_CALLBACK_ORIGIN ==
+      "https://carrack-control.example.com" and
+    .vars.CARRACK_R2_ACCOUNT_ID == $account_id and
+    .vars.CARRACK_R2_ENDPOINT ==
+      ("https://" + $account_id + ".r2.cloudflarestorage.com") and
+    .vars.CARRACK_R2_REGION == "auto" and
+    (tostring | contains("AWS_SECRET_ACCESS_KEY") | not) and
+    (tostring | contains("CARRACK_SOURCE_SECRET_ACCESS_KEY") | not)
+  ' "$container_config" >/dev/null || {
+  echo "generated Container config violates the closed deployment contract" >&2
+  exit 1
+}
+
+rg -q 'this\.ctx\.container\.exec' "$repo_root/apps/control-worker/src/catalog-container.mjs" || {
+  echo "Container dispatch does not start the finite runner through exec" >&2
+  exit 1
+}
+rg -q 'entrypoint = \["/usr/local/bin/carrack-container-idle"\]' \
+  "$repo_root/apps/control-worker/src/catalog-container.mjs" || {
+  echo "Container dispatch does not pin the scratch idle process" >&2
+  exit 1
+}
+rg -q 'sleepAfter = "2h"' "$repo_root/apps/control-worker/src/catalog-container.mjs" || {
+  echo "Container activity timeout cannot cover the bounded catalog runtime" >&2
+  exit 1
+}
+rg -q 'enableInternet = false' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container does not deny public internet egress" >&2
+  exit 1
+}
+rg -Fq 'CatalogTransferPlanApacContainer.outboundHandlers = {' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container lacks its Worker-owned control proxy" >&2
+  exit 1
+}
+rg -q 'planningControl: forwardPlanningControlRequest' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container lacks its Worker-owned control proxy" >&2
+  exit 1
+}
+rg -Fq 'new URL(env.CARRACK_CONTROL_CALLBACK_ORIGIN)' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container does not bind egress to the callback host" >&2
+  exit 1
+}
+rg -Fq 'await this.start({ enableInternet: false });' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container does not start with public internet denied" >&2
+  exit 1
+}
+rg -Fq 'await this.setAllowedHosts(["192.0.2.1"]);' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container does not allow only its unroutable sentinel" >&2
+  exit 1
+}
+rg -Fq 'await this.setOutboundByHost("192.0.2.1", "planningControl");' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs" || {
+  echo "Catalog planning Container does not intercept its exact sentinel" >&2
+  exit 1
+}
+if rg -Fq 'start({ enableInternet: true })' \
+  "$repo_root/apps/control-worker/src/catalog-transfer-plan-container.mjs"; then
+  echo "Catalog planning Container re-enables public internet at startup" >&2
+  exit 1
+fi
+rg -Fq 'export { ContainerProxy }' "$repo_root/apps/control-worker/src/runtime.mjs" || {
+  echo "Container outbound interception proxy is not exported" >&2
+  exit 1
+}
+jq -e '
+  .dependencies["@cloudflare/containers"] as $version |
+  ($version | split(".") | map(tonumber)) as $parts |
+  ($parts[0] > 0) or
+  ($parts[0] == 0 and $parts[1] > 3) or
+  ($parts[0] == 0 and $parts[1] == 3 and $parts[2] >= 7)
+' "$repo_root/apps/control-worker/package.json" >/dev/null || {
+  echo "Cloudflare Containers dependency predates the deployed lifecycle contract" >&2
+  exit 1
+}
+rg -q 'await submitResult\(envelope, result\)' \
+  "$repo_root/apps/control-worker/src/catalog-container.mjs" || {
+  echo "Container lifecycle adapter does not submit the finite runner result" >&2
+  exit 1
+}
+if ! rg -q '\(\) => this\.ctx\.storage\.delete\(ACCEPTED_DISPATCH_KEY\)' \
+  "$repo_root/apps/control-worker/src/catalog-container.mjs" ||
+  ! rg -q '\(\) => this\.destroy\(\)' \
+    "$repo_root/apps/control-worker/src/catalog-container.mjs"; then
+  echo "Finite Container dispatch does not clear its marker and destroy its instance after callback" >&2
+  exit 1
+fi
+if rg -q -- '"--callback-url"' "$repo_root/apps/control-worker/src/catalog-container.mjs"; then
+  echo "Container runner still owns callback transport" >&2
+  exit 1
+fi
+if rg -q 'envVars: \{' "$repo_root/apps/control-worker/src/catalog-container.mjs"; then
+  echo "Container dispatch leaks task credentials into the idle process environment" >&2
+  exit 1
+fi
+
+if CARRACK_CONTROL_CALLBACK_ORIGIN=https://carrack-control.example.com \
+  CARRACK_R2_ENDPOINT="https://${account_id}.r2.cloudflarestorage.com" \
+  "$repo_root/ops/prepare-control-container-config" \
+  "$base_config" "$container_config" >/dev/null 2>&1; then
+  echo "Container config generator overwrote an existing file" >&2
+  exit 1
+fi
+
+wrong_account_config="$temporary/wrong-account.jsonc"
+if CARRACK_CONTROL_CALLBACK_ORIGIN=https://carrack-control.example.com \
+  CARRACK_R2_ENDPOINT=https://ffffffffffffffffffffffffffffffff.r2.cloudflarestorage.com \
+  "$repo_root/ops/prepare-control-container-config" \
+  "$base_config" "$wrong_account_config" >/dev/null 2>&1; then
+  echo "Container config generator accepted a foreign R2 account" >&2
+  exit 1
+fi
+
+missing_sender_config="$temporary/missing-sender.jsonc"
+if CARRACK_CONTROL_CALLBACK_ORIGIN=https://carrack-control.example.com \
+  CARRACK_R2_ENDPOINT="https://${account_id}.r2.cloudflarestorage.com" \
+  CARRACK_ALERT_EMAIL_TO=ops@example.com \
+  "$repo_root/ops/prepare-control-container-config" \
+  "$base_config" "$missing_sender_config" >/dev/null 2>&1; then
+  echo "Container config generator accepted CARRACK_ALERT_EMAIL_TO without CARRACK_ALERT_EMAIL_FROM" >&2
+  exit 1
+fi
+
+email_config="$temporary/email-container.jsonc"
+CARRACK_CONTROL_CALLBACK_ORIGIN=https://carrack-control.example.com \
+CARRACK_R2_ENDPOINT="https://${account_id}.r2.cloudflarestorage.com" \
+CARRACK_ALERT_EMAIL_TO=ops@example.com \
+CARRACK_ALERT_EMAIL_FROM='Carrack <alerts@example.com>' \
+  "$repo_root/ops/prepare-control-container-config" \
+  "$base_config" "$email_config" >/dev/null
+jq -e '
+  .send_email == [{name: "CARRACK_ALERT_EMAIL"}] and
+  .vars.CARRACK_ALERT_EMAIL_TO == "ops@example.com" and
+  .vars.CARRACK_ALERT_EMAIL_FROM == "Carrack <alerts@example.com>"
+' "$email_config" >/dev/null || {
+  echo "Container config generator did not emit alert email sender and recipient" >&2
+  exit 1
+}

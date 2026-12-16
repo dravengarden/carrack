@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://carrack.invalid/schemas/hyperliquid-quality-evidence-v1.schema.json",
+  "title": "Carrack Hyperliquid quality evidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "generation_id", "observations"],
+  "properties": {
+    "schema": { "const": "carrack-hyperliquid-quality-evidence/v1" },
+    "generation_id": { "$ref": "#/$defs/portableId" },
+    "observations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/observation" }
+    }
+  },
+  "$defs": {
+    "portableId": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_./-]+$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relative_path", "sha256", "schema_id", "row_count", "invalid_row_count", "duplicate_primary_key_count", "observed_event_start", "observed_event_end"],
+      "properties": {
+        "relative_path": { "type": "string", "minLength": 1 },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "schema_id": { "$ref": "#/$defs/portableId" },
+        "row_count": { "$ref": "#/$defs/u64" },
+        "invalid_row_count": { "$ref": "#/$defs/u64" },
+        "duplicate_primary_key_count": { "$ref": "#/$defs/u64" },
+        "observed_event_start": { "type": "string", "format": "date-time", "pattern": "Z$" },
+        "observed_event_end": { "type": "string", "format": "date-time", "pattern": "Z$" }
+      }
+    }
+  }
+}

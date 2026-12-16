@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+worker_root="$repo_root/apps/control-worker"
+base_config="${1:?base Wrangler config is required}"
+output="${2:?output Wrangler config is required}"
+
+: "${CARRACK_CONTROL_CALLBACK_ORIGIN:?CARRACK_CONTROL_CALLBACK_ORIGIN is required}"
+: "${CARRACK_R2_ENDPOINT:?CARRACK_R2_ENDPOINT is required}"
+: "${CARRACK_R2_REGION:=auto}"
+: "${CARRACK_CATALOG_ENAM_INSTANCE_TYPE:=lite}"
+: "${CARRACK_ALERT_EMAIL_TO:=}"
+: "${CARRACK_ALERT_EMAIL_FROM:=}"
+
+[[ -f $base_config ]] || {
+  echo "base Wrangler config is not a regular file: $base_config" >&2
+  exit 1
+}
+[[ $CARRACK_CONTROL_CALLBACK_ORIGIN =~ ^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || {
+  echo "invalid Carrack callback origin" >&2
+  exit 1
+}
+[[ $CARRACK_R2_ENDPOINT =~ ^https://[0-9a-f]{32}\.r2\.cloudflarestorage\.com$ ]] || {
+  echo "invalid R2 account endpoint" >&2
+  exit 1
+}
+[[ $CARRACK_R2_REGION =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || {
+  echo "invalid R2 signing region" >&2
+  exit 1
+}
+[[ $CARRACK_CATALOG_ENAM_INSTANCE_TYPE =~ ^(lite|basic|standard-[1-4])$ ]] || {
+  echo "invalid ENAM catalog Container instance type" >&2
+  exit 1
+}
+[[ -z $CARRACK_ALERT_EMAIL_TO || $CARRACK_ALERT_EMAIL_TO =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ ]] || {
+  echo "invalid Carrack alert email recipient" >&2
+  exit 1
+}
+if [[ -n $CARRACK_ALERT_EMAIL_TO && -z $CARRACK_ALERT_EMAIL_FROM ]]; then
+  echo "CARRACK_ALERT_EMAIL_FROM is required when CARRACK_ALERT_EMAIL_TO is set" >&2
+  exit 1
+fi
+email_addr_regex='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}'
+email_name_regex='[^]<>@,;:\"()[:cntrl:][]+'
+email_sender_regex="^(${email_addr_regex}|${email_name_regex}[[:space:]]+<${email_addr_regex}>)$"
+[[ -z $CARRACK_ALERT_EMAIL_FROM || $CARRACK_ALERT_EMAIL_FROM =~ $email_sender_regex ]] || {
+  echo "invalid Carrack alert email sender" >&2
+  exit 1
+}
+[[ ! -e $output ]] || {
+  echo "refusing to overwrite Container Wrangler config: $output" >&2
+  exit 1
+}
+
+account_id="$(jq -er '.account_id | select(type == "string")' "$base_config")"
+endpoint_account_id="${CARRACK_R2_ENDPOINT#https://}"
+endpoint_account_id="${endpoint_account_id%%.*}"
+[[ $account_id == "$endpoint_account_id" ]] || {
+  echo "R2 endpoint does not belong to the Wrangler account" >&2
+  exit 1
+}
+
+umask 077
+mkdir -p -- "$(dirname -- "$output")"
+temporary="$output.next"
+trap 'rm -f -- "$temporary"' EXIT
+
+jq \
+  --arg repo_root "$repo_root" \
+  --arg worker_root "$worker_root" \
+  --arg callback_origin "$CARRACK_CONTROL_CALLBACK_ORIGIN" \
+  --arg r2_account_id "$account_id" \
+  --arg r2_endpoint "$CARRACK_R2_ENDPOINT" \
+  --arg r2_region "$CARRACK_R2_REGION" \
+  --arg enam_instance_type "$CARRACK_CATALOG_ENAM_INSTANCE_TYPE" \
+  --arg alert_email_to "$CARRACK_ALERT_EMAIL_TO" \
+  --arg alert_email_from "$CARRACK_ALERT_EMAIL_FROM" \
+  '
+    if has("containers") or has("durable_objects") or has("migrations") or
+       has("r2_buckets") or
+       (.vars | has("CARRACK_CONTAINER_LAUNCH_ENABLED")) or
+       (.vars | has("CARRACK_CATALOG_TRANSFER_PLANNING_ENABLED")) then
+      error("base config already owns Container lifecycle fields")
+    else
+      .main = ($worker_root + "/src/runtime.mjs") |
+      .build.command =
+        ("cd " + $repo_root + " && just container-smoke && just catalog-transfer-container-smoke && " + .build.command) |
+      .dev = ((.dev // {}) + {enable_containers: false}) |
+      .observability = ((.observability // {}) + {enabled: true}) |
+      .send_email = (if $alert_email_to == "" then [] else [{name: "CARRACK_ALERT_EMAIL"}] end) |
+      .r2_buckets = [{
+        binding: "CATALOG_R2_APAC",
+        bucket_name: "carrack-example-staging-apac"
+      }, {
+        binding: "CATALOG_R2_ENAM",
+        bucket_name: "carrack-example-staging-enam"
+      }] |
+      .containers = [{
+        class_name: "CatalogScanApacContainer",
+        image: ($repo_root + "/Dockerfile.catalog-scan"),
+        instance_type: "lite",
+        max_instances: 8,
+        constraints: {regions: ["APAC"]}
+      }, {
+        class_name: "CatalogScanEnamContainer",
+        image: ($repo_root + "/Dockerfile.catalog-scan"),
+        instance_type: $enam_instance_type,
+        max_instances: 8,
+        constraints: {regions: ["ENAM"]}
+      }, {
+        class_name: "CatalogTransferPlanApacContainer",
+        image: ($repo_root + "/Dockerfile.catalog-transfer-plan"),
+        instance_type: "lite",
+        max_instances: 4,
+        constraints: {regions: ["APAC"]}
+      }, {
+        class_name: "CatalogTransferPlanEnamContainer",
+        image: ($repo_root + "/Dockerfile.catalog-transfer-plan"),
+        instance_type: "lite",
+        max_instances: 4,
+        constraints: {regions: ["ENAM"]}
+      }] |
+      .durable_objects = {
+        bindings: [{
+          name: "CATALOG_SCAN_CONTAINER_APAC",
+          class_name: "CatalogScanApacContainer"
+        }, {
+          name: "CATALOG_SCAN_CONTAINER_ENAM",
+          class_name: "CatalogScanEnamContainer"
+        }, {
+          name: "CATALOG_TRANSFER_PLAN_CONTAINER_APAC",
+          class_name: "CatalogTransferPlanApacContainer"
+        }, {
+          name: "CATALOG_TRANSFER_PLAN_CONTAINER_ENAM",
+          class_name: "CatalogTransferPlanEnamContainer"
+        }, {
+          name: "AGENT_SOCKET",
+          class_name: "AgentSocket"
+        }]
+      } |
+      .migrations = [{
+        tag: "catalog-scan-container-v1",
+        new_sqlite_classes: [
+          "CatalogScanApacContainer",
+          "CatalogScanEnamContainer"
+        ]
+      }, {
+        tag: "agent-socket-v1",
+        new_sqlite_classes: ["AgentSocket"]
+      }, {
+        tag: "catalog-transfer-plan-container-v1",
+        new_sqlite_classes: [
+          "CatalogTransferPlanApacContainer",
+          "CatalogTransferPlanEnamContainer"
+        ]
+      }] |
+      .vars += {
+        CARRACK_CONTAINER_LAUNCH_ENABLED: "false",
+        CARRACK_CATALOG_TRANSFER_PLANNING_ENABLED: "false",
+        CARRACK_CONTROL_CALLBACK_ORIGIN: $callback_origin,
+        CARRACK_R2_ACCOUNT_ID: $r2_account_id,
+        CARRACK_R2_ENDPOINT: $r2_endpoint,
+        CARRACK_R2_REGION: $r2_region
+      } |
+      if $alert_email_to == "" then . else
+        .vars.CARRACK_ALERT_EMAIL_TO = $alert_email_to
+      end |
+      if $alert_email_from == "" then . else
+        .vars.CARRACK_ALERT_EMAIL_FROM = $alert_email_from
+      end
+    end
+  ' "$base_config" >"$temporary"
+
+mv -- "$temporary" "$output"
+chmod 0600 -- "$output"
+trap - EXIT
+printf '%s\n' "$output"

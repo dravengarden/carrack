@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Launch only one explicitly approved clean-machine drill phase.
+# Never called by ordinary M3 tests; production drills belong to M6.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'USAGE'
+Usage (on Falcon after the separate milestone approval):
+  v2-drill-unit fetch ID CARRACK AGE_IDENTITY AUTHORITY_AGE AUTHORITY_SHA256 ONLINE_RESTORE_CREDENTIAL [--transfer-profile NAME] [--transfer-config PATH]
+  v2-drill-unit offline-api ID CARRACK AGE_IDENTITY AUTHORITY_AGE AUTHORITY_SHA256 KEYRING_AGE KEYRING_SHA256 CUSTODY_EVIDENCE CUSTODY_SHA256 FETCH_PROVENANCE_SHA256 DRIVER_REVISION AUDIT_REASON
+  v2-drill-unit offline-local ID CARRACK AGE_IDENTITY AUTHORITY_AGE AUTHORITY_SHA256 KEYRING_AGE KEYRING_SHA256 CUSTODY_EVIDENCE CUSTODY_SHA256 OBJECT_DIR DRIVER_REVISION AUDIT_REASON
+
+All inputs must be named dedicated read-only drill copies, not original data.
+An API offline unit binds ONLY the prior fetch unit's immutable bundle, using
+the same ID and its independently captured provenance digest. It cannot take
+an arbitrary ciphertext directory or a caller-supplied online grant label.
+The local offline unit accepts distinct MacBook Air custody copies and no
+online grant. Credentials are loaded by systemd, never passed as argv values.
+USAGE
+    exit 2
+}
+
+[[ $# -ge 7 ]] || usage
+mode=$1 id=$2
+[[ $id =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || usage
+binary=$3 identity=$4 authority=$5 authority_sha=$6
+[[ $authority_sha =~ ^[a-f0-9]{64}$ ]] || usage
+valid_path() {
+    [[ $1 == /* && $1 != *:* && $1 != *[[:space:]]* && -e $1 ]]
+}
+for path in "$binary" "$identity" "$authority"; do
+    valid_path "$path" || usage
+done
+[[ -f $binary && -x $binary && -f $identity && -f $authority ]] || usage
+age_program=${AGE_BIN:-$(command -v age || true)}
+if [[ -z $age_program ]] || ! valid_path "$age_program" || [[ ! -f $age_program || ! -x $age_program ]]; then
+    echo "v2-drill-unit: missing executable 'age' on PATH (set AGE_BIN or include age in PATH)" >&2
+    exit 2
+fi
+env_program=$(command -v env)
+valid_path "$env_program" || usage
+unit="carrack-drill-$id-$mode"
+target=/run/carrack-drill
+# The enclosing manager never receives bearer values. Only the exact age
+# identity and (in the fetch phase) proof-bound online consent are loaded
+# into read-only per-unit credentials.
+args=(
+    --unit="$unit" --wait --pipe --collect
+    --property=DynamicUser=yes
+    --property=MountAPIVFS=yes
+    --property=PrivateDevices=yes
+    --property=BindLogSockets=no
+    --property=PrivateIPC=yes
+    --property="TemporaryFileSystem=/dev/shm:ro /dev/hugepages:ro /dev/mqueue:ro /dev/pts:ro"
+    --property=ProtectProc=invisible
+    --property=ProcSubset=pid
+    --property=ProtectHome=tmpfs
+    --property=ProtectSystem=strict
+    --property=PrivateTmp=disconnected
+    --property=NoNewPrivileges=yes
+    --property=CapabilityBoundingSet=
+    --property=AmbientCapabilities=
+    --property=ProtectKernelTunables=yes
+    --property=ProtectKernelModules=yes
+    --property=ProtectControlGroups=yes
+    --property=RestrictNamespaces=yes
+    --property=RestrictSUIDSGID=yes
+    --property=LockPersonality=yes
+    --property=NotifyAccess=none
+    --property=UMask=0077
+    --property="StateDirectory=$unit"
+    --property=StateDirectoryMode=0700
+    --property="RuntimeDirectory=$unit"
+    --property=RuntimeDirectoryMode=0700
+    --property="LoadCredential=drill-age-identity:$identity"
+)
+# /nix/store is the read-only runtime/dependency tree. No other host
+# filesystem or ambient control socket is part of the private root.
+bind_paths="/nix/store $binary:$target/carrack $age_program:$target/age $env_program:$target/env $authority:$target/authority.age"
+
+case "$mode" in
+    fetch)
+        [[ $# -ge 7 ]] || usage
+        credential=$7
+        valid_path "$credential" && [[ -f $credential ]] || usage
+        shift 7
+        transfer_profile=""
+        transfer_config=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --transfer-profile)
+                    [[ $# -ge 2 && -z $transfer_profile ]] || usage
+                    transfer_profile=$2
+                    [[ $transfer_profile =~ ^[a-z0-9_-]{1,64}$ ]] || usage
+                    shift 2
+                    ;;
+                --transfer-config)
+                    [[ $# -ge 2 && -z $transfer_config ]] || usage
+                    transfer_config=$2
+                    valid_path "$transfer_config" && [[ -f $transfer_config && ! -L $transfer_config ]] || usage
+                    shift 2
+                    ;;
+                *) usage ;;
+            esac
+        done
+        args+=(--property="LoadCredential=google-online-restore-credential:$credential"
+            --property=PrivateNetwork=no
+            --property="RestrictAddressFamilies=AF_INET AF_INET6")
+        for resolver in /etc/resolv.conf /etc/hosts /etc/nsswitch.conf; do
+            [[ -f $resolver ]] && bind_paths+=" $resolver"
+        done
+        command=("$target/carrack" v2-drill fetch
+            --age-program "$target/age" --authority-age "$target/authority.age"
+            --authority-sha256 "$authority_sha")
+        if [[ -n $transfer_profile ]]; then
+            command+=(--transfer-profile "$transfer_profile")
+        fi
+        if [[ -n $transfer_config ]]; then
+            bind_paths+=" $transfer_config:$target/transfer-config.jsonc"
+            command+=(--transfer-config "$target/transfer-config.jsonc")
+        fi
+        ;;
+    offline-api|offline-local)
+        [[ $# == 13 ]] || usage
+        keyring=$7 keyring_sha=$8 custody=$9 custody_sha=${10}
+        source=${11} revision=${12} reason=${13}
+        valid_path "$keyring" || usage
+        valid_path "$custody" || usage
+        [[ -f $keyring && -f $custody && $keyring_sha =~ ^[a-f0-9]{64}$ && $custody_sha =~ ^[a-f0-9]{64}$ ]] || usage
+        args+=(--property=PrivateNetwork=yes
+            --property=RestrictAddressFamilies=AF_UNIX)
+        bind_paths+=" $keyring:$target/keyring.age $custody:$target/custody-evidence.json"
+        if [[ $mode == offline-api ]]; then
+            [[ $source =~ ^[a-f0-9]{64}$ ]] || usage
+            # Derive the source from the prior fetch unit's exact identity,
+            # never accept an arbitrary local directory for this receipt kind.
+            fetch_bundle="/var/lib/private/carrack-drill-$id-fetch/fetch"
+            sudo test -d "$fetch_bundle" || usage
+            bind_paths+=" $fetch_bundle:$target/fetch"
+            objects="$target/fetch/objects"
+            kind=api-clean-restore
+            extra=(--fetch-provenance-sha256 "$source")
+        else
+            valid_path "$source" && [[ -d $source ]] || usage
+            source=$(realpath -e -- "$source")
+            valid_path "$source" || usage
+            # The local drill is a fresh renamed copy, not the online
+            # fetch unit's original immutable handoff directory.
+            [[ $source != /var/lib/private/carrack-drill-*-fetch/fetch* &&
+               $source != /var/lib/carrack-drill-*-fetch/fetch* ]] || usage
+            bind_paths+=" $source:$target/objects"
+            objects="$target/objects"
+            kind=local-dir-restore
+            extra=()
+        fi
+        command=("$target/carrack" v2-drill offline
+            --age-program "$target/age" --authority-age "$target/authority.age"
+            --authority-sha256 "$authority_sha"
+            --keyring-age "$target/keyring.age" --keyring-sha256 "$keyring_sha"
+            --custody-evidence "$target/custody-evidence.json" --custody-evidence-sha256 "$custody_sha"
+            --ciphertext-dir "$objects" --kind "$kind"
+            --driver-revision "$revision" --audit-reason "$reason" "${extra[@]}")
+        ;;
+    *) usage ;;
+esac
+
+# Build an empty, temporary root on host tmpfs, not a read-only view of the
+# real host root. systemd adds the exact named mounts above, its private
+# API filesystems, credentials and the dedicated state/runtime directories.
+root=$(sudo mktemp -d /run/carrack-drill-root.XXXXXX)
+[[ $root == /run/carrack-drill-root.* && -n $root ]] || exit 2
+cleanup() {
+    # This is only the generated empty mountpoint tree. Bind mounts live
+    # in the transient unit's namespace, never on the host root.
+    sudo rm -rf --one-file-system -- "$root"
+}
+trap cleanup EXIT
+sudo chmod 0755 "$root"
+# Even manager-wide environment bindings must never reach Carrack or age.
+# The only variables survive as public, exact unit directory identities
+# and the minimal bound runtime path. stdin is disconnected.
+sudo systemd-run "${args[@]}" --property="RootDirectory=$root" \
+    --property="BindReadOnlyPaths=$bind_paths" "$target/env" -i \
+    "STATE_DIRECTORY=/var/lib/$unit" "RUNTIME_DIRECTORY=/run/$unit" \
+    "CREDENTIALS_DIRECTORY=/run/credentials/$unit.service" "PATH=$target" \
+    "${command[@]}" </dev/null

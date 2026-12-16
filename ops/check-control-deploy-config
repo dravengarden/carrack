@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config="${1:?Wrangler deployment config is required}"
+[[ -r $config ]] || {
+  echo "Wrangler deployment config is not readable: $config" >&2
+  exit 1
+}
+
+jq -e '
+  (.vars.CARRACK_ALERT_EMAIL_TO) as $alert_to |
+  .name == "carrack-control" and
+  .account_id == .vars.CARRACK_R2_ACCOUNT_ID and
+  (.d1_databases[0].database_id | test("^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")) and
+  (.triggers.crons | sort) == ["* * * * *", "*/5 * * * *"] and
+  .d1_databases[0].database_name == "carrack-control" and
+  .vars.CARRACK_ENVIRONMENT == "production" and
+  (.vars.CARRACK_ALERT_EMAIL_FROM | type == "string" and length > 0) and
+  (.vars.CARRACK_R2_ACCOUNT_ID | test("^[a-f0-9]{32}$")) and
+  .vars.CARRACK_R2_ENDPOINT ==
+    ("https://" + .vars.CARRACK_R2_ACCOUNT_ID + ".r2.cloudflarestorage.com") and
+  ([.r2_buckets[].binding] | sort) == [
+    "CATALOG_R2_APAC", "CATALOG_R2_ENAM", "LEGACY_SUI_MAINNET_CHECKPOINTS",
+    "SEGMENT_STREAM_R2_APAC", "V2_CIPHERTEXT_R2", "V2_STAGING_R2"
+  ] and
+  (all(.r2_buckets[]; keys == ["binding", "bucket_name"])) and
+  ([.r2_buckets[].bucket_name] |
+    all(test("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")) and (unique | length == 6)) and
+  (INDEX(.r2_buckets[]; .binding) as $buckets |
+    (.vars | with_entries(select(.key |
+      startswith("CARRACK_V2_STAGING_R2_") or startswith("CARRACK_V2_CIPHERTEXT_R2_")
+    ))) == {
+      CARRACK_V2_STAGING_R2_BUCKET_NAME: $buckets.V2_STAGING_R2.bucket_name,
+      CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME: $buckets.V2_CIPHERTEXT_R2.bucket_name,
+      CARRACK_V2_STAGING_R2_POOL_ID: "apac-tokyo",
+      CARRACK_V2_STAGING_R2_APAC_TOKYO_BUCKET: $buckets.V2_STAGING_R2.bucket_name
+    }) and
+  ([.durable_objects.bindings[].name] | sort) == [
+    "AGENT_SOCKET", "BROWSER_STATE_STREAM", "CATALOG_SCAN_CONTAINER_APAC", "CATALOG_SCAN_CONTAINER_ENAM",
+    "CATALOG_TRANSFER_PLAN_CONTAINER_APAC", "CATALOG_TRANSFER_PLAN_CONTAINER_ENAM"
+  ] and
+  ([.containers[].class_name] | sort) == [
+    "CatalogScanApacContainer", "CatalogScanEnamContainer",
+    "CatalogTransferPlanApacContainer", "CatalogTransferPlanEnamContainer"
+  ] and
+  .observability.logs == {
+    enabled: true,
+    invocation_logs: false,
+    head_sampling_rate: 1
+  } and
+  .analytics_engine_datasets == [{
+    binding: "CONTROL_ANALYTICS",
+    dataset: "carrack_control_operations"
+  }] and
+  .send_email == [{
+    name: "CARRACK_ALERT_EMAIL",
+    destination_address: $alert_to
+  }] and
+  .assets.directory != null and
+  (tostring | contains("replace-with") | not)
+' "$config" >/dev/null || {
+  echo "Wrangler deployment config violates the production runtime contract" >&2
+  exit 1
+}
+
+echo "Carrack production deployment config accepted"

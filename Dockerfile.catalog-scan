@@ -1,0 +1,9 @@
+FROM scratch
+COPY --chmod=0755 build/container/catalog-scan/carrack-catalog-run /usr/local/bin/
+COPY --chmod=0755 build/container/catalog-scan/carrack-container-idle /usr/local/bin/
+COPY --chmod=0444 build/container/catalog-scan/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chown=10001:10001 build/container/catalog-scan/state/ /var/lib/carrack/
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENV HOME=/var/lib/carrack
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/carrack-container-idle"]

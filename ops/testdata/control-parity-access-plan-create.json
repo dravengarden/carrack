@@ -1,0 +1,38 @@
+{
+  "resource_changes": [
+    {
+      "address": "cloudflare_zero_trust_access_policy.viewer",
+      "type": "cloudflare_zero_trust_access_policy",
+      "name": "viewer",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "account_id": "0123456789abcdef0123456789abcdef",
+          "name": "carrack-control-rust-parity-viewers",
+          "decision": "allow",
+          "include": [{"email": ["operator@example.com"]}]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "cloudflare_zero_trust_access_application.control",
+      "type": "cloudflare_zero_trust_access_application",
+      "name": "control",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "account_id": "0123456789abcdef0123456789abcdef",
+          "name": "Carrack Control Rust Parity",
+          "domain": "carrack-control-rust-parity.example.com",
+          "type": "self_hosted",
+          "app_launcher_visible": false,
+          "auto_redirect_to_identity": false
+        },
+        "after_unknown": {}
+      }
+    }
+  ]
+}

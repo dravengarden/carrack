@@ -1,0 +1,14 @@
+{
+  "intent_kind": "executor.register_hawk",
+  "intent_schema": 1,
+  "payload": {
+    "executor_id": "hawk-backup",
+    "name": "hawk-backup",
+    "source_region": "cn-east-home",
+    "failure_domain": "hawk-home",
+    "capabilities_digest_hex": "REPLACE_WITH_64_LOWER_HEX",
+    "agent_release_sha256_hex": "REPLACE_WITH_64_LOWER_HEX",
+    "work_kinds": ["hawk.backup.publish"]
+  },
+  "audit_reason": "Register an isolated Hawk Aliyun backup publisher without changing the materializer identity"
+}

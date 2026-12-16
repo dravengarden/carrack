@@ -1,0 +1,31 @@
+{
+  "schema": "carrack-transfer-driver/v1",
+  "driver_kind": "tianyi-cloud-drive-open",
+  "driver_version": "candidate/v1",
+  "protocol_family": "tianyi-cloud-drive-open-api",
+  "capability_generation": "unproven/v1",
+  "activation": "requires_canary",
+  "payload_route": "direct_no_ambient_proxy",
+  "capabilities": {
+    "stat": "unknown",
+    "list": "unknown",
+    "read": "unknown",
+    "exact_range_read": "unknown",
+    "write": "unknown",
+    "conditional_create": "unknown",
+    "delete": "unknown",
+    "multipart_write": "unknown",
+    "resumable_multipart": "unknown",
+    "authoritative_part_listing": "unknown",
+    "stable_version_identity": "unknown",
+    "server_sha256": "unknown"
+  },
+  "limits": {
+    "maximum_object_bytes": 0,
+    "maximum_range_bytes": 0,
+    "minimum_part_bytes": 0,
+    "maximum_part_bytes": 0,
+    "maximum_parts": 0,
+    "maximum_concurrency": 1
+  }
+}

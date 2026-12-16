@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+    printf 'usage: %s RUN_ID\n' "$0" >&2
+    exit 2
+}
+: "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required}"
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+run_id=$1
+[[ $run_id =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$ ]] || {
+    printf 'invalid run ID: %s\n' "$run_id" >&2
+    exit 2
+}
+
+bucket=$CARRACK_R2_BUCKET
+endpoint="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+prefix="_conformance/$run_id/"
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+
+aws --endpoint-url "$endpoint" --region auto s3 rm \
+    "s3://$bucket/$prefix" --recursive
+remaining=$(aws --endpoint-url "$endpoint" --region auto s3api list-objects-v2 \
+    --bucket "$bucket" --prefix "$prefix" | jq '[.Contents[]?] | length')
+[[ $remaining == 0 ]] || {
+    printf 'test cleanup incomplete: %s objects remain under %s\n' "$remaining" "$prefix" >&2
+    exit 1
+}

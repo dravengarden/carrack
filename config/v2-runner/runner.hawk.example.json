@@ -1,0 +1,33 @@
+{
+  "schema": "carrack-v2-backup-runner/v1",
+  "enabled": false,
+  "control_url": "https://control.example.invalid/",
+  "executor_id": "hawk",
+  "executor_generation": 1,
+  "control_grant_verifier_pubkey_hex": "",
+  "state_dir": "/var/lib/carrack-v2-runner",
+  "nvme0_root": "/var/lib/carrack/nvme0",
+  "fast0_root": "/var/lib/carrack/fast0",
+  "max_read_bps": 157286400,
+  "poll_seconds": 5,
+  "stage": {
+    "host": "r2.example.invalid",
+    "address": "192.0.2.1",
+    "interface": "eth0",
+    "source": "192.0.2.2",
+    "uplink_p25_bps": 8388608,
+    "r2_goodput_p25_bps": null,
+    "max_upload_bps": 4194304
+  },
+  "enrollments": {
+    "example-enrollment": {
+      "archive_id": "shadow-example",
+      "snapshot_locator": "/run/carrack-v2-runner/held-source.json",
+      "source_pin_root": "/var/lib/carrack-v2-pins/example",
+      "custody_evidence": "/run/carrack-v2-runner/escrow-evidence.json",
+      "checkpoint_signing_credential": "checkpoint-shadow-example",
+      "custody_domain": null,
+      "custody_handoff_root": null
+    }
+  }
+}

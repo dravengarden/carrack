@@ -1,0 +1,20 @@
+{
+  "intent_kind": "catalog.policy_update",
+  "intent_schema": 1,
+  "payload": {
+    "catalog_id": "hyperliquid-archive",
+    "expected_policy_generation": 2,
+    "expected_source_scope_digest_hex": "64bcc247035354b4170dfba5e0262d08fe602a88ec90d0545afc3637fae307f5",
+    "new_source_scope_digest_hex": "f38cc7cc201abf13df3ef8623c885c2b025439dbafb1a6dda73481d0e5d49f21",
+    "sync_policy": {
+      "schema": "carrack-s3-catalog-sync/v1",
+      "endpoint": "https://s3.us-east-1.amazonaws.com",
+      "signing_region": "us-east-1",
+      "prefix": "",
+      "expected_bucket_owner": null,
+      "requester_pays": true,
+      "unsigned": false
+    }
+  },
+  "audit_reason": "Enable authenticated requester-pays listing for the Hyperliquid archive"
+}

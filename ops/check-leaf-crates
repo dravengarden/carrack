@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Deterministic leaf-crate boundary gate for Carrack's reusable public crates.
+# Enforces specs/architecture/shared-crate-boundaries.md (req-9k2m4p, req-3n7v5r)
+# and specs/architecture/storage-primitives.md (req-2t8m5k).
+
+LEAF_CRATES=(
+  carrack-exact-stream
+  carrack-s3-create-only
+  carrack-gdrive-resumable
+  carrack-aliyun-drive-protocol
+  carrack-range-transfer
+)
+
+metadata_tmp="$(mktemp)"
+trap 'rm -f -- "$metadata_tmp"' EXIT
+cargo metadata --no-deps --format-version 1 > "$metadata_tmp"
+
+present_leaves=()
+for crate in "${LEAF_CRATES[@]}"; do
+  if jq -e --arg name "$crate" '.packages[] | select(.name == $name)' "$metadata_tmp" >/dev/null; then
+    present_leaves+=("$crate")
+  fi
+done
+
+if [ "${#present_leaves[@]}" -eq 0 ]; then
+  echo "leaf-check: 0 target leaf crates present in workspace (pre-Wave 1)"
+  exit 0
+fi
+
+fail() {
+  echo "leaf-check FAIL: $*" >&2
+  exit 1
+}
+
+check_tree_forbids() {
+  local crate="$1"
+  local label="$2"
+  shift 2
+  local forbidden_regex="$1"
+  shift
+  local tree_out
+  tree_out="$(cargo tree -e normal -p "$crate" "$@" --locked 2>&1)" || fail "$crate ($label): cargo tree failed: $tree_out"
+  if grep -E "(^|[[:space:]]|── )(${forbidden_regex}) v" <<<"$tree_out" >/dev/null; then
+    local matched
+    matched="$(grep -E "(^|[[:space:]]|── )(${forbidden_regex}) v" <<<"$tree_out" | head -n 5)"
+    fail "$crate ($label) depends on forbidden crate(s): $matched"
+  fi
+}
+
+for crate in "${present_leaves[@]}"; do
+  manifest_path="$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .manifest_path' "$metadata_tmp")"
+  crate_dir="$(dirname "$manifest_path")"
+
+  # 1. Zero workspace path dependencies, MIT, Edition 2024, publish=false, MSRV=1.97
+  path_deps="$(jq -r --arg name "$crate" '
+    .packages[] | select(.name == $name)
+    | [.dependencies[] | select(.path != null) | .name] | join(",")
+  ' "$metadata_tmp")"
+  if [ -n "$path_deps" ]; then
+    fail "$crate has workspace path dependencies: $path_deps"
+  fi
+
+  edition="$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .edition' "$metadata_tmp")"
+  [ "$edition" = "2024" ] || fail "$crate edition must be 2024 (got: $edition)"
+
+  license="$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .license // ""' "$metadata_tmp")"
+  [ "$license" = "MIT" ] || fail "$crate license must be MIT (got: $license)"
+
+  msrv="$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .rust_version // ""' "$metadata_tmp")"
+  [ "$msrv" = "1.97" ] || fail "$crate rust-version must be 1.97 (got: $msrv)"
+
+  pub_empty="$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | ((.publish // null) == [])' "$metadata_tmp")"
+  [ "$pub_empty" = "true" ] || fail "$crate must set publish = false"
+
+  # 2. Explicit caret dependency ranges (no '=' exact pins) and no leak features
+  exact_pins="$(jq -r --arg name "$crate" '
+    .packages[] | select(.name == $name)
+    | [.dependencies[] | select((.kind // "normal") == "normal" and (.req | startswith("="))) | "\(.name)@\(.req)"]
+    | join(",")
+  ' "$metadata_tmp")"
+  if [ -n "$exact_pins" ]; then
+    fail "$crate must use caret ranges, not exact '=' pins: $exact_pins"
+  fi
+
+  leak_features="$(jq -r --arg name "$crate" '
+    .packages[] | select(.name == $name)
+    | [.dependencies[]
+       | select((.kind // "normal") == "normal")
+       | . as $d
+       | ($d.features // [])[]
+       | select(. == "serialize" or . == "d1" or . == "full" or . == "http2")
+       | "\($d.name)/\(. )"
+      ] | join(",")
+  ' "$metadata_tmp")"
+  if [ -n "$leak_features" ]; then
+    fail "$crate enables forbidden leak feature(s): $leak_features"
+  fi
+
+  # 3. Forbid workspace = true inheritance under [dependencies] / [target.*.dependencies]
+  #    and require unsafe_code = "forbid" (in Cargo.toml [lints] or src/lib.rs).
+  python3 - "$manifest_path" "$crate_dir/src/lib.rs" "$crate" <<'PY'
+import pathlib, sys, tomllib
+
+manifest_path = pathlib.Path(sys.argv[1])
+lib_rs_path = pathlib.Path(sys.argv[2])
+crate = sys.argv[3]
+
+with manifest_path.open("rb") as f:
+    doc = tomllib.load(f)
+
+def check_dep_table(table, section):
+    if not isinstance(table, dict):
+        return
+    for dep_name, spec in table.items():
+        if isinstance(spec, dict) and spec.get("workspace") is True:
+            sys.stderr.write(
+                f"leaf-check FAIL: {crate} inherits workspace = true for {dep_name} in {section}\n"
+            )
+            sys.exit(1)
+
+check_dep_table(doc.get("dependencies"), "[dependencies]")
+for target_cfg, target_body in (doc.get("target") or {}).items():
+    if isinstance(target_body, dict):
+        check_dep_table(target_body.get("dependencies"), f"[target.{target_cfg}.dependencies]")
+
+lints = doc.get("lints") or {}
+has_forbid_lint = (
+    lints.get("workspace") is True
+    or (isinstance(lints.get("rust"), dict) and lints["rust"].get("unsafe_code") == "forbid")
+)
+has_forbid_attr = lib_rs_path.is_file() and "#![forbid(unsafe_code)]" in lib_rs_path.read_text(encoding="utf-8")
+if not (has_forbid_lint or has_forbid_attr):
+    sys.stderr.write(
+        f"leaf-check FAIL: {crate} must enforce unsafe_code = \"forbid\" in Cargo.toml [lints] or #![forbid(unsafe_code)] in src/lib.rs\n"
+    )
+    sys.exit(1)
+PY
+
+  # 4. Default native feature graph must forbid HTTP clients, async runtimes, and Web/Worker bindings
+  check_tree_forbids "$crate" "default-native" "tokio|reqwest|ureq|worker|web-sys|js-sys|wasm-bindgen"
+
+  # 5. All-features native graph must still forbid HTTP clients, async runtimes, and worker crate
+  check_tree_forbids "$crate" "all-features-native" "tokio|reqwest|ureq|worker" --all-features
+
+  # 6. Per-crate dependency hygiene rules
+  if [ "$crate" = "carrack-exact-stream" ]; then
+    check_tree_forbids "$crate" "exact-stream-native-minimal" "serde|serde_json|url|quick-xml|hmac"
+    check_tree_forbids "$crate" "wasm32-worker" "worker|tokio|serde|serde_json|chrono" \
+      --target wasm32-unknown-unknown --no-default-features --features worker
+  elif [ "$crate" = "carrack-s3-create-only" ]; then
+    check_tree_forbids "$crate" "s3-minimal" "base64|serde|serde_json" --all-features
+  elif [ "$crate" = "carrack-gdrive-resumable" ]; then
+    check_tree_forbids "$crate" "gdrive-minimal" "quick-xml|hmac" --all-features
+  elif [ "$crate" = "carrack-aliyun-drive-protocol" ]; then
+    check_tree_forbids "$crate" "aliyun-minimal" "quick-xml|hmac" --all-features
+  fi
+
+  # 7. Sensitive leaf crates must execute at least one Debug-redaction unit test
+  if [ "$crate" != "carrack-exact-stream" ]; then
+    redact_list="$(cargo test -p "$crate" --locked redact -- --list 2>&1)" || fail "$crate: listing redact tests failed: $redact_list"
+    if ! grep -E ": test$" <<<"$redact_list" >/dev/null; then
+      fail "$crate must define at least one Debug-redaction test matching 'redact'"
+    fi
+    cargo test -p "$crate" --locked redact >/dev/null
+  fi
+done
+
+echo "leaf-check ok: verified ${#present_leaves[@]} leaf crate(s): ${present_leaves[*]}"

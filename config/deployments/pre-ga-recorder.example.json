@@ -1,0 +1,44 @@
+{
+  "intent_kind": "release.deploy",
+  "intent_schema": 1,
+  "payload": {
+    "schema": "carrack-release-deployment/v2",
+    "environment": "production",
+    "availability_stage": "pre_ga",
+    "deployment_id": "example-recorder-0-20000101-1",
+    "unit": "recorder",
+    "current_release_sha256_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "desired_release_sha256_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "artifacts": {
+      "executable_sha256_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "configuration_sha256_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "service_unit_sha256_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+      "sysusers_sha256_hex": "6666666666666666666666666666666666666666666666666666666666666666",
+      "shard_index": 0,
+      "shard_count": 2
+    },
+    "restart_units": [
+      "recorder"
+    ],
+    "active_recorders": [
+      {
+        "executor_id": "example-recorder-0",
+        "executor_generation": 1,
+        "release_sha256_hex": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    ],
+    "target_executor": {
+      "executor_id": "example-recorder-0",
+      "executor_generation": 1
+    },
+    "pre_ga_interruption": {
+      "target_executor_id": "example-recorder-0",
+      "target_executor_generation": 1,
+      "maximum_gap_seconds": 900,
+      "data_loss_accepted": true,
+      "gap_evidence_required": true,
+      "reason": "Replace one pre-GA recorder generation and retain the observed gap"
+    }
+  },
+  "audit_reason": "Deploy one exact pre-GA recorder generation"
+}

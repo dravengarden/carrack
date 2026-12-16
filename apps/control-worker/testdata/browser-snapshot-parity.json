@@ -1,0 +1,48 @@
+{
+  "actor": {
+    "subject": "subject-1",
+    "email": "operator@example.com"
+  },
+  "can_mutate": true,
+  "observed_at_ms": 1800000060000,
+  "policy": {
+    "warning_before_ms": 21600000,
+    "critical_before_ms": 3600000,
+    "revision": 3
+  },
+  "health_policy": {
+    "observation_warning_ms": 600000,
+    "observation_critical_ms": 1800000,
+    "spool_warning_percent": 70,
+    "spool_critical_percent": 90,
+    "receipt_warning_age_ms": 900000,
+    "receipt_critical_age_ms": 3600000,
+    "revision": 2
+  },
+  "alerts": [],
+  "lifecycles": [],
+  "executor_health": [],
+  "executors": [],
+  "executor_pools": [],
+  "data_catalogs": [],
+  "tasks": [],
+  "task_state_counts": [],
+  "storage_pools": [],
+  "allowance_pools": [],
+  "retention_evidence": [],
+  "provider_operations": [],
+  "executor_identities": [],
+  "credential_health": [],
+  "telemetry_deliveries": [],
+  "hyperliquid": {
+    "catalog": null,
+    "task_states": [],
+    "executor_pools": [],
+    "allowance_pools": []
+  },
+  "operator_intents": [],
+  "active_automation_preset": null,
+  "schedule_cursors": [],
+  "automation_runs": [],
+  "audit_events": []
+}

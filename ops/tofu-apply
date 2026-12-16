@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 3 ]] || die "usage: $0 STACK RUN_ID APPROVAL_JSON"
+
+stack=$1
+run_id=$2
+approval=$(realpath "$3")
+require_command jq
+require_command tofu
+require_command sha256sum
+require_command aws
+require_stack "$stack"
+require_run_id "$run_id"
+
+run_dir="$repo_root/runs/$run_id"
+request="$run_dir/approval-request.json"
+plan="$run_dir/plan.tfplan"
+[[ -f "$request" && -f "$plan" && -f "$approval" ]] || die "missing plan or approval evidence"
+
+expected_plan_sha=$(jq -er '.plan_sha256' "$request")
+actual_plan_sha=$(sha256_file "$plan")
+[[ "$actual_plan_sha" == "$expected_plan_sha" ]] || die "saved plan digest changed"
+
+jq -e \
+    --arg approver "${CARRACK_APPROVER_USER:?set the authorized approver}" \
+    --arg run_id "$run_id" \
+    --arg stack "$stack" \
+    --arg plan_sha256 "$actual_plan_sha" \
+    --slurpfile request "$request" \
+    '.version == 1
+      and .decision == "approved"
+      and .approved_by == $approver
+      and (.approved_at | fromdateiso8601) <= now
+      and .run_id == $run_id
+      and .stack == $stack
+      and .plan_sha256 == $plan_sha256
+      and .maximum_cost_usd <= $request[0].hard_cost_ceiling_usd
+      and .maximum_cost_usd >= $request[0].estimated_cost_usd' \
+    "$approval" >/dev/null || die "approval does not authorize this saved plan"
+
+expires_at=$(jq -er '.expires_at' "$request")
+expires_epoch=$(date -u -d "$expires_at" +%s) || die "invalid approval expiry"
+((expires_epoch > $(date -u +%s))) || die "approval has expired"
+
+account_id=$(aws sts get-caller-identity --query Account --output text)
+[[ "$account_id" == "$(jq -er '.aws_account_id' "$request")" ]] \
+    || die "current AWS account differs from the planned account"
+
+init_run_stack "$stack" "$run_id"
+tofu -chdir="$stack_dir" apply -input=false "$plan"
+tofu -chdir="$stack_dir" output -json >"$run_dir/resource.json"
+approval_sha256=$(sha256_file "$approval")
+jq -n \
+    --arg schema carrack-paid-apply-receipt/v1 \
+    --arg run_id "$run_id" \
+    --arg plan_sha256 "$actual_plan_sha" \
+    --arg approval_sha256 "$approval_sha256" \
+    --arg approved_by "$(jq -er '.approved_by' "$approval")" \
+    --arg approved_at "$(jq -er '.approved_at' "$approval")" \
+    --arg applied_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson maximum_cost_usd "$(jq -er '.maximum_cost_usd' "$approval")" \
+    '{schema:$schema, run_id:$run_id, plan_sha256:$plan_sha256,
+      approval_sha256:$approval_sha256, approved_by:$approved_by,
+      approved_at:$approved_at, applied_at:$applied_at,
+      maximum_cost_usd:$maximum_cost_usd}' >"$run_dir/applied.json"

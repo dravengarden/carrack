@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+docs_root="$root/docs"
+index="$docs_root/INDEX.md"
+
+[[ -f "$index" ]] || { echo "docs/INDEX.md is missing" >&2; exit 1; }
+sed -n '1p' "$index" | grep -Eq '^---[[:space:]]*$'
+sed -n '2,12p' "$index" | grep -Eq '^type:[[:space:]]*docs_index[[:space:]]*$'
+sed -n '2,12p' "$index" | grep -Eq '^description:[[:space:]]+[^[:space:]].*$'
+grep -Eq '^#[[:space:]]+Documentation index[[:space:]]*$' "$index"
+
+declare -A linked=()
+while IFS= read -r link; do
+    target="${link#](}"
+    target="${target%)}"
+    target="${target%%#*}"
+    case "$target" in
+        "" | \#* | http://* | https://* | mailto:*) continue ;;
+    esac
+    candidate="$docs_root/$target"
+    [[ -e "$candidate" ]] || { echo "docs/INDEX.md has broken link: $target" >&2; exit 1; }
+    [[ -f "$candidate" && "$candidate" == *.md ]] && linked["$(realpath -m -- "$candidate")"]=1
+done < <(rg -o '\]\([^)]*\)' "$index" || true)
+
+count=0
+while IFS= read -r page; do
+    count=$((count + 1))
+    [[ -n "${linked[$(realpath -m -- "$page")]+present}" ]] || {
+        echo "docs/INDEX.md does not link ${page#"$docs_root/"}" >&2
+        exit 1
+    }
+done < <(find "$docs_root" -type f -name '*.md' ! -path "$index" -print | sort)
+
+echo "docs index ok: $count Markdown pages"

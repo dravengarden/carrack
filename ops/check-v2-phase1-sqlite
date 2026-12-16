@@ -1,0 +1,1221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temporary="$(mktemp -d)"
+database="$temporary/control.sqlite"
+trap 'rm -rf -- "$temporary"' EXIT
+
+expect_abort() {
+  local label=$1
+  local expected_substring=$2
+  local sql=$3
+  local output
+  if output="$(sqlite3 -bail "$database" "PRAGMA foreign_keys=ON; $sql" 2>&1)"; then
+    echo "expected SQLite ABORT for [$label], but statement succeeded" >&2
+    exit 1
+  fi
+  if [[ "$output" != *"$expected_substring"* ]]; then
+    echo "expected error [$expected_substring] for [$label], got: $output" >&2
+    exit 1
+  fi
+}
+
+# 1. Apply migrations <= 0111, seed a canary key in archive_encryption_keys,
+# snapshot the keyring schema, then apply every post-0111 migration under a
+# SQLite authorizer that rejects ANY DDL/trigger/index/destructive operation
+# targeting archive_encryption_keys or PRAGMA writable_schema while STILL
+# permitting unrelated CREATE/ALTER/DROP DDL (verified by positive control).
+python3 - "$repo_root" "$database" <<'PY'
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+import subprocess
+
+repo_root = Path(sys.argv[1])
+db_path = sys.argv[2]
+
+# F5: Reject literal NUL (0x00) bytes in any tracked text source file so
+# ripgrep-based guards can never be blinded by binary-file classification.
+tracked_files = subprocess.check_output(
+    ["git", "-C", str(repo_root), "ls-files"], text=True
+).splitlines()
+for rel in tracked_files:
+    fp = repo_root / rel
+    if (
+        fp.suffix in {".rs", ".sql", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".md", ".toml", ".json", ".jsonc", ".nix"}
+        or fp.parent.name == "ops"
+    ):
+        assert b"\x00" not in fp.read_bytes(), f"tracked text file contains literal NUL byte: {rel}"
+
+migrations = sorted((repo_root / "apps/control-worker/migrations").glob("*.sql"))
+
+MIGRATION_NAME_RE = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
+# Negative self-test: malformed non-numeric prefixes (e.g. wrangler parseInt bypass) must fail validation.
+assert MIGRATION_NAME_RE.fullmatch("0112a_bypass.sql") is None
+assert MIGRATION_NAME_RE.fullmatch("0112_valid_name.sql") is not None
+
+seen_post_0111_prefixes = set()
+for m in migrations:
+    assert MIGRATION_NAME_RE.fullmatch(m.name), f"migration filename violates strict 4-digit prefix contract: {m.name}"
+    prefix = m.name[:4]
+    if int(prefix) >= 111:
+        assert prefix not in seen_post_0111_prefixes, f"duplicate post-0111 migration prefix: {m.name}"
+        seen_post_0111_prefixes.add(prefix)
+
+FROZEN_PRE_0111_MIGRATIONS = (
+    "0001_control_foundation.sql",
+    "0002_task_authority.sql",
+    "0003_incremental_catalog.sql",
+    "0004_lightsail_allowance.sql",
+    "0005_control_retention.sql",
+    "0006_raw_retirement.sql",
+    "0007_executor_auth.sql",
+    "0008_executor_enrollment.sql",
+    "0009_executor_providers_and_pools.sql",
+    "0010_executor_pool_plans.sql",
+    "0011_executor_pool_reconciliation.sql",
+    "0012_executor_provider_operation_plans.sql",
+    "0013_telemetry_receipts.sql",
+    "0014_executor_observations.sql",
+    "0015_executor_provider_dispatch.sql",
+    "0016_executor_lifecycle_renewals.sql",
+    "0017_control_alerts.sql",
+    "0018_alert_acknowledgements.sql",
+    "0019_executor_health_alerts.sql",
+    "0020_automation_presets.sql",
+    "0021_automation_run_targets.sql",
+    "0021_browser_sessions.sql",
+    "0022_cardea_login_attempts.sql",
+    "0022_catalog_scan_tasks.sql",
+    "0023_nullable_browser_session_email.sql",
+    "0024_placement_allowance_requirement.sql",
+    "0025_catalog_container_dispatches.sql",
+    "0026_sample_campaign_promotions.sql",
+    "0027_sample_campaign_authority.sql",
+    "0028_sample_campaign_tasks.sql",
+    "0029_task_attempt_results.sql",
+    "0030_task_materialization_receipts.sql",
+    "0031_task_materialization_claims.sql",
+    "0032_telemetry_reconciliation_runs.sql",
+    "0033_alert_delivery_outbox.sql",
+    "0034_catalog_commit_decisions.sql",
+    "0035_catalog_consumer_acceptances.sql",
+    "0036_executor_commands.sql",
+    "0037_executor_command_results.sql",
+    "0038_executor_drain_applications.sql",
+    "0039_executor_revocation_mode.sql",
+    "0040_executor_retirement_plans.sql",
+    "0041_executor_retirement_authority.sql",
+    "0042_executor_retirement_results.sql",
+    "0043_executor_retirement_inventory.sql",
+    "0044_executor_retirement_alerts.sql",
+    "0045_executor_retirement_recovery_plans.sql",
+    "0046_executor_retirement_recovery_authority.sql",
+    "0047_release_deployment_authority.sql",
+    "0048_adopt_existing_executor.sql",
+    "0049_catalog_container_heartbeats.sql",
+    "0050_catalog_artifact_multipart_uploads.sql",
+    "0051_catalog_container_failure_evidence.sql",
+    "0052_catalog_artifact_cleanup.sql",
+    "0053_catalog_raw_transfer_plans.sql",
+    "0054_catalog_raw_transfer_planning_attempts.sql",
+    "0055_catalog_raw_transfer_planning_state.sql",
+    "0056_catalog_raw_transfer_planning_cleanup.sql",
+    "0057_catalog_raw_transfer_planner_policy.sql",
+    "0058_catalog_raw_transfer_task_policy.sql",
+    "0059_catalog_raw_transfer_allowance_admission.sql",
+    "0060_lightsail_allowance_model.sql",
+    "0061_catalog_raw_transfer_successors.sql",
+    "0062_repair_raw_transfer_placement_digest.sql",
+    "0063_fail_expired_raw_transfer_retries.sql",
+    "0064_bound_raw_transfer_release_retries.sql",
+    "0065_gap_free_subsystem_release_results.sql",
+    "0066_task_raw_retention.sql",
+    "0067_catalog_container_retirement.sql",
+    "0068_legacy_r2_retirement.sql",
+    "0069_legacy_r2_retirement_recovery.sql",
+    "0070_catalog_raw_transfer_repairs.sql",
+    "0071_materialization_credential_health.sql",
+    "0072_materialization_obligations.sql",
+    "0073_materialization_claim_acknowledgement.sql",
+    "0074_unbounded_unleased_raw_transfer_successors.sql",
+    "0075_executor_telemetry_monitor_policy.sql",
+    "0076_executor_retention_policies.sql",
+    "0077_catalog_raw_transfer_policy_drain.sql",
+    "0078_catalog_raw_transfer_policy_replans.sql",
+    "0079_backup_destinations.sql",
+    "0080_backup_tasks.sql",
+    "0081_backup_receipts.sql",
+    "0082_backup_publish_task_specs.sql",
+    "0083_sui_checkpoint_batch_materialization.sql",
+    "0084_backup_authority_split.sql",
+    "0085_backup_publish_evidence.sql",
+    "0086_backup_live_authority.sql",
+    "0087_incremental_backup_replicas.sql",
+    "0088_incremental_backup_authority.sql",
+    "0089_incremental_backup_content_guards.sql",
+    "0090_incremental_backup_predecessor_guards.sql",
+    "0091_incremental_backup_finalization.sql",
+    "0092_incremental_backup_authority_view.sql",
+    "0093_allowance_hot_path_indexes.sql",
+    "0094_backup_vfs_projection.sql",
+    "0095_generic_cloud_drive_recovery_catalog.sql",
+    "0096_generic_transfer_bindings.sql",
+    "0097_shared_raw_retention_receipts.sql",
+    "0098_segment_stream_materialization.sql",
+    "0099_raw_retention_validator_revision.sql",
+    "0100_raw_retention_worker.sql",
+    "0101_auxiliary_r2_retirement.sql",
+    "0102_telemetry_receipt_report_order.sql",
+    "0103_active_automation_run_queue.sql",
+    "0104_audit_events_resource_index.sql",
+    "0105_telemetry_receipts_executor_signal.sql",
+    "0106_telemetry_receipt_totals.sql",
+    "0107_raw_retention_settled.sql",
+    "0108_cardea_pwa_handoffs.sql",
+    "0109_browser_snapshot_indexes.sql",
+    "0110_d1_alert_and_telemetry_retention.sql",
+)
+
+KEYRING_MIGRATION = "0111_v2_encryption_keyring_and_retention_owners.sql"
+keyring_idx = next((i for i, m in enumerate(migrations) if m.name == KEYRING_MIGRATION), None)
+assert keyring_idx is not None, f"migration {KEYRING_MIGRATION} missing"
+
+def validate_migration_manifest(names: list[str]) -> tuple[list[str], list[str]]:
+    seen_post = set()
+    for name in names:
+        assert MIGRATION_NAME_RE.fullmatch(name), f"migration filename violates strict 4-digit prefix contract: {name}"
+        if int(name[:4]) >= 111:
+            assert name[:4] not in seen_post, f"duplicate post-0111 migration prefix: {name}"
+            seen_post.add(name[:4])
+    idx = names.index(KEYRING_MIGRATION)
+    pre = names[:idx]
+    post = names[idx + 1 :]
+    if tuple(pre) != FROZEN_PRE_0111_MIGRATIONS:
+        unexpected = set(pre) - set(FROZEN_PRE_0111_MIGRATIONS)
+        missing = set(FROZEN_PRE_0111_MIGRATIONS) - set(pre)
+        raise AssertionError(
+            f"historical pre-0111 migration manifest drifted (backdated migration forbidden): unexpected={sorted(unexpected)} missing={sorted(missing)}"
+        )
+    for name in post:
+        assert int(name[:4]) > 111, f"post-0111 migration must sort strictly above 0111: {name}"
+    return pre, post
+
+# Negative self-test (H5): a newly added backdated migration (<= 0111) MUST fail validation.
+try:
+    validate_migration_manifest(sorted(list(FROZEN_PRE_0111_MIGRATIONS) + ["0110_backdated_bypass.sql", KEYRING_MIGRATION]))
+except AssertionError:
+    pass
+else:
+    raise AssertionError("backdated migration 0110_backdated_bypass.sql was not rejected")
+
+validate_migration_manifest([m.name for m in migrations])
+for m in migrations[:keyring_idx]:
+    assert "archive_encryption_keys" not in m.read_text(), (
+        f"historical pre-0111 migration {m.name} must never reference archive_encryption_keys"
+    )
+
+transactional = {
+    "0087_incremental_backup_replicas.sql",
+    "0088_incremental_backup_authority.sql",
+    "0089_incremental_backup_content_guards.sql",
+    "0090_incremental_backup_predecessor_guards.sql",
+    "0091_incremental_backup_finalization.sql",
+    "0092_incremental_backup_authority_view.sql",
+    "0094_backup_vfs_projection.sql",
+    "0095_generic_cloud_drive_recovery_catalog.sql",
+    "0096_generic_transfer_bindings.sql",
+}
+
+db = sqlite3.connect(db_path, isolation_level=None)
+db.execute("PRAGMA foreign_keys = ON")
+
+def apply_sql(conn: sqlite3.Connection, path: Path) -> None:
+    sql = path.read_text()
+    if path.name in transactional:
+        conn.execute("BEGIN")
+        try:
+            conn.executescript(sql)
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    else:
+        conn.executescript(sql)
+    conn.execute("PRAGMA foreign_keys = ON")
+
+before_0111 = migrations[:keyring_idx]
+keyring_migration_path = migrations[keyring_idx]
+post_0111 = migrations[keyring_idx + 1 :]
+
+# M6 regression test: verify 0111 migrates legacy rowid retention_holds rows with
+# NULL, blank, whitespace, non-text IDs, and pre-existing colliding legacy names
+# without aborting, preserving all fields and writing normalization audit events.
+legacy_db = sqlite3.connect(":memory:", isolation_level=None)
+legacy_db.execute("PRAGMA foreign_keys = ON")
+for m in before_0111:
+    apply_sql(legacy_db, m)
+legacy_db.execute(
+    "INSERT INTO retention_holds (rowid, retention_hold_id, scope_kind, scope_id, reason, created_by, created_at_ms, expires_at_ms, released_at_ms) VALUES "
+    "(1, NULL, 'dataset', 'ds-null', 'legacy null hold', 'op', 100, NULL, 200),"
+    "(2, '', 'dataset', 'ds-empty', 'legacy empty hold', 'op', 101, 500, NULL),"
+    "(3, '   ', 'global', '*', 'legacy blank hold', 'op', 102, NULL, NULL),"
+    "(4, X'deadbeef', 'task', 'task-blob', 'legacy blob hold', 'op', 103, NULL, NULL),"
+    "(5, 'hold_legacy_0111_r1_n0', 'dataset', 'ds-collide', 'existing colliding id', 'op', 104, NULL, NULL)"
+)
+apply_sql(legacy_db, keyring_migration_path)
+migrated_holds = legacy_db.execute(
+    "SELECT retention_hold_id, scope_kind, scope_id, reason, created_at_ms, expires_at_ms, released_at_ms FROM retention_holds ORDER BY created_at_ms"
+).fetchall()
+assert len(migrated_holds) == 5, migrated_holds
+assert migrated_holds[0] == ("hold_legacy_0111_r1_n1", "dataset", "ds-null", "legacy null hold", 100, None, 200), migrated_holds[0]
+assert migrated_holds[1] == ("hold_legacy_0111_r2_n0", "dataset", "ds-empty", "legacy empty hold", 101, 500, None), migrated_holds[1]
+assert migrated_holds[2] == ("hold_legacy_0111_r3_n0", "global", "*", "legacy blank hold", 102, None, None), migrated_holds[2]
+assert migrated_holds[3] == ("hold_legacy_0111_r4_n0", "task", "task-blob", "legacy blob hold", 103, None, None), migrated_holds[3]
+assert migrated_holds[4] == ("hold_legacy_0111_r1_n0", "dataset", "ds-collide", "existing colliding id", 104, None, None), migrated_holds[4]
+norm_audits = legacy_db.execute(
+    "SELECT COUNT(*) FROM audit_events WHERE action = 'normalize_legacy_retention_hold_id'"
+).fetchone()[0]
+assert norm_audits == 4, f"expected 4 legacy hold normalization audits, got {norm_audits}"
+legacy_db.close()
+
+for m in before_0111:
+    apply_sql(db, m)
+apply_sql(db, keyring_migration_path)
+
+canary_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+canary2_b64 = "//////////////////////////////////////////8="
+db.execute(
+    """INSERT INTO archive_encryption_keys (
+           archive_id, key_id, key_material_b64, created_at_ms, status
+       ) VALUES ('archive-v2-check', '0123456789abcdef', ?, 1000, 'active')""",
+    (canary_b64,),
+)
+
+keyring_schema_before = db.execute(
+    "SELECT type, name, sql FROM sqlite_schema WHERE tbl_name = 'archive_encryption_keys' ORDER BY type, name"
+).fetchall()
+
+PROTECTED_TRIGGERS = {
+    "archive_encryption_keys_no_duplicate_insert",
+    "archive_encryption_keys_no_immutable_update",
+    "archive_encryption_keys_no_delete",
+}
+DENIED_KEYRING_ACTIONS = {
+    sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_ALTER_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX,
+    sqlite3.SQLITE_CREATE_TEMP_INDEX,
+    sqlite3.SQLITE_DROP_INDEX,
+    sqlite3.SQLITE_CREATE_TRIGGER,
+    sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+    sqlite3.SQLITE_DROP_TRIGGER,
+    sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_UPDATE,
+}
+
+def keyring_authorizer(action, arg1, arg2, dbname, source):
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "writable_schema":
+        return sqlite3.SQLITE_DENY
+    if action in DENIED_KEYRING_ACTIONS:
+        for raw in (arg1, arg2):
+            target = (raw or "").lower()
+            if (
+                target == "archive_encryption_keys"
+                or target.startswith("archive_encryption_keys_")
+                or target in PROTECTED_TRIGGERS
+            ):
+                return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+db.set_authorizer(keyring_authorizer)
+
+# Positive control: unrelated post-0111 CREATE/INDEX/ALTER/DROP DDL MUST succeed!
+db.executescript("""
+    CREATE TABLE _phase1_authorizer_unrelated_check (id INTEGER PRIMARY KEY);
+    CREATE INDEX _phase1_authorizer_unrelated_idx ON _phase1_authorizer_unrelated_check(id);
+    ALTER TABLE _phase1_authorizer_unrelated_check ADD COLUMN note TEXT;
+    DROP TABLE _phase1_authorizer_unrelated_check;
+""")
+
+# Negative self-tests: multiline DROP/ALTER/CREATE INDEX/CREATE TRIGGER/writable_schema MUST be denied.
+for forbidden in [
+    "DROP TABLE\n archive_encryption_keys;",
+    "ALTER TABLE\n archive_encryption_keys\n RENAME TO archive_encryption_keys_old;",
+    "DROP TRIGGER\n archive_encryption_keys_no_delete;",
+    "CREATE UNIQUE INDEX\n idx_block_second_key\n ON archive_encryption_keys(archive_id);",
+    "CREATE TRIGGER\n trig_block_append\n BEFORE INSERT ON archive_encryption_keys BEGIN SELECT RAISE(ABORT, 'x'); END;",
+    "PRAGMA writable_schema = ON;",
+]:
+    try:
+        db.executescript(forbidden)
+    except sqlite3.DatabaseError as exc:
+        assert "not authorized" in str(exc), f"unexpected error for {forbidden}: {exc}"
+    else:
+        raise AssertionError(f"authorizer failed to block: {forbidden}")
+
+for m in post_0111:
+    try:
+        apply_sql(db, m)
+    except sqlite3.DatabaseError as exc:
+        raise AssertionError(f"forbidden post-0111 keyring DDL/mutation in {m.name}: {exc}") from exc
+
+db.set_authorizer(None)
+
+keyring_schema_after = db.execute(
+    "SELECT type, name, sql FROM sqlite_schema WHERE tbl_name = 'archive_encryption_keys' ORDER BY type, name"
+).fetchall()
+assert keyring_schema_after == keyring_schema_before, "archive_encryption_keys schema changed after 0111"
+
+# Verify retention_holds is WITHOUT ROWID (no rowid / -1 sentinel edge case).
+try:
+    db.execute("SELECT rowid FROM retention_holds")
+except sqlite3.OperationalError as exc:
+    assert "no such column: rowid" in str(exc), str(exc)
+else:
+    raise AssertionError("retention_holds still exposes hidden rowid")
+
+# Verify canary survived AND a second valid key can still be appended to the same archive.
+db.execute(
+    """INSERT INTO archive_encryption_keys (
+           archive_id, key_id, key_material_b64, created_at_ms, status
+       ) VALUES ('archive-v2-check', 'fedcba9876543210', ?, 1500, 'active')""",
+    (canary2_b64,),
+)
+rows = db.execute(
+    "SELECT key_id, key_material_b64, status FROM archive_encryption_keys WHERE archive_id = 'archive-v2-check' ORDER BY key_id"
+).fetchall()
+assert rows == [
+    ("0123456789abcdef", canary_b64, "active"),
+    ("fedcba9876543210", canary2_b64, "active"),
+], f"unexpected keyring rows: {rows}"
+
+# Byte-exact & type-exact CHECK regression tests (embedded NUL, text timestamp, bad base64).
+for label, bad_sql in [
+    ("embedded NUL in key_id",
+     f"INSERT INTO archive_encryption_keys VALUES ('archive-v2-check', '1111222233334444' || char(0) || 'extra', '{canary_b64}', 1000, 'active')"),
+    ("embedded NUL in archive_id",
+     f"INSERT INTO archive_encryption_keys VALUES ('arch' || char(0) || 'x', '1111222233334444', '{canary_b64}', 1000, 'active')"),
+    ("text created_at_ms",
+     f"INSERT INTO archive_encryption_keys VALUES ('archive-v2-check', '1111222233334444', '{canary_b64}', 'not-a-timestamp', 'active')"),
+    ("non-canonical base64 pad bits",
+     "INSERT INTO archive_encryption_keys VALUES ('archive-v2-check', '1111222233334444', 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=', 1000, 'active')"),
+]:
+    try:
+        db.execute(bad_sql)
+    except sqlite3.IntegrityError:
+        pass
+    else:
+        raise AssertionError(f"archive_encryption_keys accepted invalid row [{label}]")
+
+db.close()
+PY
+
+# 2. Verify all append-only keyring guards under BOTH recursive_triggers OFF and ON.
+key_b64="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+key_b64_alt="//////////////////////////////////////////8="
+
+for recursive in OFF ON; do
+  expect_abort "INSERT OR REPLACE (recursive_triggers=$recursive)" \
+    "archive_encryption_keys is append-only; duplicate or replacement insert forbidden" \
+    "PRAGMA recursive_triggers=$recursive; INSERT OR REPLACE INTO archive_encryption_keys VALUES ('archive-v2-check', '0123456789abcdef', '$key_b64_alt', 2000, 'active');"
+  expect_abort "REPLACE INTO (recursive_triggers=$recursive)" \
+    "archive_encryption_keys is append-only; duplicate or replacement insert forbidden" \
+    "PRAGMA recursive_triggers=$recursive; REPLACE INTO archive_encryption_keys VALUES ('archive-v2-check', '0123456789abcdef', '$key_b64_alt', 2000, 'active');"
+  expect_abort "hidden rowid replacement blocked by WITHOUT ROWID ($recursive)" \
+    "has no column named rowid" \
+    "PRAGMA recursive_triggers=$recursive; INSERT OR REPLACE INTO archive_encryption_keys (rowid, archive_id, key_id, key_material_b64, created_at_ms, status) VALUES (1, 'archive-v2-check', 'aaaaaaaaaaaaaaaa', '$key_b64_alt', 2000, 'active');"
+  expect_abort "UPDATE key_id = NULL ($recursive)" \
+    "archive_encryption_keys immutable columns and retired status cannot be modified" \
+    "PRAGMA recursive_triggers=$recursive; UPDATE archive_encryption_keys SET key_id = NULL WHERE key_id = '0123456789abcdef';"
+done
+
+for stmt in \
+  "UPDATE archive_encryption_keys SET key_material_b64 = '$key_b64_alt' WHERE key_id = '0123456789abcdef';" \
+  "UPDATE archive_encryption_keys SET archive_id = 'other-archive' WHERE key_id = '0123456789abcdef';" \
+  "UPDATE archive_encryption_keys SET key_id = 'aaaaaaaaaaaaaaaa' WHERE key_id = '0123456789abcdef';" \
+  "UPDATE archive_encryption_keys SET created_at_ms = 2000 WHERE key_id = '0123456789abcdef';"; do
+  expect_abort "immutable update ($stmt)" \
+    "archive_encryption_keys immutable columns and retired status cannot be modified" \
+    "$stmt"
+done
+
+sqlite3 -bail "$database" \
+  "PRAGMA foreign_keys=ON; UPDATE archive_encryption_keys SET status = 'retired_read_only' WHERE key_id = '0123456789abcdef';"
+
+expect_abort "reopen retired key" \
+  "archive_encryption_keys immutable columns and retired status cannot be modified" \
+  "UPDATE archive_encryption_keys SET status = 'active' WHERE key_id = '0123456789abcdef';"
+
+expect_abort "delete key" \
+  "archive_encryption_keys is append-only; delete forbidden" \
+  "DELETE FROM archive_encryption_keys WHERE key_id = '0123456789abcdef';"
+
+observed_key="$(sqlite3 "$database" \
+  "SELECT key_material_b64 || '|' || status FROM archive_encryption_keys WHERE key_id = '0123456789abcdef';")"
+test "$observed_key" = "$key_b64|retired_read_only"
+
+# 3. Verify dataset_retention_owners & WITHOUT ROWID retention_holds protection
+# under BOTH recursive_triggers OFF and ON, live-clock cutover lease checks,
+# rejection of unrelated cron leases & expired leases, and UPDATE OR REPLACE.
+now_ms="$(date +%s%3N)"
+future_lease_ms=$((now_ms + 300000))
+past_lease_ms=$((now_ms - 60000))
+
+sqlite3 -bail "$database" <<SQL
+PRAGMA foreign_keys = ON;
+INSERT INTO sources VALUES ('src-v2', 'src-v2', 'fixture', 'active', 1, 1);
+INSERT INTO datasets VALUES
+  ('ds-v1', 'src-v2', 'ds-v1', 'hawk', '{}', 1, 'active', 1, 1),
+  ('ds-v1-explicit-optin', 'src-v2', 'ds-v1-explicit-optin', 'hawk', '{}', 1, 'active', 1, 1),
+  ('ds-v2', 'src-v2', 'ds-v2', 'hawk', '{}', 1, 'active', 1, 1),
+  ('ds-v2-key', 'src-v2', 'ds-v2-key', 'hawk', '{}', 1, 'active', 1, 1),
+  ('ds-quarantine', 'src-v2', 'ds-quarantine', 'hawk', '{}', 1, 'active', 1, 1);
+INSERT INTO retention_holds VALUES
+  ('hold-expiring', 'dataset', 'ds-v2', 'expiring hold must be rejected', 'test', 1000, $((now_ms + 999999)), NULL),
+  ('hold-released', 'dataset', 'ds-v2', 'released hold must be rejected', 'test', 1000, NULL, 2000),
+  ('hold-wrong-ds', 'dataset', 'ds-v1', 'wrong dataset must be rejected', 'test', 1000, NULL, NULL),
+  ('hold-v2-active', 'dataset', 'ds-v2', 'V2 quorum retention ownership hold', 'test', 1000, NULL, NULL);
+INSERT INTO dataset_retention_owners VALUES
+  ('ds-v1', 'v1_hawk_only', NULL, NULL, 1000, 'explicit v1 row for rekey regression'),
+  ('ds-v1-explicit-optin', 'v1_hawk_only', NULL, NULL, 1000, 'explicit v1 row to test V1->V2 opt-in');
+SQL
+
+# Unleased, expired lease (even with stale earlier opted_in_at_ms), and unrelated cron lease MUST abort!
+expect_abort "v2 opt-in without raw-retention lease" \
+  "v2_quorum_controller requires active unexpired cutover lease" \
+  "INSERT INTO dataset_retention_owners VALUES ('ds-v2', 'v2_quorum_controller', 'hold-v2-active', 'cutover:aaa', $now_ms, 'unleased');"
+
+sqlite3 -bail "$database" \
+  "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:expired', lease_expires_at_ms = $past_lease_ms WHERE worker_id = 'raw-retention';"
+expect_abort "v2 opt-in with expired lease and stale timestamp" \
+  "v2_quorum_controller requires active unexpired cutover lease" \
+  "INSERT INTO dataset_retention_owners VALUES ('ds-v2', 'v2_quorum_controller', 'hold-v2-active', 'cutover:expired', $((past_lease_ms - 1000)), 'stale timestamp bypass');"
+
+sqlite3 -bail "$database" \
+  "UPDATE task_raw_retention_worker SET lease_owner = '0123456789abcdef0123456789abcdef', lease_expires_at_ms = $future_lease_ms WHERE worker_id = 'raw-retention';"
+expect_abort "v2 opt-in using unrelated background V1 cron lease" \
+  "v2_quorum_controller requires active unexpired cutover lease" \
+  "INSERT INTO dataset_retention_owners VALUES ('ds-v2', 'v2_quorum_controller', 'hold-v2-active', 'cutover:wrong', $now_ms, 'wrong owner');"
+
+# Acquire live cutover:* lease -> invalid holds still abort, valid opt-in succeeds.
+sqlite3 -bail "$database" \
+  "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:lease1', lease_expires_at_ms = $future_lease_ms WHERE worker_id = 'raw-retention';"
+
+for bad_hold in "NULL" "'hold-expiring'" "'hold-released'" "'hold-wrong-ds'"; do
+  expect_abort "invalid v2 hold ($bad_hold)" \
+    "v2_quorum_controller requires active unexpired cutover lease" \
+    "INSERT INTO dataset_retention_owners VALUES ('ds-v2', 'v2_quorum_controller', $bad_hold, 'cutover:lease1', $now_ms, 'invalid opt-in');"
+done
+
+sqlite3 -bail "$database" <<SQL
+PRAGMA foreign_keys = ON;
+INSERT INTO dataset_retention_owners VALUES
+  ('ds-v2', 'v2_quorum_controller', 'hold-v2-active', 'cutover:lease1', $now_ms, 'V2 Phase 1 opt-in');
+UPDATE task_raw_retention_worker SET lease_owner = NULL, lease_expires_at_ms = 0 WHERE worker_id = 'raw-retention';
+SQL
+
+for recursive in OFF ON; do
+  expect_abort "INSERT OR REPLACE bound hold by id ($recursive)" \
+    "cannot replace retention_hold owned by v2_quorum_controller" \
+    "PRAGMA recursive_triggers=$recursive; INSERT OR REPLACE INTO retention_holds VALUES ('hold-v2-active', 'dataset', 'ds-v2', 'bypass', 'test', 1000, NULL, 5000);"
+  expect_abort "UPDATE OR REPLACE released hold onto bound hold_id ($recursive)" \
+    "cannot release, expire, replace, or retarget retention_hold owned by v2_quorum_controller" \
+    "PRAGMA recursive_triggers=$recursive; UPDATE OR REPLACE retention_holds SET retention_hold_id = 'hold-v2-active' WHERE retention_hold_id = 'hold-released';"
+  expect_abort "UPDATE OR REPLACE v1 owner onto v2 dataset_id ($recursive)" \
+    "dataset_retention_owners dataset_id is immutable" \
+    "PRAGMA recursive_triggers=$recursive; UPDATE OR REPLACE dataset_retention_owners SET dataset_id = 'ds-v2' WHERE dataset_id = 'ds-v1';"
+  expect_abort "INSERT OR REPLACE v2 owner to v1 ($recursive)" \
+    "v2_quorum_controller ownership cannot be replaced by insert" \
+    "PRAGMA recursive_triggers=$recursive; INSERT OR REPLACE INTO dataset_retention_owners VALUES ('ds-v2', 'v1_hawk_only', NULL, NULL, 2000, 'downgrade');"
+  expect_abort "UPDATE v2 owner downgrade ($recursive)" \
+    "v2_quorum_controller ownership cannot be downgraded, deleted, or retargeted" \
+    "PRAGMA recursive_triggers=$recursive; UPDATE dataset_retention_owners SET retention_owner = 'v1_hawk_only' WHERE dataset_id = 'ds-v2';"
+  expect_abort "DELETE v2 owner ($recursive)" \
+    "v2_quorum_controller ownership cannot be deleted" \
+    "PRAGMA recursive_triggers=$recursive; DELETE FROM dataset_retention_owners WHERE dataset_id = 'ds-v2';"
+done
+
+for bad_hold_mut in \
+  "UPDATE retention_holds SET retention_hold_id = 'hold-renamed' WHERE retention_hold_id = 'hold-v2-active';" \
+  "UPDATE retention_holds SET released_at_ms = 5000 WHERE retention_hold_id = 'hold-v2-active';" \
+  "UPDATE retention_holds SET expires_at_ms = 50000 WHERE retention_hold_id = 'hold-v2-active';" \
+  "UPDATE retention_holds SET scope_id = 'ds-v1' WHERE retention_hold_id = 'hold-v2-active';"; do
+  expect_abort "mutate protected v2 hold ($bad_hold_mut)" \
+    "cannot release, expire, replace, or retarget retention_hold owned by v2_quorum_controller" \
+    "$bad_hold_mut"
+done
+
+expect_abort "delete protected v2 hold" \
+  "cannot delete retention_hold owned by v2_quorum_controller" \
+  "DELETE FROM retention_holds WHERE retention_hold_id = 'hold-v2-active';"
+
+# 4. Execute exact production V1 retention, retry, quarantine, cutover, and
+# diagnostics SQL from task_raw_retention*.rs against the full migrated schema,
+# covering H1 (cross-dataset shared physical keys), H2 (single-batch rollback),
+# H4 (cross-key/rowid/member displacement), M1 (post-release audit replay),
+# M3 (sub-second live-clock lease expiry), M4 (auto-settlement & diagnostics),
+# and M7 (historical hold replacement).
+python3 - "$repo_root" "$database" "$now_ms" "$future_lease_ms" <<'PY'
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+repo_root = Path(sys.argv[1])
+db_path = sys.argv[2]
+now_ms = int(sys.argv[3])
+future_lease_ms = int(sys.argv[4])
+
+src = (repo_root / "apps/control-worker/src/task_raw_retention.rs").read_text()
+retry_src = (repo_root / "apps/control-worker/src/task_raw_retention_retry.rs").read_text()
+cutover_src = (repo_root / "apps/control-worker/src/task_raw_retention_v2_cutover.rs").read_text()
+query_src = (repo_root / "apps/control-worker/src/task_raw_retention_query.rs").read_text()
+
+def extract_sql(text: str, anchor: str, skip: int = 0) -> str:
+    start = text.index(anchor)
+    rest = text[start:]
+    for _ in range(skip + 1):
+        _, rest = rest.split(".prepare(", 1)
+    _, rest = rest.split('"', 1)
+    query, _ = rest.split('"', 1)
+    return query
+
+def extract_const_sql(text: str, name: str) -> str:
+    marker = f'const {name}: &str = "'
+    return text.split(marker, 1)[1].split('";', 1)[0]
+
+cand_sql = extract_sql(src, "async fn candidates(")
+pend_sql = extract_sql(src, "async fn pending_decisions(")
+hold_sql = extract_sql(src, "async fn has_active_hold(")
+protected_keys_sql = extract_const_sql(src, "PROTECTED_OBJECT_KEYS_SQL")
+quarantine_ins_sql = extract_const_sql(src, "QUARANTINE_INSERT_SQL")
+quarantine_upd_sql = extract_const_sql(src, "QUARANTINE_UPDATE_SQL")
+quarantine_audit_sql = extract_const_sql(src, "QUARANTINE_AUDIT_SQL")
+optin_hold_sql = extract_const_sql(src, "OPT_IN_HOLD_SQL")
+optin_owner_sql = extract_const_sql(src, "OPT_IN_OWNER_SQL")
+optin_audit_sql = extract_const_sql(src, "OPT_IN_AUDIT_SQL")
+retry_cand_sql = extract_const_sql(retry_src, "CANDIDATE_SQL")
+queue_diag_sql = extract_const_sql(query_src, "QUEUE_SQL")
+claim_lease_sql = extract_const_sql(cutover_src, "CLAIM_CUTOVER_LEASE_SQL")
+release_lease_sql = extract_const_sql(cutover_src, "RELEASE_CUTOVER_LEASE_SQL")
+
+db = sqlite3.connect(db_path, isolation_level=None)
+db.execute("PRAGMA foreign_keys = OFF")
+db.execute("BEGIN")
+db.execute("DELETE FROM task_raw_retention_policies")
+db.execute(
+    """INSERT INTO task_raw_retention_policies (
+           policy_id, policy_generation, phase, required_backup_replicas,
+           safety_delay_ms, maximum_members_per_upload_set, status, created_at_ms
+       ) VALUES (
+           'phase1-check', 1, 'phase1_hawk_only', 0,
+           1000, 512, 'active', 1
+       )"""
+)
+for idx, (task_id, ds, key) in enumerate([
+    ("task-v1-ok", "ds-v1", "raw/api/v2/manifest.json"),
+    ("task-v1-upper", "ds-v1", "V2/ingest/legacy-manifest.json"),
+    ("task-v1-explicit-open", "ds-v1-explicit-optin", "raw/upload-sets/explicit-open.json"),
+    ("task-v1-queued-v2-member", "ds-quarantine", "raw/upload-sets/prequeued.json"),
+    ("task-v2-owned", "ds-v2", "raw/upload-sets/v2-owned.json"),
+    ("task-v2-key", "ds-v2-key", "v2/ingest/exec-1/1/aa/pack.carrpk"),
+    ("task-v2-pool-key", "ds-v1", "pool-tokyo/v2/packs/aa/pack.carrpk"),
+], start=1):
+    db.execute(
+        """INSERT INTO tasks (
+               task_id, task_kind, task_schema, source, dataset, source_region,
+               observation_id, member_set_root_hex, member_count, source_bytes,
+               destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+               not_before_ms, deadline_ms, state, idempotency_key, created_by,
+               audit_reason, created_at_ms, updated_at_ms
+           ) VALUES (
+               ?, 'segment.stream.seal', 1, 'src-v2', ?, 'apac',
+               'obs', printf('%064d', ?), 1, 10, 10, 20, 1000,
+               0, ?, 'verified', ?, 'test', 'phase1 check', 1, 1
+           )""",
+        (task_id, ds, idx, future_lease_ms, f"idem-{task_id}"),
+    )
+    db.execute(
+        """INSERT INTO task_materialization_receipts (
+               task_id, attempt, hawk_executor_id, hawk_executor_generation,
+               receipt_schema, upload_set_bucket, upload_set_object_key,
+               upload_set_bytes, upload_set_sha256_hex, segment_count,
+               materialized_bytes, local_logical_path, receipt_sha256_hex,
+               accepted_at_ms, raw_retention_settled
+           ) VALUES (
+               ?, 1, 'hawk', 1,
+               'carrack-segment-materialization/v1', 'bucket', ?,
+               10, printf('%064d', ?), 1,
+               10, '/var/lib/carrack/raw', printf('%064d', ?),
+               100, 0
+           )""",
+        (task_id, key, 10 + idx, 20 + idx),
+    )
+
+# M4: Permanently excluded V2 receipts MUST auto-settle to raw_retention_settled = 1
+# immediately on INSERT, while V1 receipts stay 0, and QUEUE_SQL must exclude them.
+settled_map = dict(db.execute("SELECT task_id, raw_retention_settled FROM task_materialization_receipts").fetchall())
+assert settled_map["task-v2-owned"] == 1, settled_map
+assert settled_map["task-v2-key"] == 1, settled_map
+assert settled_map["task-v2-pool-key"] == 1, settled_map
+assert settled_map["task-v1-ok"] == 0, settled_map
+assert settled_map["task-v1-upper"] == 0, settled_map
+assert settled_map["task-v1-explicit-open"] == 0, settled_map
+assert settled_map["task-v1-queued-v2-member"] == 0, settled_map
+
+diag_rows = db.execute(queue_diag_sql).fetchall()
+assert diag_rows == [("bucket", "awaiting_evaluation", 4, 4, 40, 100)], f"unexpected diag rows: {diag_rows}"
+
+db.execute("DELETE FROM retention_holds WHERE retention_hold_id != 'hold-v2-active'")
+
+rows = [r[0] for r in db.execute(cand_sql, (now_ms, 16, 1, 10)).fetchall()]
+assert rows == ["task-v1-explicit-open", "task-v1-ok", "task-v1-queued-v2-member", "task-v1-upper"], f"unexpected candidates: {rows}"
+
+plan = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + cand_sql, (now_ms, 16, 1, 10)).fetchall()]
+assert any(step.startswith("SCAN m USING INDEX task_materialization_receipts_retention_open") for step in plan), plan
+assert any("SEARCH o USING PRIMARY KEY (dataset_id=?)" in step for step in plan), plan
+assert not any(step in ("SCAN t", "SCAN m") for step in plan), plan
+assert not any("TEMP B-TREE" in step for step in plan), plan
+
+# F1/H1: Verify exact CROSS JOIN index bindings (with key columns bound, NOT
+# bucket-only scans!) on BOTH PROTECTED_OBJECT_KEYS_SQL and pending_decisions.
+prot_plan = [
+    r[3]
+    for r in db.execute(
+        "EXPLAIN QUERY PLAN " + protected_keys_sql,
+        ("bucket", '["raw/shared/body.zst"]', now_ms, "task-v1-ok"),
+    ).fetchall()
+]
+for required_step in (
+    "SEARCH rm USING INDEX task_raw_retirement_members_body_key (body_object_key=?)",
+    "SEARCH rm USING INDEX task_raw_retirement_members_receipt_key (receipt_object_key=?)",
+    "SEARCH d USING INDEX task_raw_retirement_decisions_bucket_key (upload_set_bucket=? AND upload_set_object_key=?)",
+    "SEARCH m USING INDEX task_materialization_receipts_bucket_key (upload_set_bucket=? AND upload_set_object_key=?)",
+):
+    assert any(required_step in step for step in prot_plan), (
+        f"PROTECTED_OBJECT_KEYS_SQL missing exact indexed search [{required_step}]: {prot_plan}"
+    )
+for forbidden_scan in ("SCAN rm", "SCAN d", "SCAN m", "SCAN t"):
+    assert not any(step.startswith(forbidden_scan) for step in prot_plan), (
+        f"PROTECTED_OBJECT_KEYS_SQL performed full scan {forbidden_scan}: {prot_plan}"
+    )
+
+pend_plan = [
+    r[3]
+    for r in db.execute("EXPLAIN QUERY PLAN " + pend_sql, (now_ms, 16, 1, 10)).fetchall()
+]
+for required_step in (
+    "SEARCH other_rm USING INDEX task_raw_retirement_members_body_key (body_object_key=?)",
+    "SEARCH other_rm USING INDEX task_raw_retirement_members_receipt_key (receipt_object_key=?)",
+    "SEARCH other_d USING INDEX task_raw_retirement_decisions_bucket_key (upload_set_bucket=? AND upload_set_object_key=?)",
+    "SEARCH other_m USING INDEX task_materialization_receipts_bucket_key (upload_set_bucket=? AND upload_set_object_key=?)",
+):
+    assert any(required_step in step for step in pend_plan), (
+        f"pending_decisions missing exact indexed search [{required_step}]: {pend_plan}"
+    )
+
+assert db.execute(hold_sql, (now_ms, "task-v2-owned")).fetchone() == (1,)
+assert db.execute(hold_sql, (now_ms, "task-v1-ok")).fetchone() is None
+
+for idx, (task_id, key) in enumerate([
+    ("task-v1-ok", "raw/api/v2/manifest.json"),
+    ("task-v1-upper", "V2/ingest/legacy-manifest.json"),
+    ("task-v1-queued-v2-member", "raw/upload-sets/prequeued.json"),
+], start=1):
+    db.execute(
+        """INSERT INTO task_raw_retirement_decisions (
+               retirement_decision_id, task_id, attempt, policy_id,
+               policy_generation, upload_set_bucket, upload_set_object_key,
+               upload_set_bytes, upload_set_sha256_hex, member_count,
+               member_root_sha256_hex, decision, explanation_json,
+               delete_not_before_ms, evaluated_at_ms, retry_count,
+               validator_revision
+           ) VALUES (
+               ?, ?, 1, 'phase1-check', 1, 'bucket', ?,
+               10, printf('%064d', ?), 1, printf('%064d', ?),
+               'delete_requested', '{}', 1000, 100, 0, 2
+           )""",
+        (f"dec-{task_id}", task_id, key, 30 + idx, 40 + idx),
+    )
+
+db.execute(
+    """INSERT INTO task_raw_retirement_members (
+           retirement_decision_id, member_sequence, body_object_key, body_bytes,
+           body_sha256_hex, receipt_object_key, body_deleted_at_ms, receipt_deleted_at_ms
+       ) VALUES (
+           'dec-task-v1-queued-v2-member', 0, 'v2/ingest/exec-1/1/aa/body.carrpk',
+           10, printf('%064d', 99), 'raw/receipts/prequeued.json', 1234, NULL
+       )"""
+)
+
+pend_rows = [r[0] for r in db.execute(pend_sql, (now_ms, 16, 1, 10)).fetchall()]
+assert pend_rows == ["dec-task-v1-ok", "dec-task-v1-upper"], f"unexpected pending decisions: {pend_rows}"
+
+# M3: Sub-second live-clock lease expiry MUST reject a lease expired within the
+# SAME whole second (even when request timestamp predates expiry).
+while True:
+    cur_ms = int(time.time() * 1000)
+    if cur_ms % 1000 >= 200:
+        same_sec_expired_ms = (cur_ms // 1000) * 1000 + 50
+        break
+    time.sleep(0.05)
+stale_req_ms = same_sec_expired_ms - 10
+db.execute(
+    "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:subsec', lease_expires_at_ms = ? WHERE worker_id = 'raw-retention'",
+    (same_sec_expired_ms,),
+)
+assert db.execute(claim_lease_sql, ("cutover:claim-check", future_lease_ms, stale_req_ms)).rowcount == 1
+db.execute(
+    "UPDATE task_raw_retention_worker SET lease_owner = 'cutover:subsec', lease_expires_at_ms = ? WHERE worker_id = 'raw-retention'",
+    (same_sec_expired_ms,),
+)
+for label, bad_subsec_sql, params in [
+    (
+        "quarantine subsec expired lease",
+        "INSERT INTO task_raw_retirement_v2_quarantines VALUES ('task-v1-ok', 1, 'dec-task-v1-ok', ?, 'cutover:subsec', 'subsec test')",
+        (stale_req_ms,),
+    ),
+    (
+        "opt-in subsec expired lease",
+        "INSERT INTO dataset_retention_owners VALUES ('ds-v2-key', 'v2_quorum_controller', 'hold-subsec', 'cutover:subsec', ?, 'subsec test')",
+        (stale_req_ms,),
+    ),
+]:
+    db.execute("INSERT OR IGNORE INTO retention_holds VALUES ('hold-subsec', 'dataset', 'ds-v2-key', 'subsec', 'test', 1, NULL, NULL)")
+    try:
+        db.execute(bad_subsec_sql, params)
+    except sqlite3.IntegrityError:
+        pass
+    else:
+        raise AssertionError(f"sub-second expired lease was accepted for [{label}]")
+db.execute("DELETE FROM retention_holds WHERE retention_hold_id = 'hold-subsec'")
+
+# Acquire live cutover:* lease using exact production CLAIM_CUTOVER_LEASE_SQL / RELEASE_CUTOVER_LEASE_SQL.
+db.execute(
+    "UPDATE task_raw_retention_worker SET lease_owner = '0123456789abcdef0123456789abcdef', lease_expires_at_ms = ? WHERE worker_id = 'raw-retention'",
+    (future_lease_ms,),
+)
+assert db.execute(claim_lease_sql, ("cutover:lease2", future_lease_ms, now_ms)).rowcount == 0
+db.execute("UPDATE task_raw_retention_worker SET lease_expires_at_ms = 0 WHERE worker_id = 'raw-retention'")
+assert db.execute(claim_lease_sql, ("cutover:lease2", future_lease_ms, now_ms)).rowcount == 1
+assert db.execute(release_lease_sql, ("cutover:wrong",)).rowcount == 0
+
+# Explicit v1_hawk_only owner row opts into v2_quorum_controller -> open receipt auto-settles (M4)!
+assert db.execute(optin_hold_sql, ("hold-ds-v1-optin", "ds-v1-explicit-optin", "explicit v1->v2 opt-in", "operator", now_ms, "cutover:lease2")).rowcount == 1
+assert db.execute(optin_owner_sql, ("ds-v1-explicit-optin", "hold-ds-v1-optin", "cutover:lease2", now_ms, "explicit v1->v2 opt-in")).rowcount == 1
+assert db.execute(
+    "SELECT retention_owner, hold_id, cutover_lease_owner FROM dataset_retention_owners WHERE dataset_id = 'ds-v1-explicit-optin'"
+).fetchone() == ("v2_quorum_controller", "hold-ds-v1-optin", "cutover:lease2")
+assert db.execute(
+    "SELECT raw_retention_settled FROM task_materialization_receipts WHERE task_id = 'task-v1-explicit-open'"
+).fetchone() == (1,)
+
+# Leased idempotent replay on an already-opted-in dataset succeeds with 0 changes!
+assert db.execute(optin_hold_sql, ("hold-ds-v1-optin", "ds-v1-explicit-optin", "idempotent replay", "operator", now_ms, "cutover:lease2")).rowcount == 0
+assert db.execute(optin_owner_sql, ("ds-v1-explicit-optin", "hold-ds-v1-optin", "cutover:lease2", now_ms, "idempotent replay")).rowcount == 0
+
+# Atomic in-batch audit writes ONLY for winning (lease_owner, opted_in_at_ms) while lease is live!
+assert db.execute(optin_audit_sql, ("audit-optin-wrong", "operator", "opt_in_v2_dataset_retention", "ds-v1-explicit-optin", "{}", now_ms, "cutover:wrong")).rowcount == 0
+assert db.execute(optin_audit_sql, ("audit-optin-wrong-ts", "operator", "opt_in_v2_dataset_retention", "ds-v1-explicit-optin", "{}", now_ms + 5000, "cutover:lease2")).rowcount == 0
+assert db.execute(optin_audit_sql, ("audit-optin-ok", "operator", "opt_in_v2_dataset_retention", "ds-v1-explicit-optin", "{}", now_ms, "cutover:lease2")).rowcount == 1
+assert db.execute(optin_audit_sql, ("audit-optin-ok", "operator", "opt_in_v2_dataset_retention", "ds-v1-explicit-optin", "{}", now_ms, "cutover:lease2")).rowcount == 0
+
+# M1: After lease release, retrying with the winning lease identifier and EITHER
+# the original timestamp OR a later timestamp inserts 0 audit rows!
+assert db.execute(release_lease_sql, ("cutover:lease2",)).rowcount == 1
+assert db.execute(optin_audit_sql, ("audit-post-release-1", "operator", "opt_in_v2_dataset_retention", "ds-v1-explicit-optin", "{}", now_ms, "cutover:lease2")).rowcount == 0
+assert db.execute(optin_audit_sql, ("audit-post-release-2", "operator", "opt_in_v2_dataset_retention", "ds-v1-explicit-optin", "{}", now_ms + 5000, "cutover:lease2")).rowcount == 0
+
+# Re-acquire cutover lease for remaining tests.
+assert db.execute(claim_lease_sql, ("cutover:lease3", future_lease_ms, now_ms)).rowcount == 1
+
+# V2 ownership metadata (audit_reason, opted_in_at_ms) MUST also be immutable!
+for bad_owner_mut in [
+    "UPDATE dataset_retention_owners SET audit_reason = 'tampered' WHERE dataset_id = 'ds-v1-explicit-optin'",
+    "UPDATE dataset_retention_owners SET opted_in_at_ms = 1 WHERE dataset_id = 'ds-v1-explicit-optin'",
+]:
+    try:
+        db.execute(bad_owner_mut)
+    except sqlite3.IntegrityError:
+        pass
+    else:
+        raise AssertionError(f"V2 owner metadata tamper succeeded: {bad_owner_mut}")
+
+# Unleased / wrong-lease opt-in changes 0 rows on already-opted-in dataset!
+assert db.execute(optin_hold_sql, ("hold-ds-v1-optin", "ds-v1-explicit-optin", "unleased", "operator", now_ms, "cutover:wrong")).rowcount == 0
+assert db.execute(optin_owner_sql, ("ds-v1-explicit-optin", "hold-ds-v1-optin", "cutover:wrong", now_ms, "unleased")).rowcount == 0
+
+# H2: Single-batch atomicity — when quarantine + ownership run in one savepoint
+# and ownership fails (e.g. missing dataset or non-qualifying hold), rollback
+# leaves ZERO quarantine markers and keeps the V1 decision delete_requested!
+db.execute("SAVEPOINT h2_rollback_test")
+try:
+    assert db.execute(quarantine_ins_sql, (now_ms, "cutover:lease3", "atomic rollback test", "ds-quarantine")).rowcount == 1
+    assert db.execute(quarantine_upd_sql, ('{"quarantined":true}', now_ms, "cutover:lease3", "ds-quarantine")).rowcount == 1
+    db.execute(optin_owner_sql, ("ds-quarantine", "hold-nonexistent", "cutover:lease3", now_ms, "atomic rollback test"))
+except sqlite3.IntegrityError:
+    db.execute("ROLLBACK TO h2_rollback_test")
+    db.execute("RELEASE h2_rollback_test")
+else:
+    raise AssertionError("OPT_IN_OWNER_SQL with non-existent hold should have aborted the batch")
+assert db.execute("SELECT COUNT(*) FROM task_raw_retirement_v2_quarantines WHERE task_id = 'task-v1-queued-v2-member'").fetchone() == (0,)
+assert db.execute("SELECT decision, blocker_code FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec-task-v1-queued-v2-member'").fetchone() == ("delete_requested", None)
+
+# H2: Embedded NUL in quarantine audit_reason also rejected by CHECK constraint.
+try:
+    db.execute(quarantine_ins_sql, (now_ms, "cutover:lease3", "bad\x00reason", "ds-quarantine"))
+except sqlite3.IntegrityError:
+    pass
+else:
+    raise AssertionError("quarantine accepted embedded NUL in audit_reason")
+
+# Pre-existing qualifying hold (re-entrancy) works cleanly; historical released
+# hold fails OPT_IN_OWNER_SQL (triggering fresh hold allocation in handler — M7).
+db.execute("INSERT INTO datasets VALUES ('ds-reentrant', 'src-v2', 'reentrant', 'apac', '{}', 1, 'active', 1, 1)")
+db.execute("INSERT INTO retention_holds VALUES ('hold-ds-reentrant', 'dataset', 'ds-reentrant', 'preexisting', 'operator', 1, NULL, NULL)")
+assert db.execute(optin_hold_sql, ("hold-ds-reentrant", "ds-reentrant", "reentrant cutover", "operator", now_ms, "cutover:lease3")).rowcount == 0
+assert db.execute(optin_owner_sql, ("ds-reentrant", "hold-ds-reentrant", "cutover:lease3", now_ms, "reentrant cutover")).rowcount == 1
+
+db.execute("INSERT INTO datasets VALUES ('ds-hist-hold', 'src-v2', 'hist', 'apac', '{}', 1, 'active', 1, 1)")
+db.execute("INSERT INTO retention_holds VALUES ('hold-hist-released', 'dataset', 'ds-hist-hold', 'old released', 'operator', 1, NULL, 99)")
+try:
+    db.execute(optin_owner_sql, ("ds-hist-hold", "hold-hist-released", "cutover:lease3", now_ms, "should reject historical hold"))
+except sqlite3.IntegrityError:
+    pass
+else:
+    raise AssertionError("historical released hold must not satisfy V2 ownership")
+assert db.execute(optin_hold_sql, ("hold-hist-fresh", "ds-hist-hold", "fresh hold after historical", "operator", now_ms, "cutover:lease3")).rowcount == 1
+assert db.execute(optin_owner_sql, ("ds-hist-hold", "hold-hist-fresh", "cutover:lease3", now_ms, "fresh hold after historical")).rowcount == 1
+
+# Quarantine fenced decision on ds-quarantine!
+assert db.execute(quarantine_ins_sql, (now_ms, "cutover:wrong", "wrong lease", "ds-quarantine")).rowcount == 0
+assert db.execute(quarantine_ins_sql, (now_ms, "cutover:lease3", "cutover quarantine", "ds-quarantine")).rowcount == 1
+assert db.execute(quarantine_upd_sql, ('{"quarantined":true}', now_ms, "cutover:lease3", "ds-quarantine")).rowcount == 1
+assert db.execute(quarantine_audit_sql, ("audit-q-ok", "ds-quarantine", '{"quarantined":true}', now_ms, "cutover:lease3")).rowcount == 1
+assert db.execute("SELECT blocker_code FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec-task-v1-queued-v2-member'").fetchone() == ("v2_staging_namespace_fenced",)
+
+# H1: Two direct-mirror datasets sharing physical (bucket, body_object_key, receipt_object_key).
+db.execute("INSERT INTO datasets VALUES ('ds-shared-v1', 'src-v2', 'shared-v1', 'apac', '{}', 1, 'active', 1, 1)")
+db.execute(
+    """INSERT INTO tasks (
+           task_id, task_kind, task_schema, source, dataset, source_region,
+           observation_id, member_set_root_hex, member_count, source_bytes,
+           destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+           not_before_ms, deadline_ms, state, idempotency_key, created_by,
+           audit_reason, created_at_ms, updated_at_ms
+       ) VALUES (
+           'task-shared-v1', 'catalog.raw_transfer', 1, 'src-v2', 'ds-shared-v1', 'apac',
+           'obs', printf('%064d', 888), 1, 10, 10, 20, 1000,
+           0, ?, 'verified', 'idem-shared-v1', 'test', 'shared key test', 1, 1
+       )""",
+    (future_lease_ms,),
+)
+db.execute(
+    """INSERT INTO task_materialization_receipts (
+           task_id, attempt, hawk_executor_id, hawk_executor_generation,
+           receipt_schema, upload_set_bucket, upload_set_object_key,
+           upload_set_bytes, upload_set_sha256_hex, segment_count,
+           materialized_bytes, local_logical_path, receipt_sha256_hex,
+           accepted_at_ms, raw_retention_settled
+       ) VALUES (
+           'task-shared-v1', 1, 'hawk', 1,
+           'carrack-direct-mirror-materialization/v1', 'bucket', 'raw/shared/manifest-b.json',
+           10, printf('%064d', 889), 1,
+           10, '/var/lib/carrack/raw', printf('%064d', 890),
+           100, 0
+       )"""
+)
+db.execute(
+    """INSERT INTO task_raw_retirement_decisions (
+           retirement_decision_id, task_id, attempt, policy_id,
+           policy_generation, upload_set_bucket, upload_set_object_key,
+           upload_set_bytes, upload_set_sha256_hex, member_count,
+           member_root_sha256_hex, decision, explanation_json,
+           delete_not_before_ms, evaluated_at_ms, retry_count,
+           validator_revision
+       ) VALUES (
+           'dec-shared-v1', 'task-shared-v1', 1, 'phase1-check', 1, 'bucket',
+           'raw/shared/manifest-b.json', 10, printf('%064d', 891), 1, printf('%064d', 892),
+           'delete_requested', '{}', 1000, 100, 0, 2
+       )"""
+)
+db.execute(
+    """INSERT INTO task_raw_retirement_members (
+           retirement_decision_id, member_sequence, body_object_key, body_bytes,
+           body_sha256_hex, receipt_object_key, body_deleted_at_ms, receipt_deleted_at_ms
+       ) VALUES
+           ('dec-task-v1-ok', 0, 'raw/shared/mirror-body.zst', 10, printf('%064d', 893), 'raw/shared/mirror-receipt.json', NULL, NULL),
+           ('dec-shared-v1', 0, 'raw/shared/mirror-body.zst', 10, printf('%064d', 893), 'raw/shared/mirror-receipt.json', NULL, NULL)"""
+)
+assert "dec-shared-v1" in [r[0] for r in db.execute(pend_sql, (now_ms, 16, 1, 10)).fetchall()]
+assert db.execute(protected_keys_sql, ("bucket", '["raw/shared/mirror-body.zst"]', now_ms, "task-shared-v1")).fetchone() is None
+
+# Quarantine ds-v1 under an operator hold -> dec-shared-v1 on ds-shared-v1 MUST immediately
+# become ineligible AND PROTECTED_OBJECT_KEYS_SQL MUST refuse deletion of shared body/receipt!
+db.execute("INSERT INTO retention_holds VALUES ('hold-op-ds-v1', 'dataset', 'ds-v1', 'operator hold before cutover', 'operator', 1, NULL, NULL)")
+assert db.execute(quarantine_ins_sql, (now_ms, "cutover:lease3", "freeze held v1 decisions", "ds-v1")).rowcount == 2
+assert db.execute(quarantine_upd_sql, ('{"quarantined":true}', now_ms, "cutover:lease3", "ds-v1")).rowcount == 2
+assert db.execute("SELECT blocker_code FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec-task-v1-ok'").fetchone() == ("v2_cutover_quarantined",)
+assert db.execute(retry_cand_sql, ("task-v1-ok", now_ms)).fetchall() == []
+assert "dec-shared-v1" not in [r[0] for r in db.execute(pend_sql, (now_ms, 16, 1, 10)).fetchall()]
+assert db.execute(protected_keys_sql, ("bucket", '["raw/shared/mirror-body.zst"]', now_ms, "task-shared-v1")).fetchone() == (1,)
+assert db.execute(protected_keys_sql, ("bucket", '["raw/shared/mirror-receipt.json"]', now_ms, "task-shared-v1")).fetchone() == (1,)
+assert db.execute(protected_keys_sql, ("bucket", '["raw/api/v2/manifest.json"]', now_ms, "task-shared-v1")).fetchone() == (1,)
+assert db.execute(optin_hold_sql, ("hold-ds-v1-v2", "ds-v1", "cutover under hold", "operator", now_ms, "cutover:lease3")).rowcount == 1
+assert db.execute(optin_owner_sql, ("ds-v1", "hold-ds-v1-v2", "cutover:lease3", now_ms, "cutover under hold")).rowcount == 1
+
+# H4: Cross-task INSERT OR REPLACE colliding on retirement_decision_id, rowid,
+# UPDATE OR REPLACE from another decision, non-quarantined blocker replacement,
+# DELETE of protected decision, and mutation/deletion of frozen quarantined members
+# MUST ALL ABORT under BOTH recursive_triggers OFF and ON!
+quarantined_rowid = db.execute(
+    "SELECT rowid FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec-task-v1-ok'"
+).fetchone()[0]
+quarantined_member_rowid = db.execute(
+    "SELECT rowid FROM task_raw_retirement_members WHERE retirement_decision_id = 'dec-task-v1-ok' AND member_sequence = 0"
+).fetchone()[0]
+
+db.execute(
+    """INSERT INTO task_raw_retirement_decisions (
+           retirement_decision_id, task_id, attempt, policy_id,
+           policy_generation, upload_set_bucket, upload_set_object_key,
+           upload_set_bytes, upload_set_sha256_hex, member_count,
+           member_root_sha256_hex, decision, blocker_code, explanation_json,
+           delete_not_before_ms, evaluated_at_ms, retry_count,
+           validator_revision
+       ) VALUES (
+           'dec-markerless-blocker', 'task-shared-v1', 2, 'phase1-check', 1, 'bucket',
+           'raw/shared/manifest-m.json', 10, printf('%064d', 895), 1, printf('%064d', 896),
+           'blocked', 'v2_cutover_quarantined', '{}', 1000, 100, 0, 2
+       )"""
+)
+
+for recursive in ("OFF", "ON"):
+    db.execute(f"PRAGMA recursive_triggers = {recursive}")
+    for label, bad_sql in [
+        ("clear v2_staging_namespace_fenced",
+         "UPDATE task_raw_retirement_decisions SET blocker_code = 'other' WHERE retirement_decision_id = 'dec-task-v1-queued-v2-member'"),
+        ("clear v2_cutover_quarantined",
+         "UPDATE task_raw_retirement_decisions SET blocker_code = 'other' WHERE retirement_decision_id = 'dec-task-v1-ok'"),
+        ("flip between protected blocker codes",
+         "UPDATE task_raw_retirement_decisions SET blocker_code = 'v2_staging_namespace_fenced' WHERE retirement_decision_id = 'dec-task-v1-ok'"),
+        ("update quarantine ledger",
+         "UPDATE task_raw_retirement_v2_quarantines SET audit_reason = 'tamper' WHERE task_id = 'task-v1-queued-v2-member'"),
+        ("delete quarantine ledger",
+         "DELETE FROM task_raw_retirement_v2_quarantines WHERE task_id = 'task-v1-queued-v2-member'"),
+        ("INSERT OR REPLACE on (task_id, attempt)",
+         "INSERT OR REPLACE INTO task_raw_retirement_decisions (retirement_decision_id, task_id, attempt, policy_id, policy_generation, upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex, member_count, member_root_sha256_hex, decision, explanation_json, delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision) VALUES ('dec-requeue', 'task-v1-queued-v2-member', 1, 'phase1-check', 1, 'bucket', 'raw/upload-sets/prequeued.json', 10, printf('%064d', 33), 1, printf('%064d', 43), 'delete_requested', '{}', 1000, 100, 0, 2)"),
+        ("H4 cross-task INSERT OR REPLACE colliding on quarantined retirement_decision_id",
+         "INSERT OR REPLACE INTO task_raw_retirement_decisions (retirement_decision_id, task_id, attempt, policy_id, policy_generation, upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex, member_count, member_root_sha256_hex, decision, explanation_json, delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision) VALUES ('dec-task-v1-ok', 'task-shared-v1', 99, 'phase1-check', 1, 'bucket', 'raw/shared/hijack.json', 10, printf('%064d', 901), 1, printf('%064d', 902), 'delete_requested', '{}', 1000, 100, 0, 2)"),
+        ("H4 cross-task INSERT OR REPLACE colliding on positive rowid",
+         f"INSERT OR REPLACE INTO task_raw_retirement_decisions (rowid, retirement_decision_id, task_id, attempt, policy_id, policy_generation, upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex, member_count, member_root_sha256_hex, decision, explanation_json, delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision) VALUES ({quarantined_rowid}, 'dec-rowid-hijack', 'task-shared-v1', 98, 'phase1-check', 1, 'bucket', 'raw/shared/hijack.json', 10, printf('%064d', 903), 1, printf('%064d', 904), 'delete_requested', '{{}}', 1000, 100, 0, 2)"),
+        ("H4 explicit rowid = -1 rejected",
+         "INSERT INTO task_raw_retirement_decisions (rowid, retirement_decision_id, task_id, attempt, policy_id, policy_generation, upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex, member_count, member_root_sha256_hex, decision, explanation_json, delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision) VALUES (-1, 'dec-neg-rowid', 'task-shared-v1', 97, 'phase1-check', 1, 'bucket', 'raw/shared/neg.json', 10, printf('%064d', 905), 1, printf('%064d', 906), 'blocked', '{}', 1000, 100, 0, 2)"),
+        ("H4 UPDATE OR REPLACE colliding onto quarantined retirement_decision_id",
+         "UPDATE OR REPLACE task_raw_retirement_decisions SET retirement_decision_id = 'dec-task-v1-ok' WHERE retirement_decision_id = 'dec-shared-v1'"),
+        ("H4 UPDATE OR REPLACE colliding onto quarantined rowid",
+         f"UPDATE OR REPLACE task_raw_retirement_decisions SET rowid = {quarantined_rowid} WHERE retirement_decision_id = 'dec-shared-v1'"),
+        ("H4 replace markerless v2_cutover_quarantined blocker",
+         "INSERT OR REPLACE INTO task_raw_retirement_decisions (retirement_decision_id, task_id, attempt, policy_id, policy_generation, upload_set_bucket, upload_set_object_key, upload_set_bytes, upload_set_sha256_hex, member_count, member_root_sha256_hex, decision, explanation_json, delete_not_before_ms, evaluated_at_ms, retry_count, validator_revision) VALUES ('dec-markerless-blocker', 'task-shared-v1', 96, 'phase1-check', 1, 'bucket', 'raw/shared/clear.json', 10, printf('%064d', 907), 1, printf('%064d', 908), 'delete_requested', '{}', 1000, 100, 0, 2)"),
+        ("H4 DELETE protected decision",
+         "DELETE FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec-task-v1-ok'"),
+        ("H4 DELETE markerless protected decision",
+         "DELETE FROM task_raw_retirement_decisions WHERE retirement_decision_id = 'dec-markerless-blocker'"),
+        ("H4 INSERT member into quarantined decision",
+         "INSERT INTO task_raw_retirement_members VALUES ('dec-task-v1-ok', 1, 'raw/extra.zst', 10, printf('%064d', 909), 'raw/extra.json', NULL, NULL)"),
+        ("H4 UPDATE frozen quarantined member checkpoint",
+         "UPDATE task_raw_retirement_members SET body_deleted_at_ms = 9999 WHERE retirement_decision_id = 'dec-task-v1-ok'"),
+        ("H4 DELETE frozen quarantined member",
+         "DELETE FROM task_raw_retirement_members WHERE retirement_decision_id = 'dec-task-v1-ok'"),
+        ("F3 INSERT OR REPLACE member colliding on frozen rowid",
+         f"INSERT OR REPLACE INTO task_raw_retirement_members (rowid, retirement_decision_id, member_sequence, body_object_key, body_bytes, body_sha256_hex, receipt_object_key, body_deleted_at_ms, receipt_deleted_at_ms) VALUES ({quarantined_member_rowid}, 'dec-shared-v1', 99, 'raw/hijack.zst', 10, printf('%064d', 911), 'raw/hijack.json', NULL, NULL)"),
+        ("F3 UPDATE OR REPLACE member colliding on frozen rowid",
+         f"UPDATE OR REPLACE task_raw_retirement_members SET rowid = {quarantined_member_rowid} WHERE retirement_decision_id = 'dec-shared-v1' AND member_sequence = 0"),
+        ("F3 explicit non-positive rowid on members rejected",
+         "INSERT INTO task_raw_retirement_members (rowid, retirement_decision_id, member_sequence, body_object_key, body_bytes, body_sha256_hex, receipt_object_key, body_deleted_at_ms, receipt_deleted_at_ms) VALUES (-1, 'dec-shared-v1', 98, 'raw/neg.zst', 10, printf('%064d', 912), 'raw/neg.json', NULL, NULL)"),
+    ]:
+        try:
+            db.execute(bad_sql)
+        except sqlite3.IntegrityError:
+            pass
+        else:
+            raise AssertionError(f"quarantine protection bypassed ({recursive}) [{label}]: {bad_sql}")
+
+db.execute("PRAGMA recursive_triggers = OFF")
+assert db.execute(retry_cand_sql, ("task-v1-queued-v2-member", now_ms)).fetchall() == []
+assert db.execute(optin_hold_sql, ("hold-ds-q", "ds-quarantine", "cutover", "operator", now_ms, "cutover:lease3")).rowcount == 1
+assert db.execute(optin_owner_sql, ("ds-quarantine", "hold-ds-q", "cutover:lease3", now_ms, "cutover")).rowcount == 1
+assert db.execute(release_lease_sql, ("cutover:lease3",)).rowcount == 1
+
+
+# F2: Direct-mirror cross-dataset namespace exclusivity triggers (0111) AND
+# pre-delete fail-closed protection for an un-frozen V2/held dataset with ZERO
+# task_raw_retirement_members rows!
+db.execute("INSERT INTO datasets VALUES ('ds-mirror-a', 'src-v2', 'mirror-a', 'apac', '{}', 1, 'active', 1, 1)")
+db.execute("INSERT INTO datasets VALUES ('ds-mirror-b', 'src-v2', 'mirror-b', 'apac', '{}', 1, 'active', 1, 1)")
+db.execute(
+    """INSERT INTO storage_pools (
+           storage_pool_id, name, provider, bucket_name, location_hint,
+           jurisdiction, failure_domain, status, write_priority, created_at_ms, updated_at_ms
+       ) VALUES ('pool-mirror-check', 'Mirror Check Pool', 'cloudflare-r2', 'bucket', 'apac', NULL, 'r2:apac', 'active', 1, 1, 1)"""
+)
+db.execute(
+    """INSERT INTO catalogs (
+           catalog_id, dataset_id, source_bucket, source_scope_digest_hex,
+           policy_generation, active_generation, committed_sequence,
+           committed_state_root_hex, state, created_at_ms, updated_at_ms
+       ) VALUES
+           ('cat-mirror-a', 'ds-mirror-a', 's3-shared-src', printf('%064d', 701), 1, 1, 0, NULL, 'active', 1, 1),
+           ('cat-mirror-b', 'ds-mirror-b', 's3-shared-src', printf('%064d', 702), 1, 1, 0, NULL, 'active', 1, 1)"""
+)
+db.execute(
+    """INSERT INTO catalog_raw_transfer_policies (
+           catalog_id, policy_generation, state, destination_storage_pool_id,
+           destination_prefix, maximum_batch_objects, maximum_batch_source_bytes,
+           maximum_batch_manifest_bytes, maximum_input_records, maximum_plan_source_bytes,
+           created_by, audit_reason, created_at_ms,
+           planner_release_sha256_hex, maximum_planning_ms, executor_pool_id,
+           maximum_observation_age_ms, placement_ttl_ms, task_runtime_limit_ms,
+           task_deadline_ms, network_budget_basis_points, drain_existing
+       ) VALUES (
+           'cat-mirror-a', 1, 'active', 'pool-mirror-check',
+           'raw/hl-mirror', 100, 1000000, 100000, 1000, 1000000,
+           'test', 'dataset a exclusive namespace', 1,
+           printf('%064d', 703), 60000, NULL, 60000, 60000, 60000, 120000, 21000, 0
+       )"""
+)
+# Overlapping active policy for another dataset in same (bucket, source_bucket, prefix) MUST ABORT!
+for bad_prefix in ("raw/hl-mirror", "raw/hl-mirror/sub", "raw"):
+    try:
+        db.execute(
+            """INSERT INTO catalog_raw_transfer_policies (
+                   catalog_id, policy_generation, state, destination_storage_pool_id,
+                   destination_prefix, maximum_batch_objects, maximum_batch_source_bytes,
+                   maximum_batch_manifest_bytes, maximum_input_records, maximum_plan_source_bytes,
+                   created_by, audit_reason, created_at_ms,
+                   planner_release_sha256_hex, maximum_planning_ms, executor_pool_id,
+                   maximum_observation_age_ms, placement_ttl_ms, task_runtime_limit_ms,
+                   task_deadline_ms, network_budget_basis_points, drain_existing
+               ) VALUES (
+                   'cat-mirror-b', 1, 'active', 'pool-mirror-check',
+                   ?, 100, 1000000, 100000, 1000, 1000000,
+                   'test', 'overlap must abort', 1,
+                   printf('%064d', 704), 60000, NULL, 60000, 60000, 60000, 120000, 21000, 0
+               )""",
+            (bad_prefix,),
+        )
+    except sqlite3.IntegrityError:
+        pass
+    else:
+        raise AssertionError(f"overlapping raw-transfer policy prefix [{bad_prefix}] was not rejected")
+
+# Cross-source_bucket physical prefix nesting (raw/hl-mirror/s3-shared-src/sub) MUST ABORT,
+# while a disjoint source_bucket under the same destination_prefix is ALLOWED!
+db.execute("INSERT INTO datasets VALUES ('ds-mirror-c', 'src-v2', 'mirror-c', 'apac', '{}', 1, 'active', 1, 1)")
+db.execute(
+    """INSERT INTO catalogs (
+           catalog_id, dataset_id, source_bucket, source_scope_digest_hex,
+           policy_generation, active_generation, committed_sequence,
+           committed_state_root_hex, state, created_at_ms, updated_at_ms
+       ) VALUES
+           ('cat-mirror-c-nest', 'ds-mirror-c', 'sub', printf('%064d', 709), 1, 1, 0, NULL, 'active', 1, 1),
+           ('cat-mirror-c-disjoint', 'ds-mirror-c', 's3-other-src', printf('%064d', 710), 1, 1, 0, NULL, 'active', 1, 1)"""
+)
+try:
+    db.execute(
+        """INSERT INTO catalog_raw_transfer_policies (
+               catalog_id, policy_generation, state, destination_storage_pool_id,
+               destination_prefix, maximum_batch_objects, maximum_batch_source_bytes,
+               maximum_batch_manifest_bytes, maximum_input_records, maximum_plan_source_bytes,
+               created_by, audit_reason, created_at_ms,
+               planner_release_sha256_hex, maximum_planning_ms, executor_pool_id,
+               maximum_observation_age_ms, placement_ttl_ms, task_runtime_limit_ms,
+               task_deadline_ms, network_budget_basis_points, drain_existing
+           ) VALUES (
+               'cat-mirror-c-nest', 1, 'active', 'pool-mirror-check',
+               'raw/hl-mirror/s3-shared-src', 100, 1000000, 100000, 1000, 1000000,
+               'test', 'cross-source_bucket nested prefix must abort', 1,
+               printf('%064d', 711), 60000, NULL, 60000, 60000, 60000, 120000, 21000, 0
+           )"""
+    )
+except sqlite3.IntegrityError:
+    pass
+else:
+    raise AssertionError("cross-source_bucket nested physical prefix was not rejected")
+
+db.execute(
+    """INSERT INTO catalog_raw_transfer_policies (
+           catalog_id, policy_generation, state, destination_storage_pool_id,
+           destination_prefix, maximum_batch_objects, maximum_batch_source_bytes,
+           maximum_batch_manifest_bytes, maximum_input_records, maximum_plan_source_bytes,
+           created_by, audit_reason, created_at_ms,
+           planner_release_sha256_hex, maximum_planning_ms, executor_pool_id,
+           maximum_observation_age_ms, placement_ttl_ms, task_runtime_limit_ms,
+           task_deadline_ms, network_budget_basis_points, drain_existing
+       ) VALUES (
+           'cat-mirror-c-disjoint', 1, 'active', 'pool-mirror-check',
+           'raw/hl-mirror', 100, 1000000, 100000, 1000, 1000000,
+           'test', 'distinct source_bucket under shared prefix is disjoint', 1,
+           printf('%064d', 712), 60000, NULL, 60000, 60000, 60000, 120000, 21000, 0
+       )"""
+)
+
+# Protect ds-mirror-a with an active dataset hold (ZERO decisions, ZERO frozen members!)
+# and verify a V1 decision in ds-mirror-b touching raw/hl-mirror/s3-shared-src/* fails closed!
+db.execute(
+    "INSERT INTO retention_holds VALUES ('hold-unfrozen-mirror-a', 'dataset', 'ds-mirror-a', 'held dataset with zero members', 'op', 1, NULL, NULL)"
+)
+db.execute(
+    """INSERT INTO tasks (
+           task_id, task_kind, task_schema, source, dataset, source_region,
+           observation_id, member_set_root_hex, member_count, source_bytes,
+           destination_bytes_limit, network_bytes_limit, runtime_limit_ms,
+           not_before_ms, deadline_ms, state, idempotency_key, created_by,
+           audit_reason, created_at_ms, updated_at_ms
+       ) VALUES (
+           'task-mirror-b-v1', 'catalog.raw_transfer', 1, 'src-v2', 'ds-mirror-b', 'apac',
+           'obs', printf('%064d', 705), 1, 10, 10, 20, 1000,
+           0, ?, 'verified', 'idem-mirror-b-v1', 'test', 'unfrozen overlap test', 1, 1
+       )""",
+    (future_lease_ms,),
+)
+db.execute(
+    """INSERT INTO task_raw_retirement_decisions (
+           retirement_decision_id, task_id, attempt, policy_id,
+           policy_generation, upload_set_bucket, upload_set_object_key,
+           upload_set_bytes, upload_set_sha256_hex, member_count,
+           member_root_sha256_hex, decision, explanation_json,
+           delete_not_before_ms, evaluated_at_ms, retry_count,
+           validator_revision
+       ) VALUES (
+           'dec-mirror-b-v1', 'task-mirror-b-v1', 1, 'phase1-check', 1, 'bucket',
+           'raw/other-manifests/b.json', 10, printf('%064d', 706), 1, printf('%064d', 707),
+           'delete_requested', '{}', 1000, 100, 0, 2
+       )"""
+)
+db.execute(
+    """INSERT INTO task_raw_retirement_members (
+           retirement_decision_id, member_sequence, body_object_key, body_bytes,
+           body_sha256_hex, receipt_object_key, body_deleted_at_ms, receipt_deleted_at_ms
+       ) VALUES (
+           'dec-mirror-b-v1', 0, 'raw/hl-mirror/s3-shared-src/2026/file.zst', 10,
+           printf('%064d', 708), 'raw/other-manifests/b.receipt.json', NULL, NULL
+       )"""
+)
+assert "dec-mirror-b-v1" not in [r[0] for r in db.execute(pend_sql, (now_ms, 16, 1, 10)).fetchall()]
+assert db.execute(
+    protected_keys_sql,
+    ("bucket", '["raw/hl-mirror/s3-shared-src/2026/file.zst"]', now_ms, "task-mirror-b-v1"),
+).fetchone() == (1,)
+
+db.execute("ROLLBACK")
+PY
+
+test -z "$(sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" 'PRAGMA foreign_key_check;')"
+echo "V2 Phase 1 SQLite & DDL contract checks passed."

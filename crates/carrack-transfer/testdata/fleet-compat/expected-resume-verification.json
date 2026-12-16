@@ -1,0 +1,12 @@
+{
+  "schema": "carrack-resume-verification/v1",
+  "run_id": "compat-resume",
+  "manifest_sha256": "aef7a122edbc905692ea6546ea35f638f090b45cc664e2b5420dc3dcd57582d4",
+  "shard_index": 0,
+  "shard_count": 1,
+  "selected_objects": 3,
+  "completed_objects": 2,
+  "prior_source_bytes": 9,
+  "prior_destination_bytes": 5,
+  "requires_no_network_clients": true
+}

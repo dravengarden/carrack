@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Run the scanner against a disposable index, including a staged-only leak.
+set -euo pipefail
+repo=$(mktemp -d)
+trap 'rm -rf -- "$repo"' EXIT
+mkdir -p "$repo/ops" "$repo/config" "$repo/machines/instances"
+cp ops/check-public-hygiene "$repo/ops/"
+cd "$repo"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+git init -q
+printf '%032d.r2.cloudflarestorage.com\n' 0 >config/example
+echo 'arn:aws:iam::123456789012:role/example' >>config/example
+echo 'http://127.0.0.1:4318/v1/logs' >wrangler.production.example.jsonc
+ops/check-public-hygiene >/dev/null
+
+printf '%032x.r2.cloudflarestorage.com\n' 99 >index-only
+git add index-only
+echo clean >index-only
+printf 'binary\0http://10.%s:4318/adjacent-value' '22.33.44' >binary
+printf 'arn:aws:iam::%012d:role/sample\n' 42 >config/account
+printf '%08x-1111-2222-3333-%012d\n' 1 2 >config/service.json
+fixture_user=synthetic
+ln -s "/home/$fixture_user/data" link
+printf 'ssh://%s@example.org/repo\n' git >flake.lock
+touch wrangler.production.jsonc machines/instances/example.json
+if ops/check-public-hygiene >result 2>&1; then
+    echo 'scanner accepted deployment fixtures' >&2
+    exit 1
+fi
+for path in staged:index-only binary config/account config/service.json link flake.lock \
+            wrangler.production.jsonc machines/instances/example.json; do
+    grep -Fq "$path:" result || { echo "missing detection for $path" >&2; exit 1; }
+done
+if grep -q 'adjacent-value' result; then
+    echo 'scanner printed adjacent data' >&2
+    exit 1
+fi

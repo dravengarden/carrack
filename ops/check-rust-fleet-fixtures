@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+fixture="$repo_root/crates/carrack-transfer/testdata/fleet-compat"
+work_directory="$(mktemp -d)"
+trap 'rm -rf -- "$work_directory"' EXIT
+
+cargo build -q -p carrack-transfer \
+  --bin carrack-fleet-ledger-verify-rust \
+  --bin carrack-transfer-job-validate-rust \
+  --bin carrack-transfer-resume-verify-rust \
+  --bin carrack-transfer-worker-rust \
+  --locked
+
+"$repo_root/target/debug/carrack-transfer-worker-rust" --describe-capabilities |
+  jq -e '
+    .schema == "carrack-transfer-worker-capabilities/v1"
+    and .evidence == ["worker-events-v1"]' >/dev/null
+
+arguments=(
+  --manifest "$fixture/full.jsonl"
+  --destination-bucket destination
+  --destination-prefix sources
+  --exact-shard "0:compat-s00:3c31b121d33dc9dee2dfa59f64c863c980c56369ef461fc44c22abedd6813daf:$fixture/shard-000.jsonl:$fixture/ledger-000.jsonl"
+  --exact-shard "1:compat-s01:f2842fefb5cf1846dd4d42b76f5adcaa1ecf4d222846c1e5cde77e8e7a3155ab:$fixture/shard-001.jsonl:$fixture/ledger-001.jsonl"
+)
+"$repo_root/target/debug/carrack-fleet-ledger-verify-rust" "${arguments[@]}" |
+  jq -S . >"$work_directory/fleet.json"
+jq -S . "$fixture/expected-fleet-verification.json" >"$work_directory/expected-fleet.json"
+diff -u "$work_directory/expected-fleet.json" "$work_directory/fleet.json"
+
+"$repo_root/target/debug/carrack-transfer-job-validate-rust" \
+  --job "$fixture/job.json" \
+  --job-manifest "$fixture/full.jsonl" |
+  jq -S . >"$work_directory/job-validator.json"
+"$repo_root/target/debug/carrack-transfer-worker-rust" \
+  --validate-job-only \
+  --job "$fixture/job.json" \
+  --job-manifest "$fixture/full.jsonl" |
+  jq -S . >"$work_directory/worker-validator.json"
+jq -S . "$fixture/expected-job-validation.json" >"$work_directory/expected-job.json"
+diff -u "$work_directory/expected-job.json" "$work_directory/job-validator.json"
+diff -u "$work_directory/expected-job.json" "$work_directory/worker-validator.json"
+
+"$repo_root/target/debug/carrack-transfer-resume-verify-rust" \
+  --run-id compat-resume \
+  --manifest "$fixture/full.jsonl" \
+  --ledger "$fixture/resume-ledger.jsonl" \
+  --destination-bucket destination \
+  --destination-prefix sources \
+  --newest 0 \
+  --shard-index 0 \
+  --shard-count 1 \
+  --maximum-source-bytes 24 \
+  --maximum-destination-bytes 24 \
+  --maximum-objects 3 \
+  --maximum-object-bytes 5 |
+  jq -S . >"$work_directory/resume.json"
+jq -S . "$fixture/expected-resume-verification.json" >"$work_directory/expected-resume.json"
+diff -u "$work_directory/expected-resume.json" "$work_directory/resume.json"

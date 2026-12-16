@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -ge 4 ]] || {
+    printf 'usage: %s LEDGER OBJECT_COUNT direct|proxy CONCURRENCY...\n' "$0" >&2
+    exit 2
+}
+
+ledger=$1
+object_count=$2
+path_mode=$3
+shift 3
+
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+if [[ -z ${BENCHMARK_R2_ENDPOINT:-} ]]; then
+    : "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required when BENCHMARK_R2_ENDPOINT is unset}"
+fi
+
+[[ -f $ledger ]] || { printf 'ledger not found: %s\n' "$ledger" >&2; exit 1; }
+[[ $object_count =~ ^[1-9][0-9]*$ ]] || { printf 'OBJECT_COUNT must be positive\n' >&2; exit 2; }
+for concurrency in "$@"; do
+    [[ $concurrency =~ ^[1-9][0-9]*$ && $concurrency -le 32 ]] || {
+        printf 'CONCURRENCY must be between 1 and 32\n' >&2
+        exit 2
+    }
+done
+
+case $path_mode in
+    direct)
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+        ;;
+    proxy)
+        proxy=${CARRACK_BENCHMARK_PROXY:-http://127.0.0.1:2080}
+        [[ $proxy == http://127.0.0.1:* ]] || {
+            printf 'CARRACK_BENCHMARK_PROXY must be a loopback HTTP proxy\n' >&2
+            exit 2
+        }
+        export http_proxy=$proxy
+        export https_proxy=$http_proxy
+        export HTTP_PROXY=$http_proxy
+        export HTTPS_PROXY=$http_proxy
+        unset ALL_PROXY all_proxy NO_PROXY no_proxy
+        ;;
+    *)
+        printf 'path must be direct or proxy\n' >&2
+        exit 2
+        ;;
+esac
+
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+if [[ -z ${BENCHMARK_R2_ENDPOINT:-} ]]; then
+    export BENCHMARK_R2_ENDPOINT="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+fi
+export BENCHMARK_R2_BUCKET=$CARRACK_R2_BUCKET
+benchmark_path=${CARRACK_BENCHMARK_LABEL:-$path_mode}
+
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+jq -s -r --argjson count "$object_count" \
+    '.[:$count][] | [.destination_key, (.destination_size // .size), .sha256] | @tsv' \
+    "$ledger" > "$root/objects.tsv"
+selected=$(wc -l < "$root/objects.tsv")
+[[ $selected -eq $object_count ]] || {
+    printf 'ledger has only %s records, requested %s\n' "$selected" "$object_count" >&2
+    exit 1
+}
+total_bytes=$(awk -F '\t' '{total += $2} END {print total}' "$root/objects.tsv")
+
+# The snippet is expanded only inside the isolated child shell.
+# shellcheck disable=SC2016
+download_one='\
+line=$1; output_dir=$2; index=$3; \
+key=$(cut -f1 <<<"$line"); \
+size=$(cut -f2 <<<"$line"); \
+expected_sha256=$(cut -f3 <<<"$line"); \
+output="$output_dir/$index.bin"; \
+aws --endpoint-url "$BENCHMARK_R2_ENDPOINT" --region auto s3api get-object \
+    --bucket "$BENCHMARK_R2_BUCKET" --key "$key" "$output" >/dev/null; \
+[[ $(stat -c %s "$output") -eq $size ]]; \
+[[ $(sha256sum "$output" | cut -d" " -f1) == "$expected_sha256" ]]'
+
+for concurrency in "$@"; do
+    output_dir="$root/output-$concurrency"
+    mkdir "$output_dir"
+    started_ns=$(date +%s%N)
+    index=0
+    pids=()
+    while IFS= read -r line; do
+        bash -euo pipefail -c "$download_one" _ "$line" "$output_dir" "$index" &
+        pids+=("$!")
+        index=$((index + 1))
+        if ((${#pids[@]} >= concurrency)); then
+            wait "${pids[0]}"
+            pids=("${pids[@]:1}")
+        fi
+    done < "$root/objects.tsv"
+    for pid in "${pids[@]}"; do
+        wait "$pid"
+    done
+    finished_ns=$(date +%s%N)
+    duration_ns=$((finished_ns - started_ns))
+    jq -cn \
+        --arg path "$benchmark_path" \
+        --argjson concurrency "$concurrency" \
+        --argjson objects "$object_count" \
+        --argjson bytes "$total_bytes" \
+        --argjson duration_ns "$duration_ns" \
+        '{schema:"carrack-r2-multi-object-benchmark/v1",path:$path,concurrency:$concurrency,objects:$objects,bytes:$bytes,duration_ns:$duration_ns,mib_per_second:(($bytes*1000000000/$duration_ns)/1048576),byte_identical:true}'
+    rm -rf "$output_dir"
+done

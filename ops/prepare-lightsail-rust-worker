@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="x86_64-unknown-linux-musl"
+binary_name="carrack-transfer-worker-rust"
+source_binary="target/${target}/release/${binary_name}"
+output_directory="build/lightsail/transfer-worker"
+output_binary="${output_directory}/${binary_name}"
+output_receipt="${output_directory}/release.json"
+maximum_binary_bytes=$((12 * 1024 * 1024))
+
+cargo build \
+  --locked \
+  --release \
+  --target "${target}" \
+  --features jemalloc \
+  --package carrack-transfer \
+  --bin "${binary_name}"
+
+install --directory --mode 0755 "${output_directory}"
+install --mode 0755 "${source_binary}" "${output_binary}"
+x86_64-unknown-linux-musl-strip "${output_binary}"
+
+if readelf --program-headers "${output_binary}" |
+  grep --quiet 'Requesting program interpreter'; then
+  echo "Lightsail transfer worker must be statically linked." >&2
+  exit 1
+fi
+
+binary_bytes="$(stat --format '%s' "${output_binary}")"
+if ((binary_bytes > maximum_binary_bytes)); then
+  echo "Lightsail transfer worker exceeds the 12 MiB binary ceiling: ${binary_bytes} bytes." >&2
+  exit 1
+fi
+
+capabilities="$("${output_binary}" --describe-capabilities)"
+jq -e '
+  .schema == "carrack-transfer-worker-capabilities/v1"
+  and .evidence == ["worker-events-v1"]
+' <<<"${capabilities}" >/dev/null
+
+receipt_temporary="${output_receipt}.tmp"
+jq -n \
+  --arg schema "carrack-lightsail-rust-worker-release/v1" \
+  --arg target "${target}" \
+  --arg binary "${binary_name}" \
+  --arg sha256 "$(sha256sum "${output_binary}" | cut -d' ' -f1)" \
+  --argjson binary_bytes "${binary_bytes}" \
+  --argjson maximum_binary_bytes "${maximum_binary_bytes}" \
+  --argjson capabilities "${capabilities}" \
+  '{
+    schema: $schema,
+    target: $target,
+    binary: $binary,
+    sha256: $sha256,
+    binary_bytes: $binary_bytes,
+    maximum_binary_bytes: $maximum_binary_bytes,
+    statically_linked: true,
+    stripped: true,
+    capabilities: $capabilities
+  }' >"${receipt_temporary}"
+mv -- "${receipt_temporary}" "${output_receipt}"
+
+printf 'Prepared Lightsail Rust worker %s sha256=%s bytes=%s ceiling=%s\n' \
+  "${output_binary}" \
+  "$(jq -r '.sha256' "${output_receipt}")" \
+  "${binary_bytes}" \
+  "${maximum_binary_bytes}"

@@ -1,0 +1,20 @@
+{
+  "schema": "carrack-transfer-connector/v1",
+  "connector_kind": "synthetic-finite-range-archive",
+  "connector_version": "synthetic-finite-range-archive/v1",
+  "provider_id": "synthetic",
+  "activation": "active",
+  "acquisition_mode": "ordered_sequence",
+  "required_driver_operations": [
+    "read"
+  ],
+  "batch_policy": {
+    "target_members": 16000,
+    "maximum_members": 65536,
+    "target_bytes": 805306368,
+    "maximum_bytes": 1073741824,
+    "maximum_duration_ms": 3600000,
+    "boundary": "ordered_sequence",
+    "packing": "aggregate"
+  }
+}

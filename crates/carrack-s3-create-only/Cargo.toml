@@ -1,0 +1,23 @@
+[package]
+name = "carrack-s3-create-only"
+version = "0.1.0"
+description = "Typed create-only S3 signing and bounded response parsing"
+edition = "2024"
+license = "MIT"
+rust-version = "1.97"
+publish = false
+
+[features]
+default = ["native"]
+native = []
+
+[dependencies]
+hex = "0.4"
+hmac = "0.12"
+quick-xml = { version = "0.41", default-features = false }
+sha2 = "0.10"
+thiserror = "2"
+url = "2"
+
+[lints]
+workspace = true

@@ -1,0 +1,48 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "carrack-byte-mover-worker",
+  "main": "build/index.js",
+  "compatibility_date": "2026-03-01",
+  "build": {
+    "command": "worker-build --release",
+    "watch_dir": ["src", "../../crates/carrack-cf-data-plane/src", "../../crates/carrack-backup-pack/src"]
+  },
+  // Strict D1 isolation: ZERO Control D1 bindings, ZERO encryption keys,
+  // ZERO CONTROL_API_TOKEN (only scoped CONTROL_REFRESH_INTERLOCK_TOKEN).
+  // Tokyo placement (aws:ap-northeast-1 / NRT) matches K-Aliyun canary evidence
+  // (22.5-25.2 MiB/s vs <2.7 MiB/s elsewhere) for APAC R2 + Aliyun Drive.
+  "placement": {
+    "mode": "smart"
+  },
+  "r2_buckets": [
+    {
+      "binding": "V2_CIPHERTEXT_R2",
+      "bucket_name": "carrack-v2-ciphertext-local"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SINK_ACCOUNT_DO",
+        "class_name": "SinkAccountDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SinkAccountDO"]
+    }
+  ],
+  "vars": {
+    "CARRACK_ENVIRONMENT": "development",
+    "CARRACK_V2_SHADOW_ADMISSION_ENABLED": "false",
+    "CARRACK_V2_SHADOW_RETIREMENT_ENABLED": "false",
+    "CARRACK_V2_SHADOW_REPAIR_ENABLED": "false",
+    "CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED": "false",
+    "CARRACK_V2_SHADOW_TUNING_ENABLED": "false",
+    "CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME": "carrack-v2-ciphertext-local",
+    "CARRACK_ALLOW_LOCAL_TEST_ENDPOINTS": "false",
+    "CARRACK_PREFERRED_PLACEMENT_REGION": "aws:ap-northeast-1"
+  }
+}

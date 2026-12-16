@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "decision": "approved",
+  "approved_by": "operator-example",
+  "approved_at": "2026-07-16T00:00:00Z",
+  "run_id": "replace-with-approved-run-id",
+  "stack": "example-stack",
+  "plan_sha256": "replace-with-approval-request-plan-sha256",
+  "maximum_cost_usd": 5.0
+}

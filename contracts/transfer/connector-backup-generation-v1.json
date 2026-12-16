@@ -1,0 +1,21 @@
+{
+  "schema": "carrack-transfer-connector/v1",
+  "connector_kind": "carrack-backup-generation",
+  "connector_version": "carrack-backup-generation/v1",
+  "provider_id": "carrack",
+  "activation": "active",
+  "acquisition_mode": "finite_objects",
+  "required_driver_operations": [
+    "read",
+    "stat"
+  ],
+  "batch_policy": {
+    "target_members": 4,
+    "maximum_members": 100000,
+    "target_bytes": 1073741824,
+    "maximum_bytes": 9007199254740991,
+    "maximum_duration_ms": 86400000,
+    "boundary": "object",
+    "packing": "preserve_objects"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "intent_kind": "executor.register_hawk",
+  "intent_schema": 1,
+  "payload": {
+    "executor_id": "hawk-batch",
+    "name": "hawk-batch",
+    "source_region": "cn-east-home",
+    "failure_domain": "hawk-home",
+    "capabilities_digest_hex": "REPLACE_WITH_64_LOWER_HEX",
+    "agent_release_sha256_hex": "REPLACE_WITH_64_LOWER_HEX",
+    "work_kinds": ["catalog.scan"],
+    "executor_pool_id": "catalog-scanners"
+  },
+  "audit_reason": "Register independent low-priority Hawk batch execution without changing the materializer identity"
+}

@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temporary="$(mktemp -d)"
+database="$temporary/control.sqlite"
+trap 'rm -rf -- "$temporary"' EXIT
+
+for migration in "$repo_root"/apps/control-worker/migrations/*.sql; do
+  sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <"$migration"
+done
+
+retry_count_schema="$(sqlite3 "$database" \
+  "SELECT \"notnull\" || '|' || dflt_value
+     FROM pragma_table_info('task_raw_retirement_decisions')
+    WHERE name = 'retry_count';")"
+if [[ "$retry_count_schema" != "1|0" ]]; then
+  echo "raw-retention retry_count schema is missing or unsafe" >&2
+  exit 1
+fi
+
+sqlite3 -bail "$database" <<'SQL'
+PRAGMA foreign_keys = OFF;
+INSERT INTO task_raw_retirement_members (
+  retirement_decision_id, member_sequence, body_object_key, body_bytes,
+  body_sha256_hex, receipt_object_key
+) VALUES
+  ('raw-retention-schema-check', 0, 'raw/body-0', 1, printf('%064d', 0),
+   '_control/raw/shared-ledger.jsonl'),
+  ('raw-retention-schema-check', 1, 'raw/body-1', 1, printf('%064d', 1),
+   '_control/raw/shared-ledger.jsonl');
+SQL
+
+duplicate_body_changes="$(sqlite3 "$database" \
+  "PRAGMA foreign_keys = OFF;
+   INSERT OR IGNORE INTO task_raw_retirement_members (
+     retirement_decision_id, member_sequence, body_object_key, body_bytes,
+     body_sha256_hex, receipt_object_key
+   ) VALUES (
+     'raw-retention-schema-check', 2, 'raw/body-1', 1, printf('%064d', 2),
+     '_control/raw/another-ledger.jsonl'
+   );
+   SELECT changes();")"
+if [[ "$duplicate_body_changes" != "0" ]]; then
+  echo "raw-retention duplicate body identity was not rejected" >&2
+  exit 1
+fi
+
+shared_receipt_plan="$(sqlite3 "$database" \
+  "EXPLAIN QUERY PLAN
+   SELECT member_sequence
+     FROM task_raw_retirement_members
+    WHERE retirement_decision_id = 'raw-retention-schema-check'
+      AND receipt_object_key = '_control/raw/shared-ledger.jsonl'
+      AND body_deleted_at_ms IS NULL;")"
+if ! rg -q 'task_raw_retirement_members_receipt' <<<"$shared_receipt_plan"; then
+  echo "shared raw-retention receipt lookup is not index-backed" >&2
+  printf '%s\n' "$shared_receipt_plan" >&2
+  exit 1
+fi
+
+raw_retention_diagnostics_plan="$(sqlite3 "$database" \
+  "EXPLAIN QUERY PLAN
+   SELECT d.task_id, d.attempt, t.state, m.materialized_bytes,
+          m.segment_count, m.accepted_at_ms, d.decision, d.blocker_code,
+          d.retry_count, d.evaluated_at_ms, d.delete_not_before_ms,
+          d.deletion_verified_at_ms
+     FROM task_raw_retirement_decisions d
+     JOIN task_materialization_receipts m
+       ON m.task_id = d.task_id AND m.attempt = d.attempt
+     JOIN tasks t ON t.task_id = d.task_id
+    WHERE d.decision != 'deletion_verified'
+    ORDER BY d.evaluated_at_ms, d.task_id
+    LIMIT 101;")"
+if ! rg -q 'task_raw_retirement_diagnostics' \
+  <<<"$raw_retention_diagnostics_plan"; then
+  echo "raw-retention diagnostics are not index-backed" >&2
+  printf '%s\n' "$raw_retention_diagnostics_plan" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=OFF' "$database" \
+  "DELETE FROM task_raw_retirement_members
+    WHERE retirement_decision_id = 'raw-retention-schema-check';"
+
+latest_observation_plan="$(sqlite3 "$database" \
+  "EXPLAIN QUERY PLAN
+   SELECT observation_id
+     FROM lightsail_network_observations
+    WHERE allowance_pool_id = 'plan-check'
+    ORDER BY observed_at_ms DESC, observation_id DESC
+    LIMIT 1;")"
+if ! rg -q 'lightsail_observations_pool_latest' \
+  <<<"$latest_observation_plan"; then
+  echo "latest allowance observation lookup is not index-backed" >&2
+  printf '%s\n' "$latest_observation_plan" >&2
+  exit 1
+fi
+
+active_reservation_plan="$(sqlite3 "$database" \
+  "EXPLAIN QUERY PLAN
+   SELECT allowance_pool_id, SUM(reserved_network_bytes), COUNT(*)
+     FROM allowance_reservations
+    WHERE state = 'active'
+    GROUP BY allowance_pool_id;")"
+if ! rg -q 'allowance_reservations_active_pool' \
+  <<<"$active_reservation_plan"; then
+  echo "active allowance reservation aggregation is not index-backed" >&2
+  printf '%s\n' "$active_reservation_plan" >&2
+  exit 1
+fi
+
+dispatchable_batch_plan="$(sqlite3 "$database" \
+  "EXPLAIN QUERY PLAN
+   SELECT batch_sequence
+     FROM catalog_raw_transfer_batches
+    WHERE plan_id = 'plan-check' AND state = 'dispatchable'
+    ORDER BY batch_sequence DESC
+    LIMIT 4;")"
+if ! rg -q 'catalog_raw_transfer_batch_queue' \
+  <<<"$dispatchable_batch_plan"; then
+  echo "dispatchable raw-transfer batch lookup is not index-backed" >&2
+  printf '%s\n' "$dispatchable_batch_plan" >&2
+  exit 1
+fi
+
+sqlite3 -bail "$database" <<'SQL'
+PRAGMA foreign_keys = OFF;
+INSERT INTO catalog_raw_transfer_plans (
+  plan_id, catalog_id, generation, sequence, policy_generation,
+  source_artifact_id, source_artifact_kind, source_artifact_sha256_hex,
+  state, created_at_ms
+) VALUES (
+  'raw_plan_schema_check', 'schema-check', 1, 1, 1,
+  'artifact_schema_check', 'snapshot', printf('%064d', 0),
+  'planning', 1
+);
+DELETE FROM catalog_raw_transfer_plans WHERE plan_id = 'raw_plan_schema_check';
+PRAGMA foreign_keys = ON;
+SQL
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO executors (
+  executor_id, name, kind, provider, source_region, failure_domain, generation,
+  status, capabilities_digest_hex, last_observed_at_ms, created_at_ms,
+  updated_at_ms
+) VALUES (
+  'executor-test-0', 'executor-test-0', 'lightsail', 'aws', 'ap-northeast-1',
+  'ap-northeast-1a', 1, 'ready', printf('%064d', 0), 1000, 1000, 1000
+);
+INSERT INTO executor_providers VALUES (
+  'aws-lightsail', 'hawk-rust', 1, '{}', '[]', 'enabled',
+  printf('%064d', 0), 1000, 1000
+);
+INSERT INTO executor_provider_resources VALUES (
+  'executor-test-0', 1, 'aws-lightsail',
+  'aws:lightsail:123456789012:ap-northeast-1:instance/carrack-test-0',
+  printf('%064d', 0), 'active', 1000, 1000
+);
+INSERT INTO executor_provider_lifecycles VALUES (
+  'executor-test-0', 1, 'aws-lightsail',
+  'aws:lightsail:123456789012:ap-northeast-1:instance/carrack-test-0',
+  'arn:aws:lightsail:ap-northeast-1:123456789012:Instance/instance-1',
+  '111111111111111111111111', 2000000, 3000000, 10000000, 1, 1000
+);
+INSERT INTO executor_lifecycle_renewal_plans VALUES (
+  'elr_1111111111111111111111111111111111111111',
+  'executor-test-0', 1, 'aws-lightsail',
+  'aws:lightsail:123456789012:ap-northeast-1:instance/carrack-test-0',
+  'arn:aws:lightsail:ap-northeast-1:123456789012:Instance/instance-1',
+  '111111111111111111111111', 1, 2000000, 4000000, 10000000,
+  '{"expected_new_slot":"222222222222222222222222"}', printf('%064d', 1),
+  1000, 'planned', 'idempotency-plan-0001', printf('%064d', 2),
+  'control-api-token', 'Test exact lifecycle renewal', 1000, 2000
+);
+SQL
+
+if sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL' 2>/dev/null
+INSERT INTO executor_lifecycle_renewal_plans
+SELECT
+  'elr_2222222222222222222222222222222222222222',
+  executor_id, executor_generation, provider_id, provider_resource_identity,
+  actual_resource_arn, previous_slot, previous_revision, current_delete_at_ms,
+  new_delete_at_ms, absolute_delete_deadline_ms, operation_json,
+  operation_digest_hex, estimated_maximum_cost_microusd, state,
+  'idempotency-plan-0002', request_sha256_hex, created_by, audit_reason,
+  created_at_ms, expires_at_ms
+FROM executor_lifecycle_renewal_plans
+WHERE lifecycle_renewal_plan_id = 'elr_1111111111111111111111111111111111111111';
+SQL
+then
+  echo "open lifecycle renewal uniqueness was not enforced" >&2
+  exit 1
+fi
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE executor_lifecycle_renewal_plans
+SET state = 'expired'
+WHERE lifecycle_renewal_plan_id = 'elr_1111111111111111111111111111111111111111';
+
+INSERT INTO executor_lifecycle_renewal_plans
+SELECT
+  'elr_2222222222222222222222222222222222222222',
+  executor_id, executor_generation, provider_id, provider_resource_identity,
+  actual_resource_arn, previous_slot, previous_revision, current_delete_at_ms,
+  new_delete_at_ms, absolute_delete_deadline_ms, operation_json,
+  operation_digest_hex, estimated_maximum_cost_microusd, 'dispatched',
+  'idempotency-plan-0002', request_sha256_hex, created_by, audit_reason,
+  3000, 4000
+FROM executor_lifecycle_renewal_plans
+WHERE lifecycle_renewal_plan_id = 'elr_1111111111111111111111111111111111111111';
+
+INSERT INTO executor_lifecycle_renewal_dispatches VALUES (
+  'eld_2222222222222222222222222222222222222222',
+  'elr_2222222222222222222222222222222222222222',
+  printf('%064d', 1), 'hawk-lifecycle-adapter', 'idempotency-claim-0002',
+  printf('%064d', 3), 3000, 4000, 'dispatched', NULL, NULL, NULL, NULL, NULL, NULL
+);
+
+UPDATE executor_provider_lifecycles
+SET active_slot = '222222222222222222222222',
+    delete_at_ms = 4000000,
+    credential_expires_at_ms = 5000000,
+    revision = revision + 1,
+    updated_at_ms = 3500
+WHERE executor_id = 'executor-test-0'
+  AND executor_generation = 1
+  AND revision = 1
+  AND active_slot = '111111111111111111111111'
+  AND delete_at_ms = 2000000
+  AND EXISTS (
+    SELECT 1 FROM executor_lifecycle_renewal_dispatches
+    WHERE dispatch_id = 'eld_2222222222222222222222222222222222222222'
+      AND state = 'dispatched'
+  );
+
+UPDATE executor_lifecycle_renewal_dispatches
+SET state = 'succeeded', new_slot = '222222222222222222222222',
+    credential_expires_at_ms = 5000000, completed_at_ms = 3500
+WHERE dispatch_id = 'eld_2222222222222222222222222222222222222222'
+  AND state = 'dispatched'
+  AND EXISTS (
+    SELECT 1 FROM executor_provider_lifecycles
+    WHERE executor_id = 'executor-test-0' AND executor_generation = 1
+      AND revision = 2 AND active_slot = '222222222222222222222222'
+  );
+
+UPDATE executor_lifecycle_renewal_plans
+SET state = 'succeeded'
+WHERE lifecycle_renewal_plan_id = 'elr_2222222222222222222222222222222222222222'
+  AND EXISTS (
+    SELECT 1 FROM executor_lifecycle_renewal_dispatches
+    WHERE lifecycle_renewal_plan_id =
+          'elr_2222222222222222222222222222222222222222'
+      AND state = 'succeeded'
+  );
+SQL
+
+state="$(sqlite3 "$database" \
+  "SELECT revision || ':' || active_slot FROM executor_provider_lifecycles;")"
+test "$state" = "2:222222222222222222222222"
+plan_state="$(sqlite3 "$database" \
+  "SELECT state FROM executor_lifecycle_renewal_plans WHERE lifecycle_renewal_plan_id = 'elr_2222222222222222222222222222222222222222';")"
+test "$plan_state" = "succeeded"
+
+# Replaying the lifecycle CAS cannot increment the revision twice.
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE executor_provider_lifecycles
+SET revision = revision + 1
+WHERE executor_id = 'executor-test-0' AND executor_generation = 1
+  AND revision = 1 AND active_slot = '111111111111111111111111'
+  AND delete_at_ms = 2000000;
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT revision FROM executor_provider_lifecycles;")" = "2"
+
+# A stale plan cannot advance the lifecycle after another renewal won the CAS.
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO executor_lifecycle_renewal_plans
+SELECT
+  'elr_3333333333333333333333333333333333333333',
+  executor_id, executor_generation, provider_id, provider_resource_identity,
+  actual_resource_arn, '111111111111111111111111', 1, 2000000, 6000000,
+  absolute_delete_deadline_ms,
+  '{"expected_new_slot":"333333333333333333333333"}',
+  operation_digest_hex, estimated_maximum_cost_microusd, 'dispatched',
+  'idempotency-plan-0003', request_sha256_hex, created_by, audit_reason,
+  5000, 6000
+FROM executor_lifecycle_renewal_plans
+WHERE lifecycle_renewal_plan_id = 'elr_2222222222222222222222222222222222222222';
+
+INSERT INTO executor_lifecycle_renewal_dispatches VALUES (
+  'eld_3333333333333333333333333333333333333333',
+  'elr_3333333333333333333333333333333333333333',
+  printf('%064d', 1), 'hawk-lifecycle-adapter', 'idempotency-claim-0003',
+  printf('%064d', 4), 5000, 6000, 'dispatched', NULL, NULL, NULL, NULL, NULL, NULL
+);
+
+UPDATE executor_provider_lifecycles
+SET active_slot = '333333333333333333333333',
+    delete_at_ms = 6000000, credential_expires_at_ms = 7000000,
+    revision = revision + 1, updated_at_ms = 5500
+WHERE executor_id = 'executor-test-0' AND executor_generation = 1
+  AND revision = 1 AND active_slot = '111111111111111111111111'
+  AND delete_at_ms = 2000000;
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT revision || ':' || active_slot FROM executor_provider_lifecycles;")" \
+  = "2:222222222222222222222222"
+
+# Monitor policy updates bind the winning idempotency key to one revision CAS.
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+UPDATE lifecycle_monitor_policy
+SET warning_before_ms = 14400000, critical_before_ms = 1800000,
+    revision = revision + 1, last_idempotency_key = 'monitor-policy-key-0001',
+    updated_at_ms = 7000
+WHERE policy_id = 'default' AND revision = 1;
+
+UPDATE lifecycle_monitor_policy
+SET warning_before_ms = 10800000, critical_before_ms = 900000,
+    revision = revision + 1, last_idempotency_key = 'monitor-policy-key-0002',
+    updated_at_ms = 7001
+WHERE policy_id = 'default' AND revision = 1;
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT revision || ':' || warning_before_ms || ':' || critical_before_ms || ':' || last_idempotency_key FROM lifecycle_monitor_policy;")" \
+  = "2:14400000:1800000:monitor-policy-key-0001"
+
+# Immutable automation revisions advance contiguously and activation is an
+# exact predecessor CAS. Cursor creation is bound to the winning activation.
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO automation_presets VALUES (
+  'production', 1, 1,
+  '{"schedules":[{"schedule_id":"catalog-hydromancer","program_kind":"catalog.scan","interval_seconds":7200,"enabled":true}]}',
+  printf('%064d', 1), 'control-api-token',
+  'Publish the first production preset', 'preset-publish-key-0001', 8000
+);
+
+INSERT INTO automation_active_preset VALUES (
+  'active', 'production', 1, 1, 'preset-activate-key-0001',
+  'control-api-token', 'Activate the first production preset', 8100
+);
+INSERT INTO automation_activations VALUES (
+  1, 'production', 1, NULL, NULL, 'preset-activate-key-0001',
+  'control-api-token', 'Activate the first production preset', 8100
+);
+INSERT INTO schedule_cursors VALUES (
+  'production', 1, 'catalog-hydromancer', 'catalog.scan', 7200,
+  NULL, NULL, 8100, 1, 8100
+);
+
+INSERT INTO automation_presets VALUES (
+  'production', 2, 1,
+  '{"schedules":[{"schedule_id":"catalog-hydromancer","program_kind":"catalog.scan","interval_seconds":10800,"enabled":true}]}',
+  printf('%064d', 2), 'control-api-token',
+  'Publish the second production preset', 'preset-publish-key-0002', 8200
+);
+
+UPDATE automation_active_preset
+SET revision = 2, activation_sequence = 2,
+    last_idempotency_key = 'preset-activate-key-0002',
+    audit_reason = 'Activate the second production preset',
+    activated_at_ms = 8300
+WHERE singleton_id = 'active' AND preset_id = 'production'
+  AND revision = 1 AND activation_sequence = 1;
+
+INSERT INTO automation_activations VALUES (
+  2, 'production', 2, 'production', 1, 'preset-activate-key-0002',
+  'control-api-token', 'Activate the second production preset', 8300
+);
+INSERT INTO schedule_cursors VALUES (
+  'production', 2, 'catalog-hydromancer', 'catalog.scan', 10800,
+  NULL, NULL, 8300, 1, 8300
+);
+
+-- This stale predecessor loses and cannot overwrite the winning revision.
+UPDATE automation_active_preset
+SET revision = 1, activation_sequence = 2,
+    last_idempotency_key = 'preset-activate-key-stale',
+    activated_at_ms = 8301
+WHERE singleton_id = 'active' AND preset_id = 'production'
+  AND revision = 1 AND activation_sequence = 1;
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT preset_id || ':' || revision || ':' || activation_sequence || ':' || last_idempotency_key FROM automation_active_preset;")" \
+  = "production:2:2:preset-activate-key-0002"
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) FROM schedule_cursors;")" = "2"
+
+# One exact due slot creates one preset-pinned run and advances one interval.
+# Replaying the stale cursor CAS cannot duplicate the run or advance twice.
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <<'SQL'
+INSERT INTO automation_runs (
+  run_id, preset_id, preset_revision, schedule_id, program_kind,
+  trigger_kind, cursor_due_at_ms, state, started_at_ms, completed_at_ms,
+  created_at_ms
+)
+SELECT
+  'run_1111111111111111111111111111111111111111',
+  'production', 2, 'catalog-hydromancer', 'catalog.scan',
+  'schedule', 8300, 'planned', NULL, NULL, 8400
+WHERE EXISTS (
+  SELECT 1 FROM schedule_cursors c
+  JOIN automation_active_preset a
+    ON a.singleton_id = 'active'
+   AND a.preset_id = c.preset_id
+   AND a.revision = c.preset_revision
+  WHERE c.preset_id = 'production' AND c.preset_revision = 2
+    AND c.schedule_id = 'catalog-hydromancer'
+    AND c.program_kind = 'catalog.scan'
+    AND c.next_due_at_ms = 8300 AND c.revision = 1
+);
+
+UPDATE schedule_cursors
+SET last_due_at_ms = 8300, last_started_at_ms = 8400,
+    next_due_at_ms = 10808300, revision = revision + 1,
+    updated_at_ms = 8400
+WHERE preset_id = 'production' AND preset_revision = 2
+  AND schedule_id = 'catalog-hydromancer'
+  AND program_kind = 'catalog.scan'
+  AND next_due_at_ms = 8300 AND revision = 1
+  AND EXISTS (
+    SELECT 1 FROM automation_runs
+    WHERE run_id = 'run_1111111111111111111111111111111111111111'
+      AND cursor_due_at_ms = 8300
+  );
+
+UPDATE schedule_cursors
+SET next_due_at_ms = 21608300, revision = revision + 1
+WHERE preset_id = 'production' AND preset_revision = 2
+  AND schedule_id = 'catalog-hydromancer'
+  AND next_due_at_ms = 8300 AND revision = 1;
+SQL
+test "$(sqlite3 "$database" \
+  "SELECT COUNT(*) || ':' || MIN(preset_revision) || ':' || MIN(cursor_due_at_ms) FROM automation_runs;")" \
+  = "1:2:8300"
+test "$(sqlite3 "$database" \
+  "SELECT last_due_at_ms || ':' || next_due_at_ms || ':' || revision FROM schedule_cursors WHERE preset_revision = 2;")" \
+  = "8300:10808300:2"

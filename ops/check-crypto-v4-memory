@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Local-only Phase 1 A6 acceptance, with deterministic synthetic writer packs.
+set -euo pipefail
+umask 077
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+evidence="${1:-}"
+if [[ -z "$evidence" ]]; then
+  echo 'Usage: check-crypto-v4-memory EVIDENCE_DIRECTORY' >&2
+  exit 2
+fi
+mkdir -p "$evidence"
+evidence="$(realpath "$evidence")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/carrack-v4-memory.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+export CARGO_INCREMENTAL=0 WRANGLER_SEND_METRICS=false
+cargo build --locked --release -p carrack-cf-data-plane --example gen_cf_v4_memory_fixture
+cargo check --locked -p carrack-crypto-worker --target wasm32-unknown-unknown --no-default-features
+cargo tree --locked -p carrack-crypto-worker --target wasm32-unknown-unknown --no-default-features -e normal,features >"$evidence/no-zstd-features.txt"
+if grep -q 'carrack-backup-pack feature "zstd-verify"' "$evidence/no-zstd-features.txt"; then
+  echo 'v4 no-decode build unexpectedly enables legacy zstd verification' >&2
+  exit 1
+fi
+# Keep separate artifacts; never overwrite a running Wrangler development
+# session or a production release. Both are local benchmark builds.
+(
+  cd apps/crypto-worker
+  worker-build --release --out-dir "$scratch/default-worker"
+  worker-build --release --out-dir "$scratch/no-zstd-worker" . --no-default-features
+)
+test -s "$scratch/default-worker/index.js"
+test -s "$scratch/no-zstd-worker/index.js"
+target="${CARGO_TARGET_DIR:-$root/target}"
+for distribution in long-zstd short-mixed; do
+  fixture="$scratch/$distribution"
+  mkdir -p "$fixture"
+  "$target/release/examples/gen_cf_v4_memory_fixture" prepare "$fixture" "$distribution" \
+      | tee "$evidence/$distribution-plan.json"
+  node ops/check-crypto-v4-memory.cjs "$fixture" stage | tee "$evidence/$distribution-stage.jsonl"
+  for variant in default no-zstd; do
+    CARRACK_BENCH_WORKER="$scratch/$variant-worker/index.js" \
+      node ops/check-crypto-v4-memory.cjs "$fixture" seal \
+      | tee "$evidence/$distribution-$variant.jsonl"
+    # The two independent builds reproduce the complete same native SHA,
+    # including the CARRENC1 header, full frames and short terminal part.
+    # Remove only the synthetic per-part receiver files before the retry.
+    find "$fixture" -maxdepth 1 -type f -name 'seal-256-upload-*-part-*.carrenc1' -delete
+  done
+done
+echo 'Phase 1 A6: default and no-zstd Workerd largest-valid v4 manifests, deterministic native ciphertext, bounded isolate memory'

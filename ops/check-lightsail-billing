@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 4 ]] || die "usage: $0 STACK RUN_ID VAR_FILE POLICY"
+
+stack=$1
+run_id=$2
+var_file=$(realpath "$3")
+policy=$(realpath "$4")
+require_command aws
+require_command jq
+require_stack "$stack"
+require_run_id "$run_id"
+
+run_dir="$repo_root/runs/$run_id"
+request="$run_dir/approval-request.json"
+[[ -f $request && -f $policy ]] || die "missing run evidence or policy"
+
+expires_at=$(jq -er '.expires_at' "$request")
+audit_grace=$(jq -er '.paid_apply.billing_audit_grace_seconds // 0' "$policy")
+audit_until=$(($(date -u -d "$expires_at" +%s) + audit_grace))
+if (( $(date -u +%s) >= audit_until )); then
+    printf 'run=%s billing audit window ended at %s + %ss grace; skipping paid API request\n' \
+        "$run_id" "$expires_at" "$audit_grace"
+    exit 0
+fi
+
+start=$(date -u +%Y-%m-01)
+end=$(date -u -d tomorrow +%Y-%m-%d)
+audited_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+response=$(mktemp)
+trap 'rm -f "$response"' EXIT
+
+# Cost Explorer currently charges USD 0.01 per paginated API request. Keep this
+# query narrow and run it no more frequently than the external timer requires.
+aws ce get-cost-and-usage \
+    --time-period "Start=$start,End=$end" \
+    --granularity MONTHLY \
+    --metrics UnblendedCost UsageQuantity \
+    --filter '{"Dimensions":{"Key":"SERVICE","Values":["Amazon Lightsail"]}}' \
+    --group-by Type=DIMENSION,Key=USAGE_TYPE \
+    --output json >"$response"
+
+transfer_cost=$(jq -r '
+  [.ResultsByTime[].Groups[]
+   | select(.Keys[0] | test("transfer|egress|bandwidth"; "i"))
+   | (.Metrics.UnblendedCost.Amount | tonumber)]
+  | add // 0' "$response")
+total_cost=$(jq -r '
+  [.ResultsByTime[].Groups[] | (.Metrics.UnblendedCost.Amount | tonumber)]
+  | add // 0' "$response")
+estimated=$(jq -r '[.ResultsByTime[].Estimated] | any' "$response")
+audit_file="$run_dir/billing-audit-$(date -u -d "$audited_at" +%Y%m%dT%H%M%SZ).json"
+jq -n \
+    --arg schema carrack-lightsail-billing-audit/v1 \
+    --arg run_id "$run_id" \
+    --arg audited_at "$audited_at" \
+    --arg billing_start "$start" \
+    --arg billing_end "$end" \
+    --argjson estimated "$estimated" \
+    --argjson total_lightsail_cost_usd "$total_cost" \
+    --argjson transfer_cost_usd "$transfer_cost" \
+    --argjson usage_groups "$(jq '[.ResultsByTime[].Groups[]
+      | {usage_type:.Keys[0], cost:(.Metrics.UnblendedCost.Amount|tonumber),
+         quantity:(.Metrics.UsageQuantity.Amount|tonumber)}]' "$response")" \
+    '{schema:$schema, run_id:$run_id, audited_at:$audited_at,
+      billing_start:$billing_start, billing_end:$billing_end,
+      estimated:$estimated, total_lightsail_cost_usd:$total_lightsail_cost_usd,
+      transfer_cost_usd:$transfer_cost_usd,
+      cost_explorer_request_cost_usd:0.01, usage_groups:$usage_groups,
+      note:"Cost Explorer is delayed; AWS network metrics remain the real-time circuit breaker."}' \
+    >"$audit_file"
+
+printf 'run=%s billing_start=%s billing_end=%s estimated=%s total_lightsail_cost_usd=%s transfer_cost_usd=%s\n' \
+    "$run_id" "$start" "$end" "$estimated" "$total_cost" "$transfer_cost"
+jq -c '
+  .ResultsByTime[].Groups[]
+  | select((.Metrics.UnblendedCost.Amount | tonumber) != 0)
+  | {usage_type: .Keys[0], cost: .Metrics.UnblendedCost, quantity: .Metrics.UsageQuantity}' \
+  "$response"
+printf 'billing_audit=%s\n' "$audit_file"
+
+if jq -en --argjson cost "$transfer_cost" '$cost > 0' | grep -qx true; then
+    printf 'billed Lightsail transfer cost detected; destroying run %s\n' "$run_id" >&2
+    "$repo_root/ops/tofu-destroy" "$stack" "$run_id" "$var_file"
+    exit 2
+fi
+
+hard_ceiling=$(jq -er '.paid_apply.hard_cost_ceiling_usd' "$policy")
+if jq -en --argjson cost "$total_cost" --argjson ceiling "$hard_ceiling" '$cost >= $ceiling' | grep -qx true; then
+    printf 'Lightsail cost ceiling reached; destroying run %s\n' "$run_id" >&2
+    "$repo_root/ops/tofu-destroy" "$stack" "$run_id" "$var_file"
+    exit 2
+fi

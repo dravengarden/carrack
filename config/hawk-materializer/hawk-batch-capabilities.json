@@ -1,0 +1,16 @@
+{
+  "schema": "carrack-executor-capabilities/v1",
+  "role": "catalog-scanner",
+  "work_kinds": ["catalog.scan"],
+  "task_schema": { "minimum": 1, "maximum": 1 },
+  "execution": {
+    "source_listing": "provider-neutral",
+    "result_recovery": "durable-replay",
+    "priority": "background"
+  },
+  "limits": {
+    "spool_bytes": 4294967296,
+    "memory_high_bytes": 536870912,
+    "memory_max_bytes": 2147483648
+  }
+}

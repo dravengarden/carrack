@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 3 ]] || die "usage: $0 STACK RUN_ID VAR_FILE"
+
+stack=$1
+run_id=$2
+var_file=$(realpath "$3")
+require_command tofu
+require_command jq
+require_stack "$stack"
+require_run_id "$run_id"
+[[ -f "$var_file" ]] || die "variable file not found: $var_file"
+
+request="$repo_root/runs/$run_id/approval-request.json"
+resource="$repo_root/runs/$run_id/resource.json"
+[[ -f "$request" && -f "$resource" ]] || die "unknown or incomplete run: $run_id"
+[[ "$(jq -er '.stack' "$request")" == "$stack" ]] || die "run belongs to another stack"
+
+init_run_stack "$stack" "$run_id"
+expected_name=$(jq -er '.instance.value.name' "$resource")
+expected_arn=$(jq -er '.instance.value.arn' "$resource")
+state=$(mktemp)
+trap 'rm -f "$state"' EXIT
+tofu -chdir="$stack_dir" state pull >"$state"
+jq -e --arg name "$expected_name" --arg arn "$expected_arn" '
+  [.resources[]
+    | select(.type == "aws_lightsail_instance" and .name == "worker")
+    | .instances[].attributes
+    | select(.name == $name and .arn == $arn)]
+  | length == 1' "$state" >/dev/null \
+    || die "OpenTofu state is not bound to the exact approved worker"
+tofu -chdir="$stack_dir" destroy -input=false -auto-approve \
+    -var-file="$var_file" \
+    -var="run_id=$run_id" \
+    -var="expires_at=$(jq -er '.expires_at' "$request")"
+jq -n --arg destroyed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg instance_name "$expected_name" --arg instance_arn "$expected_arn" \
+    '{destroyed_at:$destroyed_at, instance_name:$instance_name,
+      instance_arn:$instance_arn, exact_state_binding_verified:true}' \
+    >"$repo_root/runs/$run_id/destroyed.json"

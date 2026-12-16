@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Mechanical production contract for the isolated V2 data-plane Workers.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+temporary="$(mktemp -d)"
+trap 'rm -rf -- "$temporary"' EXIT
+for worker in crypto byte-mover control; do
+  template="$repo_root/apps/$worker-worker/wrangler.production.example.jsonc"
+  sed -e 's/replace-with-cloudflare-account-id/0123456789abcdef0123456789abcdef/g' \
+      -e 's/replace-with-d1-database-id/01234567-89ab-cdef-0123-456789abcdef/g' \
+      -e 's/carrack-control.example.com/carrack.example.com/g' "$template" >"$temporary/$worker.jsonc"
+done
+crypto="$temporary/crypto.jsonc"
+mover="$temporary/byte-mover.jsonc"
+control="$temporary/control.jsonc"
+
+# The templates themselves must fail closed; placeholder substitution above
+# is solely for the synthetic production-shaped contract check below.
+for worker in crypto byte-mover control; do
+  template="$repo_root/apps/$worker-worker/wrangler.production.example.jsonc"
+  jq -e '.account_id == "replace-with-cloudflare-account-id"' "$template" >/dev/null
+done
+jq -e '.d1_databases[0].database_id == "replace-with-d1-database-id"' \
+  "$repo_root/apps/control-worker/wrangler.production.example.jsonc" >/dev/null
+
+account_id="$(jq -er '.account_id' "$control")"
+staging_bucket="carrack-example-v2-staging"
+ciphertext_bucket="carrack-example-v2-ciphertext"
+
+# shellcheck disable=SC2016 # jq program, expanded by jq not bash
+common_contract='
+  .account_id == $account and
+  (.account_id | test("^[a-f0-9]{32}$")) and
+  .workers_dev == true and
+  .vars.CARRACK_ENVIRONMENT == "production" and
+  .vars.CARRACK_ALLOW_LOCAL_TEST_ENDPOINTS == "false" and
+  .vars.CARRACK_REQUIRE_TRACKED_GRANT_V2 == "true" and
+  .observability.logs == {enabled: true, invocation_logs: false, head_sampling_rate: 1} and
+  ((.d1_databases // []) | length) == 0 and
+  ([.vars | keys[] | select(test("TOKEN|SECRET|SIGNING|ACCESS_KEY|PUBKEY"))] | length) == 0 and
+  ([.r2_buckets[].bucket_name] | all(startswith("carrack-example-v2-"))) and
+  (tostring | test("-local\"|replace-with") | not)
+'
+
+for worker in crypto byte-mover; do
+  if jq -e --arg account "$account_id" "$common_contract" \
+    "$repo_root/apps/$worker-worker/wrangler.production.example.jsonc" >/dev/null; then
+    echo "data-plane gate accepted unresolved placeholders" >&2
+    exit 1
+  fi
+done
+
+jq -e --arg account "$account_id" --arg staging "$staging_bucket" --arg cipher "$ciphertext_bucket" "
+  $common_contract and
+  .name == \"carrack-crypto-worker\" and
+  .compatibility_date == \"2026-07-23\" and
+  (.compatibility_flags | sort) == [\"nodejs_compat\", \"nodejs_compat_do_not_populate_process_env\"] and
+  ([.r2_buckets[] | {binding, bucket_name}] | sort_by(.binding)) == [
+    {binding: \"V2_CIPHERTEXT_R2\", bucket_name: \$cipher},
+    {binding: \"V2_STAGING_R2\", bucket_name: \$staging}
+  ] and
+  .vars.CARRACK_ALLOW_LOCAL_S3_TEST_ENDPOINT == \"false\" and
+  .vars.CARRACK_R2_ENDPOINT == (\"https://\" + \$account + \".r2.cloudflarestorage.com\") and
+  .vars.CARRACK_V2_STAGING_R2_BUCKET == \$staging and
+  .vars.CARRACK_V2_STAGING_R2_BUCKET_NAME == \$staging and
+  .vars.CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME == \$cipher and
+  (.vars.CARRACK_CRYPTO_WRAP_KEY_ID | test(\"^[a-z0-9][a-z0-9-]{0,63}$\")) and
+  [.durable_objects.bindings[] | {name, class_name}] == [{name: \"CRYPTO_KEYRING_DO\", class_name: \"CryptoKeyringDO\"}] and
+  ((.vars.CARRACK_CRYPTO_KEYRING_EXPORT_SCOPE // \"\") as \$scope |
+    \$scope == \"\" or (\$scope | fromjson |
+      (keys == [\"archive_id\", \"ed25519_verify_public_key_b64\"]) and
+      .archive_id == \"canary-v2-google-001\" and
+      (.ed25519_verify_public_key_b64 | test(\"^[A-Za-z0-9+/]{43}=$\"))))
+" "$crypto" >/dev/null || {
+  echo "crypto-worker production config violates the data-plane contract" >&2
+  exit 1
+}
+
+jq -e --arg account "$account_id" --arg cipher "$ciphertext_bucket" --arg control "$(jq -er '.vars.CARRACK_CONTROL_CALLBACK_ORIGIN' "$control")" "
+  $common_contract and
+  .name == \"carrack-byte-mover-worker\" and
+  [.r2_buckets[] | {binding, bucket_name}] == [{binding: \"V2_CIPHERTEXT_R2\", bucket_name: \$cipher}] and
+  .vars.CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME == \$cipher and
+  .vars.CONTROL_WORKER_BASE_URL == \$control and
+  [.durable_objects.bindings[] | {name, class_name}] == [{name: \"SINK_ACCOUNT_DO\", class_name: \"SinkAccountDO\"}]
+" "$mover" >/dev/null || {
+  echo "byte-mover-worker production config violates the data-plane contract" >&2
+  exit 1
+}
+
+jq -e --arg staging "$staging_bucket" --arg cipher "$ciphertext_bucket" '
+  .vars.CARRACK_V2_STAGING_R2_BUCKET_NAME == $staging and
+  .vars.CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME == $cipher and
+  any(.r2_buckets[]; .binding == "V2_STAGING_R2" and .bucket_name == $staging) and
+  any(.r2_buckets[]; .binding == "V2_CIPHERTEXT_R2" and .bucket_name == $cipher) and
+  (.vars | has("CARRACK_V2_COMMITTED_R2_DELETE_PERMIT") | not) and
+  .vars.CARRACK_V2_CANARY_DATASET_ID == "canary-v2-google-001" and
+  .vars.CARRACK_CF_CRYPTO_GRANT_V2_ENABLED == "false" and
+  .vars.CARRACK_V2_CANARY_TRACKED_GRANTS_ENABLED == "true" and
+  .vars.CARRACK_CF_BYTE_MOVER_GRANT_V2_ENABLED == "false" and
+  .vars.CARRACK_V2_STREAMING_PROFILE_PART_BYTES == "268435456" and
+  .vars.CARRACK_V2_MAX_R2_STREAM_VERIFY_BYTES == "1073741824" and
+  .vars.CARRACK_V2_TEMP_RETIREMENT_DATASETS == "[]" and
+  .vars.CARRACK_V2_TEMP_RETIREMENT_EPOCH == "2" and
+  .vars.CARRACK_V2_GC_EXTERNAL_ENABLED == "false" and
+  (.services | sort_by(.binding)) == [
+    {binding:"V2_BYTE_MOVER",service:"carrack-byte-mover-worker"},
+    {binding:"V2_CRYPTO",service:"carrack-crypto-worker"}
+  ] and
+  .account_id == "0123456789abcdef0123456789abcdef" and
+  .d1_databases[0].database_id == "01234567-89ab-cdef-0123-456789abcdef" and
+  (tostring | test("-local\"|replace-with") | not)
+' "$control" >/dev/null
+for config in "$crypto" "$mover"; do
+  jq -e '(.vars | has("CARRACK_V2_CANARY_DATASET_ID") or has("CARRACK_V2_GOOGLE_CANARY_ACCOUNT_ID") | not)' "$config" >/dev/null
+done
+
+# All seven tracked configs start with Wave 1 and Wave 2 switches off.
+# Finite Workers do not manufacture authority from these release defaults:
+# their signed, tracked grants come from Control's exact D1 enrollment.
+# JSONC templates may include trailing commas. The small top-level vars
+# check below parses only the closed, flat string object,
+# without evaluating arbitrary config code or contacting Cloudflare.
+python3 - "$repo_root" <<'PYDEFAULT'
+import json
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for worker in ("control", "crypto", "byte-mover"):
+    names = ["wrangler.jsonc", "wrangler.production.example.jsonc"]
+    if worker == "control":
+        names.append("wrangler.rust.jsonc")
+    for name in names:
+        path = root / "apps" / (worker + "-worker") / name
+        text = path.read_text()
+        # All tracked templates keep vars as a closed flat object of strings.
+        match = re.search(r'"vars"\s*:\s*(\{[^{}]*\})', text)
+        assert match, path
+        values = json.loads(re.sub(r',\s*}', '}', match.group(1)))
+        for cap in ("ADMISSION", "RETIREMENT", "REPAIR", "EARLY_RETIREMENT", "TUNING"):
+            assert values["CARRACK_V2_SHADOW_" + cap + "_ENABLED"] == "false", path
+        if worker == "control":
+            assert values["CARRACK_V2_SHADOW_METER_SCOPES"] == "[]", path
+            assert values["CARRACK_V2_SHADOW_HEADROOM_ACCOUNT_SCOPE_SHA256"] == "", path
+        if worker == "crypto":
+            assert values["CARRACK_CRYPTO_KEYRING_EXPORT_SCOPE"] == "", path
+PYDEFAULT
+
+echo "cf data-plane production and local default-off configs accepted"
+
+# Optional read-only provider evidence. Do not modify live configuration here.
+# Confirm exactly these two dedicated V2 buckets have only the 1-day incomplete
+# multipart abort rule; no completed object expiration is authorized.
+if [[ "${1:-}" == "--r2-lifecycle-dir" ]]; then
+  evidence_dir="${2:?lifecycle evidence directory required}"
+  staging_bucket=${CARRACK_V2_STAGING_R2_BUCKET_NAME:-$staging_bucket}
+  ciphertext_bucket=${CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME:-$ciphertext_bucket}
+  [[ $staging_bucket != "$ciphertext_bucket" ]] || exit 1
+  for bucket in "$staging_bucket" "$ciphertext_bucket"; do
+    [[ $bucket =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || exit 1
+    jq -e '
+      .success == true and .result.rules == [{
+        id: "Default Multipart Abort Rule",
+        enabled: true,
+        conditions: {},
+        abortMultipartUploadsTransition: {condition: {type: "Age", maxAge: 86400}}
+      }]
+    ' "$evidence_dir/$bucket-lifecycle-after.json" >/dev/null
+  done
+  echo "Dedicated V2 lifecycle evidence accepted (incomplete uploads only)"
+elif [[ "$#" -ne 0 ]]; then
+  echo "usage: $0 [--r2-lifecycle-dir EVIDENCE_DIR]" >&2
+  exit 2
+fi

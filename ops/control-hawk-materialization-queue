@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$script_dir/.." && pwd)
+binary=${CARRACK_HAWK_QUEUE_BINARY:-"$repo/target/release/carrack-hawk-queue"}
+
+has_queue_arg=0
+for arg in "$@"; do
+    case "$arg" in
+        --queue|--queue=*)
+            has_queue_arg=1
+            break
+            ;;
+    esac
+done
+
+queue_args=()
+if [[ $has_queue_arg -eq 0 ]]; then
+    queue="${CARRACK_HAWK_QUEUE_SPEC:?CARRACK_HAWK_QUEUE_SPEC is required when --queue is not passed}"
+    queue_args=(--queue "$queue")
+fi
+
+cd "$repo"
+exec env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    -u http_proxy -u https_proxy -u all_proxy \
+    ops/with-r2-credentials "$binary" "${queue_args[@]}" "$@"

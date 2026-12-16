@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+: "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required}"
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+bucket=$CARRACK_R2_BUCKET
+run_id=${1:-"$(date -u +%Y%m%dT%H%M%SZ)"}
+[[ $run_id =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$ ]] || {
+    printf 'invalid run ID: %s\n' "$run_id" >&2
+    exit 2
+}
+
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+export S3_CONFORMANCE_CREATE_BUCKET=false
+endpoint="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+prefix="_conformance/$run_id"
+
+"$script_dir/test-s3-compatible" "$endpoint" auto "$bucket" "$prefix"
+printf 'R2 conformance data retained at s3://%s/%s/\n' "$bucket" "$prefix"

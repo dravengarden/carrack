@@ -1,0 +1,36 @@
+{
+  "intent_kind": "release.deploy",
+  "intent_schema": 1,
+  "payload": {
+    "schema": "carrack-release-deployment/v2",
+    "environment": "production",
+    "availability_stage": "pre_ga",
+    "deployment_id": "example-recorder-0-relay-20000101-1",
+    "unit": "segment_relay",
+    "current_release_sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "desired_release_sha256_hex": "7777777777777777777777777777777777777777777777777777777777777777",
+    "artifacts": {
+      "executable_sha256_hex": "7777777777777777777777777777777777777777777777777777777777777777",
+      "configuration_sha256_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "service_unit_sha256_hex": "8888888888888888888888888888888888888888888888888888888888888888",
+      "shard_index": 0,
+      "shard_count": 2
+    },
+    "restart_units": [
+      "segment_relay"
+    ],
+    "active_recorders": [
+      {
+        "executor_id": "example-recorder-0",
+        "executor_generation": 1,
+        "release_sha256_hex": "2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    ],
+    "target_executor": {
+      "executor_id": "example-recorder-0",
+      "executor_generation": 1
+    },
+    "pre_ga_interruption": null
+  },
+  "audit_reason": "Install one exact segment relay without changing the active recorder"
+}

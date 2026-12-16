@@ -1,0 +1,104 @@
+[
+  {
+    "schema": "carrack-transfer-endpoint-binding/v1",
+    "endpoint_id": "hawk-zfs-snapshot",
+    "endpoint_generation": "123456789",
+    "driver": {
+      "schema": "carrack-transfer-driver/v1",
+      "driver_kind": "local-posix-snapshot",
+      "driver_version": "carrack-agent-posix/v1",
+      "protocol_family": "posix",
+      "capability_generation": "verified-zfs-snapshot/v1",
+      "activation": "active",
+      "payload_route": "local_only",
+      "capabilities": {
+        "stat": "supported",
+        "list": "unsupported",
+        "read": "supported",
+        "exact_range_read": "unsupported",
+        "write": "unsupported",
+        "conditional_create": "unsupported",
+        "delete": "unsupported",
+        "multipart_write": "unsupported",
+        "resumable_multipart": "unsupported",
+        "authoritative_part_listing": "unsupported",
+        "stable_version_identity": "supported",
+        "server_sha256": "unsupported"
+      },
+      "limits": {
+        "maximum_object_bytes": 9007199254740991,
+        "maximum_range_bytes": 0,
+        "minimum_part_bytes": 0,
+        "maximum_part_bytes": 0,
+        "maximum_parts": 0,
+        "maximum_concurrency": 16
+      }
+    },
+    "driver_descriptor_sha256": "bc5e9baab17a86adec7fb672b5d2692bbd4d6b372149810380f8ea43ee6b2b4d",
+    "pool": {
+      "schema": "carrack-storage-pool-binding/v1",
+      "pool_id": "hawk-backup-source",
+      "driver_kind": "local-posix-snapshot",
+      "driver_version": "carrack-agent-posix/v1",
+      "capability_generation": "verified-zfs-snapshot/v1",
+      "capability_digest_sha256": "bc5e9baab17a86adec7fb672b5d2692bbd4d6b372149810380f8ea43ee6b2b4d",
+      "namespace_prefix": "Carrack/source/backup-set-fixture",
+      "credential_reference": "authority/zfs-snapshot",
+      "failure_domain": "hawk/zfs",
+      "payload_route": "local_only"
+    },
+    "pool_binding_sha256": "2fdad1df9a3575e5c50b49e492a88b1ef4923f569e3e1c067c7296fe9cf6d9f5",
+    "driver_profile_sha256": "bc5e9baab17a86adec7fb672b5d2692bbd4d6b372149810380f8ea43ee6b2b4d"
+  },
+  {
+    "schema": "carrack-transfer-endpoint-binding/v1",
+    "endpoint_id": "aliyun-primary",
+    "endpoint_generation": "aliyun-generation-v1",
+    "driver": {
+      "schema": "carrack-transfer-driver/v1",
+      "driver_kind": "aliyun-drive-open",
+      "driver_version": "aliyun-open/v1",
+      "protocol_family": "aliyun-drive-open-api",
+      "capability_generation": "aliyun-live-canary-20260809/v1",
+      "activation": "active",
+      "payload_route": "direct_no_ambient_proxy",
+      "capabilities": {
+        "stat": "supported",
+        "list": "unsupported",
+        "read": "supported",
+        "exact_range_read": "supported",
+        "write": "supported",
+        "conditional_create": "supported",
+        "delete": "unsupported",
+        "multipart_write": "supported",
+        "resumable_multipart": "unsupported",
+        "authoritative_part_listing": "unsupported",
+        "stable_version_identity": "supported",
+        "server_sha256": "unsupported"
+      },
+      "limits": {
+        "maximum_object_bytes": 1073741824,
+        "maximum_range_bytes": 4194304,
+        "minimum_part_bytes": 1,
+        "maximum_part_bytes": 20971520,
+        "maximum_parts": 10000,
+        "maximum_concurrency": 32
+      }
+    },
+    "driver_descriptor_sha256": "46bfe9ff14e887a89e0c4ba322d60b358dfd6ac2f32e71f7f10dff93ffc43525",
+    "pool": {
+      "schema": "carrack-storage-pool-binding/v1",
+      "pool_id": "aliyun-primary",
+      "driver_kind": "aliyun-drive-open",
+      "driver_version": "aliyun-open/v1",
+      "capability_generation": "aliyun-live-canary-20260809/v1",
+      "capability_digest_sha256": "46bfe9ff14e887a89e0c4ba322d60b358dfd6ac2f32e71f7f10dff93ffc43525",
+      "namespace_prefix": "Carrack/destinations/aliyun-primary",
+      "credential_reference": "systemd-credential/aliyun-vault-key",
+      "failure_domain": "aliyun-account-primary",
+      "payload_route": "direct_no_ambient_proxy"
+    },
+    "pool_binding_sha256": "559df2db7e6b4743cf4d763b2437408c90434332a2e3b6738f74673c5be1cf75",
+    "driver_profile_sha256": "40230a397b16de5a784b592030d97167039de029117a978e0cb8c54b2512f3cb"
+  }
+]

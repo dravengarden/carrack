@@ -1,0 +1,35 @@
+{
+  "schema": "carrack-transfer-composition/v1",
+  "composition_id": "backup-publish/aliyun-primary",
+  "connector_kind": "carrack-backup-generation",
+  "connector_version": "carrack-backup-generation/v1",
+  "legs": [
+    {
+      "role": "source",
+      "pool_id": "hawk-backup-source",
+      "driver_kind": "local-posix-snapshot",
+      "driver_version": "carrack-agent-posix/v1",
+      "driver_descriptor_sha256": "bc5e9baab17a86adec7fb672b5d2692bbd4d6b372149810380f8ea43ee6b2b4d",
+      "required_operations": [
+        "read",
+        "stat"
+      ]
+    },
+    {
+      "role": "sink",
+      "pool_id": "aliyun-primary",
+      "driver_kind": "aliyun-drive-open",
+      "driver_version": "aliyun-open/v1",
+      "driver_descriptor_sha256": "46bfe9ff14e887a89e0c4ba322d60b358dfd6ac2f32e71f7f10dff93ffc43525",
+      "required_operations": [
+        "conditional_create",
+        "exact_range_read",
+        "multipart_write",
+        "read",
+        "stable_version_identity",
+        "stat",
+        "write"
+      ]
+    }
+  ]
+}

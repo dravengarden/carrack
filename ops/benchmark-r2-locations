@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -ge 5 ]] || {
+    printf 'usage: %s direct|proxy REPETITIONS SOURCE_FILE OUTPUT_JSONL LOCATION=BUCKET...\n' "$0" >&2
+    exit 2
+}
+
+path_mode=$1
+repetitions=$2
+source_file=$3
+output=$4
+shift 4
+
+: "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+[[ -f $source_file ]] || { printf 'source file not found: %s\n' "$source_file" >&2; exit 1; }
+[[ $repetitions =~ ^[1-9][0-9]*$ && $repetitions -le 20 ]] || {
+    printf 'REPETITIONS must be between 1 and 20\n' >&2
+    exit 2
+}
+[[ ! -e $output ]] || { printf 'output already exists: %s\n' "$output" >&2; exit 1; }
+
+case $path_mode in
+    direct)
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+        ;;
+    proxy)
+        proxy=http://127.0.0.1:2080
+        export http_proxy=$proxy https_proxy=$proxy HTTP_PROXY=$proxy HTTPS_PROXY=$proxy
+        unset ALL_PROXY all_proxy NO_PROXY no_proxy
+        ;;
+    *)
+        printf 'path must be direct or proxy\n' >&2
+        exit 2
+        ;;
+esac
+
+locations=()
+buckets=()
+for mapping in "$@"; do
+    [[ $mapping == *=* ]] || { printf 'invalid LOCATION=BUCKET mapping: %s\n' "$mapping" >&2; exit 2; }
+    location=${mapping%%=*}
+    bucket=${mapping#*=}
+    [[ $location =~ ^(weur|enam|wnam|eeur|apac|oc)$ ]] || {
+        printf 'invalid R2 location: %s\n' "$location" >&2
+        exit 2
+    }
+    [[ $bucket =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || {
+        printf 'invalid bucket name: %s\n' "$bucket" >&2
+        exit 2
+    }
+    locations+=("$location")
+    buckets+=("$bucket")
+done
+
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+request_timeout_seconds=${CARRACK_R2_REQUEST_TIMEOUT_SECONDS:-300}
+[[ $request_timeout_seconds =~ ^[1-9][0-9]*$ ]] || {
+    printf 'CARRACK_R2_REQUEST_TIMEOUT_SECONDS must be a positive integer\n' >&2
+    exit 2
+}
+endpoint="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+run_id="r2-location-${path_mode}-$(date -u +%Y%m%dT%H%M%SZ)"
+key="_conformance/$run_id/benchmark.bin"
+source_size=$(stat -c %s "$source_file")
+source_sha256=$(sha256sum "$source_file" | cut -d' ' -f1)
+root=$(mktemp -d)
+uploaded=()
+
+aws_s3() {
+    timeout --foreground --signal=INT "${request_timeout_seconds}s" \
+        aws --endpoint-url "$endpoint" --region auto s3api "$@"
+}
+
+cleanup() {
+    for bucket in "${uploaded[@]}"; do
+        aws_s3 delete-object --bucket "$bucket" --key "$key" >/dev/null 2>&1 || true
+    done
+    rm -rf "$root"
+}
+trap cleanup EXIT
+
+umask 077
+mkdir -p "$(dirname "$output")"
+touch "$output"
+
+for index in "${!buckets[@]}"; do
+    bucket=${buckets[$index]}
+    location=${locations[$index]}
+    started_ns=$(date +%s%N)
+    aws_s3 put-object --bucket "$bucket" --key "$key" --body "$source_file" \
+        --if-none-match '*' --metadata "sha256=$source_sha256" >/dev/null
+    finished_ns=$(date +%s%N)
+    uploaded+=("$bucket")
+    duration_ns=$((finished_ns - started_ns))
+    jq -cn --arg run_id "$run_id" --arg path "$path_mode" --arg location "$location" \
+        --arg bucket "$bucket" --arg key "$key" --arg sha256 "$source_sha256" \
+        --argjson bytes "$source_size" --argjson duration_ns "$duration_ns" \
+        '{schema:"carrack-r2-location-benchmark/v1",run_id:$run_id,path:$path,phase:"upload",location:$location,bucket:$bucket,key:$key,repetition:0,bytes:$bytes,duration_ns:$duration_ns,mib_per_second:(($bytes*1000000000/$duration_ns)/1048576),sha256:$sha256,byte_identical:true}' \
+        >> "$output"
+    sync "$output"
+done
+
+download_once() {
+    local phase=$1 repetition=$2 location=$3 bucket=$4
+    local downloaded="$root/$phase-$repetition-$location.bin"
+    local started_ns finished_ns duration_ns downloaded_sha256
+    started_ns=$(date +%s%N)
+    aws_s3 get-object --bucket "$bucket" --key "$key" "$downloaded" >/dev/null
+    finished_ns=$(date +%s%N)
+    [[ $(stat -c %s "$downloaded") -eq $source_size ]] || {
+        printf 'size mismatch for %s\n' "$bucket" >&2
+        return 1
+    }
+    downloaded_sha256=$(sha256sum "$downloaded" | cut -d' ' -f1)
+    [[ $downloaded_sha256 == "$source_sha256" ]] || {
+        printf 'SHA-256 mismatch for %s\n' "$bucket" >&2
+        return 1
+    }
+    duration_ns=$((finished_ns - started_ns))
+    if [[ $phase == measured ]]; then
+        jq -cn --arg run_id "$run_id" --arg path "$path_mode" --arg location "$location" \
+            --arg bucket "$bucket" --arg key "$key" --arg sha256 "$downloaded_sha256" \
+            --argjson repetition "$repetition" --argjson bytes "$source_size" \
+            --argjson duration_ns "$duration_ns" \
+            '{schema:"carrack-r2-location-benchmark/v1",run_id:$run_id,path:$path,phase:"download",location:$location,bucket:$bucket,key:$key,repetition:$repetition,bytes:$bytes,duration_ns:$duration_ns,mib_per_second:(($bytes*1000000000/$duration_ns)/1048576),sha256:$sha256,byte_identical:true}' \
+            | tee -a "$output"
+        sync "$output"
+    fi
+    rm -f "$downloaded"
+}
+
+for index in "${!buckets[@]}"; do
+    download_once warmup 0 "${locations[$index]}" "${buckets[$index]}"
+done
+
+for ((repetition = 1; repetition <= repetitions; repetition += 1)); do
+    while IFS= read -r index; do
+        download_once measured "$repetition" "${locations[$index]}" "${buckets[$index]}"
+    done < <(seq 0 $((${#buckets[@]} - 1)) | shuf)
+done
+
+jq -s '
+    map(select(.phase == "download"))
+    | group_by(.location)
+    | map(
+        (sort_by(.mib_per_second)) as $ordered
+        | ($ordered | length) as $count
+        | {
+            location: .[0].location,
+            path: .[0].path,
+            samples: $count,
+            average_mib_per_second: (map(.mib_per_second) | add / length),
+            median_mib_per_second: (
+                if ($count % 2) == 1 then
+                    $ordered[($count / 2 | floor)].mib_per_second
+                else
+                    (($ordered[$count / 2 - 1].mib_per_second + $ordered[$count / 2].mib_per_second) / 2)
+                end
+            ),
+            minimum_mib_per_second: $ordered[0].mib_per_second,
+            maximum_mib_per_second: $ordered[-1].mib_per_second,
+            byte_identical: all(.byte_identical)
+        }
+    )
+    | sort_by(-.median_mib_per_second)
+' "$output"

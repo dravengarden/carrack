@@ -1,0 +1,8 @@
+# Carrack Control Plane
+
+Carrack is a source-specific data acquisition, deterministic transformation,
+immutable publication, and verified local materialization product. This site is
+a browser control surface backed by the Rust Cloudflare Worker. Live
+operational projections and typed mutations require an authenticated,
+authorized browser identity with Carrack-granted capability. Hawk operator credentials are never
+accepted by or exposed to this browser application.

@@ -1,0 +1,27 @@
+{
+  "schema": "carrack-hawk-materialization-queue/v1",
+  "queue_id": "example-materialization-queue",
+  "bucket": "carrack-raw-example",
+  "strip_prefix": "sources/example-dataset/",
+  "destination": "/var/lib/carrack/raw/example-dataset",
+  "destination_mount": {
+    "mountpoint": "/var/lib/carrack",
+    "source": "storage/carrack",
+    "filesystem": "zfs"
+  },
+  "state_root": "/var/lib/carrack/queues/example-materialization-queue",
+  "transport_profile": "auto",
+  "windows": [
+    {
+      "sequence": 0,
+      "source_run_id": "example-w001",
+      "materialization_run_id": "example-w001-local",
+      "transport_profile": "auto",
+      "completion": "runs/example-w001/verification/completed.json",
+      "r2_inventory_summary": "runs/r2-inventory/example-w001-completion-0/summary.json",
+      "verified_ledger": "runs/example-w001/verification/verified-ledger.jsonl",
+      "previous_manifest": "runs/example-materialize/w000.jsonl",
+      "manifest": "runs/example-materialize/w001.jsonl"
+    }
+  ]
+}

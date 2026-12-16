@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Store one Aliyun Drive refresh token into the encrypted Carrack credential
+# vault — the credential "database" for the cloud-drive backup path.
+#
+# The token enters only through an interactive hidden paste (confirmed twice)
+# or a private file — never argv, so it cannot land in shell history or
+# process listings. It is validated as a bounded JWT-shaped credential and
+# persisted by `carrack cloud-drive credential aliyun initialize` into the
+# AES-256-GCM vault file. The vault never contains plaintext on disk and the
+# token never reaches logs, metrics, or D1.
+#
+# Usage:
+#   ops/store-aliyun-token            # interactive: paste twice, hidden input
+#   ops/store-aliyun-token --token-file ./token.txt   # non-interactive
+#
+# Environment overrides:
+#   CARRACK_BIN                      carrack CLI binary (default: carrack)
+#   CARRACK_ALIYUN_STATE             vault state path
+#   CARRACK_ALIYUN_KEY_FILE          vault master key file (32 binary bytes)
+#   CARRACK_ALIYUN_DESTINATION_ID    registered backup destination
+#   CARRACK_ALIYUN_DESTINATION_GENERATION
+set -euo pipefail
+
+state="${CARRACK_ALIYUN_STATE:-/var/lib/carrack-cloud-drive/aliyun.credential.json}"
+key_file="${CARRACK_ALIYUN_KEY_FILE:-/run/credentials/carrack-cloud-drive.service/aliyun-vault-key}"
+destination_id="${CARRACK_ALIYUN_DESTINATION_ID:-aliyun-primary}"
+destination_generation="${CARRACK_ALIYUN_DESTINATION_GENERATION:-canary-v1}"
+carrack_bin="${CARRACK_BIN:-carrack}"
+token_file=""
+
+usage() {
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --state) state="$2"; shift 2 ;;
+        --key-file) key_file="$2"; shift 2 ;;
+        --destination-id) destination_id="$2"; shift 2 ;;
+        --destination-generation) destination_generation="$2"; shift 2 ;;
+        --token-file) token_file="$2"; shift 2 ;;
+        --bin) carrack_bin="$2"; shift 2 ;;
+        -h|--help) usage 0 ;;
+        *) echo "unknown argument: $1" >&2; usage 1 ;;
+    esac
+done
+
+if ! command -v "$carrack_bin" >/dev/null 2>&1; then
+    echo "carrack CLI not found: $carrack_bin (set CARRACK_BIN)" >&2
+    exit 1
+fi
+
+# --- vault master key -------------------------------------------------------
+if [[ ! -f "$key_file" ]]; then
+    key_dir="$(dirname "$key_file")"
+    if [[ ! -d "$key_dir" ]]; then
+        echo "key directory does not exist: $key_dir" >&2
+        exit 1
+    fi
+    echo "generating a new 32-byte vault master key at $key_file" >&2
+    umask 077
+    head -c 32 /dev/urandom > "$key_file"
+    chmod 0600 "$key_file"
+fi
+if [[ "$(stat -c %a "$key_file")" != *"00"* && "$(stat -c %a "$key_file")" != "400" ]]; then
+    echo "warning: vault key is world/group readable: $key_file" >&2
+fi
+
+# --- vault must not exist yet (initialize is create-only) -------------------
+if [[ -e "$state" ]]; then
+    echo "vault already exists at $state; initialize refuses to overwrite." >&2
+    echo "Reauthorization for the same destination needs a new destination_generation" >&2
+    echo "or an explicit operator decision to retire the old vault." >&2
+    exit 1
+fi
+
+# --- token acquisition -------------------------------------------------------
+token=""
+if [[ -n "$token_file" ]]; then
+    token="$(cat "$token_file")"
+else
+    echo "Paste the Aliyun refresh token for $destination_id / $destination_generation" >&2
+    echo -n "Token (hidden): " >&2
+    IFS= read -r -s token
+    echo >&2
+    echo -n "Confirm (paste again, hidden): " >&2
+    IFS= read -r -s token_confirm
+    echo >&2
+    if [[ "$token" != "$token_confirm" ]]; then
+        unset token token_confirm
+        echo "the two pastes do not match; nothing was stored" >&2
+        exit 1
+    fi
+    unset token_confirm
+fi
+
+# strip one trailing line ending if present
+if [[ "$token" == *$'\n' ]]; then token="${token%$'\n'}"; fi
+if [[ "$token" == *$'\r' ]]; then token="${token%$'\r'}"; fi
+
+# --- validation --------------------------------------------------------------
+if [[ -z "$token" ]]; then
+    echo "no refresh token provided" >&2
+    exit 1
+fi
+if [[ ${#token} -gt 65536 ]]; then
+    echo "refresh token exceeds 64 KiB" >&2
+    exit 1
+fi
+if [[ "$token" == *[[:cntrl:]]* ]]; then
+    echo "refresh token contains control characters" >&2
+    exit 1
+fi
+if [[ ! "$token" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+    echo "warning: token is not JWT-shaped (three base64url segments);" >&2
+    echo "OpenList-issued tokens are JWTs — double-check you copied the full token" >&2
+fi
+
+# --- persist into the vault --------------------------------------------------
+printf '%s' "$token" | "$carrack_bin" cloud-drive credential aliyun initialize \
+    --state "$state" \
+    --key-file "$key_file" \
+    --destination-id "$destination_id" \
+    --destination-generation "$destination_generation" >/dev/null
+
+# --- verify ---------------------------------------------------------------
+echo >&2
+echo "verifying vault..." >&2
+"$carrack_bin" cloud-drive credential aliyun inspect \
+    --state "$state" \
+    --key-file "$key_file" \
+    --destination-id "$destination_id" \
+    --destination-generation "$destination_generation"
+
+echo >&2
+echo "stored refresh credential for $destination_id/$destination_generation at $state" >&2

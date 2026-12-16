@@ -1,0 +1,8 @@
+{
+  "schema": "carrack-transfer-job-validation/v1",
+  "job_id": "compat-job",
+  "manifest_sha256": "aef7a122edbc905692ea6546ea35f638f090b45cc664e2b5420dc3dcd57582d4",
+  "expected_objects": 3,
+  "expected_bytes": 12,
+  "requires_no_credentials": true
+}

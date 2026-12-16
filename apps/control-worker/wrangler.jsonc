@@ -1,0 +1,25 @@
+{
+    "$schema": "node_modules/wrangler/config-schema.json",
+    "name": "carrack-control",
+    "main": "src/index.ts",
+    "compatibility_date": "2026-07-23",
+    "d1_databases": [
+        {
+            "binding": "CONTROL_DB",
+            "database_name": "carrack-control",
+            "database_id": "replace-with-production-d1-id",
+            "migrations_dir": "migrations",
+        },
+    ],
+    "triggers": { "crons": ["*/5 * * * *"] },
+    "vars": {
+        "CARRACK_ENVIRONMENT": "development",
+        "CARRACK_V2_SHADOW_ADMISSION_ENABLED": "false",
+        "CARRACK_V2_SHADOW_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_REPAIR_ENABLED": "false",
+        "CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_TUNING_ENABLED": "false",
+        "CARRACK_V2_SHADOW_METER_SCOPES": "[]",
+        "CARRACK_V2_SHADOW_HEADROOM_ACCOUNT_SCOPE_SHA256": "",
+    },
+}

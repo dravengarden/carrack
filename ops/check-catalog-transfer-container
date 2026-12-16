@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image="carrack/catalog-transfer-plan:local"
+maximum_image_bytes=$((16 * 1024 * 1024))
+
+image_user="$(docker image inspect "${image}" --format '{{.Config.User}}')"
+image_entrypoint="$(docker image inspect "${image}" --format '{{join .Config.Entrypoint " "}}')"
+[[ "${image_user}" == "10001:10001" ]] || {
+  echo "Catalog planning image must run as 10001:10001." >&2
+  exit 1
+}
+[[ "${image_entrypoint}" == "/usr/local/bin/carrack-container-idle" ]] || {
+  echo "Catalog planning image has an unexpected entrypoint." >&2
+  exit 1
+}
+
+container_id="$(docker create "${image}")"
+rootfs_archive="$(mktemp)"
+cleanup() {
+  docker rm --force "${container_id}" >/dev/null
+  rm --force "${rootfs_archive}"
+}
+trap cleanup EXIT
+docker export "${container_id}" >"${rootfs_archive}"
+rootfs_bytes="$(tar --list --verbose --file "${rootfs_archive}" |
+  awk '{ total += $3 } END { print total }')"
+if ((rootfs_bytes > maximum_image_bytes)); then
+  echo "Catalog planning rootfs exceeds 16 MiB: ${rootfs_bytes} bytes." >&2
+  exit 1
+fi
+if tar --list --file "${rootfs_archive}" |
+  grep --extended-regexp --quiet '(^|/)(bin/(ba)?sh|usr/bin|usr/sbin|sbin)(/|$)'; then
+  echo "Catalog planning scratch image contains a shell or system binary tree." >&2
+  exit 1
+fi
+docker run --rm --entrypoint /usr/local/bin/carrack-catalog-transfer-run \
+  "${image}" --help >/dev/null
+docker run --rm --entrypoint /usr/local/bin/carrack-catalog-transfer-plan \
+  "${image}" --help >/dev/null
+
+printf 'Catalog planning image accepted: rootfs_bytes=%s maximum_rootfs_bytes=%s\n' \
+  "${rootfs_bytes}" "${maximum_image_bytes}"

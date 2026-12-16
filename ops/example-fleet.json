@@ -1,0 +1,26 @@
+{
+  "schema": "carrack-lightsail-fleet/v1",
+  "campaign_id": "example-20260717",
+  "manifest_sha256": "replace-with-64-lowercase-hex",
+  "shard_count": 2,
+  "maximum_parallel_workers": 2,
+  "hard_cost_ceiling_usd": 20.0,
+  "workers": [
+    {
+      "stack": "example-stack",
+      "run_id": "example-20260717-s00",
+      "shard_index": 0,
+      "maximum_cost_usd": 1.0,
+      "var_file": "/private/example-20260717-s00.tfvars",
+      "policy": "/private/example.json"
+    },
+    {
+      "stack": "example-stack",
+      "run_id": "example-20260717-s01",
+      "shard_index": 1,
+      "maximum_cost_usd": 1.0,
+      "var_file": "/private/example-20260717-s01.tfvars",
+      "policy": "/private/example.json"
+    }
+  ]
+}

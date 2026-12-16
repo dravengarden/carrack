@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="x86_64-unknown-linux-musl"
+source_binary="target/${target}/release/carrack-catalog-run"
+source_idle_binary="target/${target}/release/carrack-container-idle"
+output_directory="build/container/catalog-scan"
+output_binary="${output_directory}/carrack-catalog-run"
+output_idle_binary="${output_directory}/carrack-container-idle"
+output_ca_bundle="${output_directory}/ca-bundle.crt"
+state_marker="${output_directory}/state/results/.keep"
+
+if [[ -z "${CARRACK_CA_BUNDLE:-}" || ! -r "${CARRACK_CA_BUNDLE}" ]]; then
+  echo "CARRACK_CA_BUNDLE must identify the Nix-provided readable CA bundle." >&2
+  exit 1
+fi
+
+cargo build \
+  --locked \
+  --release \
+  --target "${target}" \
+  --features jemalloc \
+  --package carrack-transfer \
+  --bin carrack-catalog-run \
+  --bin carrack-container-idle
+
+install --directory --mode 0755 "${output_directory}" "$(dirname "${state_marker}")"
+install --mode 0755 "${source_binary}" "${output_binary}"
+install --mode 0755 "${source_idle_binary}" "${output_idle_binary}"
+x86_64-unknown-linux-musl-strip "${output_binary}"
+x86_64-unknown-linux-musl-strip "${output_idle_binary}"
+install --mode 0444 "${CARRACK_CA_BUNDLE}" "${output_ca_bundle}"
+: >"${state_marker}"
+if readelf --program-headers "${output_binary}" | grep -q 'Requesting program interpreter'; then
+  echo "Catalog runner must be statically linked for the Container image." >&2
+  exit 1
+fi
+if readelf --program-headers "${output_idle_binary}" | grep -q 'Requesting program interpreter'; then
+  echo "Catalog idle process must be statically linked for the Container image." >&2
+  exit 1
+fi
+if (( $(stat --format '%s' "${output_binary}") > 12 * 1024 * 1024 )); then
+  echo "Catalog runner exceeds the 12 MiB binary ceiling." >&2
+  exit 1
+fi
+"${output_binary}" --help >/dev/null
+
+printf 'Prepared catalog runner %s sha256=%s idle_sha256=%s\n' \
+  "${output_binary}" \
+  "$(sha256sum "${output_binary}" | cut -d' ' -f1)" \
+  "$(sha256sum "${output_idle_binary}" | cut -d' ' -f1)"

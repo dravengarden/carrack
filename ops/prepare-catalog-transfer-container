@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="x86_64-unknown-linux-musl"
+output_directory="build/container/catalog-transfer-plan"
+state_marker="${output_directory}/state/.keep"
+binaries=(
+  carrack-catalog-transfer-run
+  carrack-catalog-transfer-plan
+  carrack-container-idle
+)
+
+if [[ -z "${CARRACK_CA_BUNDLE:-}" || ! -r "${CARRACK_CA_BUNDLE}" ]]; then
+  echo "CARRACK_CA_BUNDLE must identify the Nix-provided readable CA bundle." >&2
+  exit 1
+fi
+
+cargo_arguments=(
+  build
+  --locked
+  --release
+  --target "${target}"
+  --features jemalloc
+  --package carrack-transfer
+)
+for binary in "${binaries[@]}"; do
+  cargo_arguments+=(--bin "${binary}")
+done
+cargo "${cargo_arguments[@]}"
+
+install --directory --mode 0755 "${output_directory}" "$(dirname "${state_marker}")"
+for binary in "${binaries[@]}"; do
+  source_binary="target/${target}/release/${binary}"
+  output_binary="${output_directory}/${binary}"
+  install --mode 0755 "${source_binary}" "${output_binary}"
+  x86_64-unknown-linux-musl-strip "${output_binary}"
+  if readelf --program-headers "${output_binary}" | grep -q 'Requesting program interpreter'; then
+    echo "${binary} must be statically linked for the Container image." >&2
+    exit 1
+  fi
+done
+install --mode 0444 "${CARRACK_CA_BUNDLE}" "${output_directory}/ca-bundle.crt"
+: >"${state_marker}"
+
+"${output_directory}/carrack-catalog-transfer-run" --help >/dev/null
+"${output_directory}/carrack-catalog-transfer-plan" --help >/dev/null
+
+printf 'Prepared catalog transfer planning image inputs runner_sha256=%s planner_sha256=%s\n' \
+  "$(sha256sum "${output_directory}/carrack-catalog-transfer-run" | cut -d' ' -f1)" \
+  "$(sha256sum "${output_directory}/carrack-catalog-transfer-plan" | cut -d' ' -f1)"

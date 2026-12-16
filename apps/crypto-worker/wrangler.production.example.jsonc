@@ -1,0 +1,67 @@
+{
+    "$schema": "../control-worker/node_modules/wrangler/config-schema.json",
+    "name": "carrack-crypto-worker",
+    "main": "build/index.js",
+    "account_id": "replace-with-cloudflare-account-id",
+    "compatibility_date": "2026-07-23",
+    "compatibility_flags": ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
+    "build": {
+        "command": "worker-build --release"
+    },
+    "workers_dev": true,
+    "observability": {
+        "enabled": true,
+        "logs": {
+            "enabled": true,
+            "invocation_logs": false,
+            "head_sampling_rate": 1
+        }
+    },
+    "placement": {
+        "region": "aws:ap-northeast-1"
+    },
+    "r2_buckets": [
+        {
+            "binding": "V2_STAGING_R2",
+            "bucket_name": "carrack-example-v2-staging"
+        },
+        {
+            "binding": "V2_CIPHERTEXT_R2",
+            "bucket_name": "carrack-example-v2-ciphertext"
+        }
+    ],
+    "durable_objects": {
+        "bindings": [
+            {
+                "name": "CRYPTO_KEYRING_DO",
+                "class_name": "CryptoKeyringDO"
+            }
+        ]
+    },
+    "migrations": [
+        {
+            "tag": "crypto-keyring-do-v1",
+            "new_sqlite_classes": [
+                "CryptoKeyringDO"
+            ]
+        }
+    ],
+    "vars": {
+        "CARRACK_ENVIRONMENT": "production",
+        "CARRACK_V2_SHADOW_ADMISSION_ENABLED": "false",
+        "CARRACK_V2_SHADOW_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_REPAIR_ENABLED": "false",
+        "CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED": "false",
+        "CARRACK_V2_SHADOW_TUNING_ENABLED": "false",
+        "CARRACK_ALLOW_LOCAL_TEST_ENDPOINTS": "false",
+        "CARRACK_ALLOW_LOCAL_S3_TEST_ENDPOINT": "false",
+        "CARRACK_REQUIRE_TRACKED_GRANT_V2": "true",
+        "CARRACK_CRYPTO_WRAP_KEY_ID": "production-2026-12",
+        "CARRACK_R2_ENDPOINT": "https://replace-with-cloudflare-account-id.r2.cloudflarestorage.com",
+        "CARRACK_R2_REGION": "auto",
+        "CARRACK_V2_STAGING_R2_BUCKET": "carrack-example-v2-staging",
+        "CARRACK_V2_STAGING_R2_BUCKET_NAME": "carrack-example-v2-staging",
+        "CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME": "carrack-example-v2-ciphertext",
+        "CARRACK_CRYPTO_KEYRING_EXPORT_SCOPE": ""
+    }
+}

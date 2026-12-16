@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 6 ]] || {
+    printf 'usage: %s MANIFEST LEDGER STAGING_DIR NEWEST MAX_SOURCE_BYTES MAX_R2_BYTES\n' "$0" >&2
+    exit 2
+}
+
+manifest=$1
+ledger=$2
+staging_dir=$3
+newest=$4
+maximum_source_bytes=$5
+maximum_r2_bytes=$6
+source_profile=${CARRACK_AWS_PROFILE:-carrack-inventory}
+r2_download_streams=${CARRACK_R2_DOWNLOAD_STREAMS:-16}
+maximum_r2_get_requests=${CARRACK_MAXIMUM_R2_GET_REQUESTS:-1000}
+
+: "${CARRACK_R2_ACCOUNT_ID:?CARRACK_R2_ACCOUNT_ID is required}"
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+[[ -f $manifest ]] || { printf 'manifest not found: %s\n' "$manifest" >&2; exit 1; }
+for value in "$newest" "$maximum_source_bytes" "$maximum_r2_bytes"; do
+    [[ $value =~ ^[1-9][0-9]*$ ]] || { printf 'limits must be positive integers\n' >&2; exit 2; }
+done
+[[ $r2_download_streams =~ ^[1-9][0-9]*$ && $r2_download_streams -le 32 ]] || {
+    printf 'CARRACK_R2_DOWNLOAD_STREAMS must be between 1 and 32\n' >&2
+    exit 2
+}
+[[ $maximum_r2_get_requests =~ ^[1-9][0-9]*$ ]] || {
+    printf 'CARRACK_MAXIMUM_R2_GET_REQUESTS must be positive\n' >&2
+    exit 2
+}
+
+mkdir -p "$(dirname "$ledger")" "$staging_dir"
+chmod 700 "$(dirname "$ledger")" "$staging_dir"
+available_bytes=$(df --output=avail -B1 "$staging_dir" | tail -n 1 | tr -d ' ')
+required_local_bytes=$((maximum_r2_bytes + 1073741824))
+((available_bytes >= required_local_bytes)) || {
+    printf 'local space circuit breaker: %s available, %s required\n' \
+        "$available_bytes" "$required_local_bytes" >&2
+    exit 1
+}
+touch "$ledger"
+chmod 600 "$ledger"
+lock_dir="$ledger.lock"
+mkdir "$lock_dir" 2>/dev/null || { printf 'another mirror run owns %s\n' "$lock_dir" >&2; exit 1; }
+work_dir=$(mktemp -d "$staging_dir/.mirror.XXXXXX")
+cleanup() {
+    rm -rf "$work_dir" "$lock_dir"
+}
+trap cleanup EXIT
+
+proxy=http://127.0.0.1:2080
+r2_endpoint="https://${CARRACK_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+source_bytes_reserved=0
+r2_bytes_reserved=0
+r2_get_requests_reserved=0
+run_id="mirror-$(date -u +%Y%m%dT%H%M%SZ)"
+benchmarks="$staging_dir/$run_id.benchmarks.jsonl"
+touch "$benchmarks"
+chmod 600 "$benchmarks"
+
+source_aws() {
+    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+        -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+        -u ALL_PROXY -u all_proxy \
+        aws --profile "$source_profile" "$@"
+}
+
+r2_aws() {
+    env -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy \
+        http_proxy="$proxy" https_proxy="$proxy" HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" \
+        aws --endpoint-url "$r2_endpoint" --region auto "$@"
+}
+
+reserve() {
+    local current=$1 amount=$2 maximum=$3 field=$4
+    local next=$((current + amount))
+    ((next <= maximum)) || {
+        printf '%s circuit breaker: %s + %s exceeds %s\n' "$field" "$current" "$amount" "$maximum" >&2
+        exit 1
+    }
+    printf '%s' "$next"
+}
+
+r2_parallel_get() {
+    local bucket=$1 key=$2 size=$3 output=$4 response_dir=$5
+    local streams=$r2_download_streams
+    if ((size < streams)); then
+        streams=$size
+    fi
+    r2_get_requests_reserved=$(reserve "$r2_get_requests_reserved" "$streams" \
+        "$maximum_r2_get_requests" r2_get_requests)
+    local part_size=$(((size + streams - 1) / streams))
+    local -a pids=()
+    local part start end
+    mkdir -p "$response_dir"
+    for ((part = 0; part < streams; part += 1)); do
+        start=$((part * part_size))
+        end=$((start + part_size - 1))
+        if ((end >= size)); then
+            end=$((size - 1))
+        fi
+        (
+            r2_aws s3api get-object --bucket "$bucket" --key "$key" \
+                --range "bytes=$start-$end" "$response_dir/part-$part.bin" \
+                > "$response_dir/part-$part.json"
+        ) &
+        pids+=("$!")
+    done
+    local failed=false
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then
+            failed=true
+        fi
+    done
+    [[ $failed == false ]] || { printf 'parallel R2 GET failed: %s\n' "$key" >&2; return 1; }
+    : > "$output"
+    for ((part = 0; part < streams; part += 1)); do
+        cat "$response_dir/part-$part.bin" >> "$output"
+    done
+}
+
+jq -sc --argjson newest "$newest" 'sort_by(.key) | reverse | .[:$newest][]' \
+    "$manifest" > "$work_dir/selected.jsonl"
+
+while IFS= read -r source_record; do
+    bucket=$(jq -er '.bucket' <<<"$source_record")
+    key=$(jq -er '.key' <<<"$source_record")
+    size=$(jq -er '.size' <<<"$source_record")
+    etag=$(jq -er '.etag // ""' <<<"$source_record")
+    destination_key="sources/$bucket/$key"
+
+    if jq -e -s --arg bucket "$bucket" --arg key "$key" --arg destination "$destination_key" \
+        'any(.[]; .source.bucket == $bucket and .source.key == $key and .destination_key == $destination)' \
+        "$ledger" >/dev/null; then
+        printf 'skip verified %s\n' "$key"
+        continue
+    fi
+
+    source_bytes_reserved=$(reserve "$source_bytes_reserved" "$size" "$maximum_source_bytes" source_bytes)
+    r2_bytes_reserved=$(reserve "$r2_bytes_reserved" "$((size * 2))" "$maximum_r2_bytes" r2_bytes)
+
+    source_file="$staging_dir/source/$bucket/$key"
+    roundtrip_file="$staging_dir/r2-roundtrip/$bucket/$key"
+    mkdir -p "$(dirname "$source_file")" "$(dirname "$roundtrip_file")"
+
+    if [[ ! -f $source_file ]]; then
+        source_partial="$source_file.partial"
+        rm -f "$source_partial"
+        started_ns=$(date +%s%N)
+        source_aws s3api get-object --region us-east-1 --bucket "$bucket" --key "$key" \
+            --request-payer requester "$source_partial" --output json > "$work_dir/source-response.json"
+        finished_ns=$(date +%s%N)
+        source_duration_ns=$((finished_ns - started_ns))
+        [[ $(stat -c %s "$source_partial") -eq $size ]] || { printf 'source size mismatch: %s\n' "$key" >&2; exit 1; }
+        mv "$source_partial" "$source_file"
+    else
+        source_duration_ns=0
+    fi
+    [[ $(stat -c %s "$source_file") -eq $size ]] || { printf 'source size mismatch: %s\n' "$key" >&2; exit 1; }
+    source_sha256=$(sha256sum "$source_file" | cut -d' ' -f1)
+    chmod 600 "$source_file"
+
+    metadata=$(jq -cn --arg bucket "$bucket" --arg key "$key" --arg sha "$source_sha256" \
+        '{"source-bucket":$bucket,"source-key":$key,"source-sha256":$sha}')
+    if r2_aws s3api head-object --bucket "$CARRACK_R2_BUCKET" --key "$destination_key" \
+        > "$work_dir/r2-head.json" 2>/dev/null; then
+        jq -e --argjson size "$size" --arg sha "$source_sha256" \
+            '.ContentLength == $size and .Metadata["source-sha256"] == $sha' \
+            "$work_dir/r2-head.json" >/dev/null || { printf 'conflicting R2 object: %s\n' "$destination_key" >&2; exit 1; }
+        put_duration_ns=0
+    else
+        started_ns=$(date +%s%N)
+        r2_aws s3api put-object --bucket "$CARRACK_R2_BUCKET" --key "$destination_key" \
+            --body "$source_file" --if-none-match '*' --metadata "$metadata" > "$work_dir/r2-put.json"
+        finished_ns=$(date +%s%N)
+        put_duration_ns=$((finished_ns - started_ns))
+        r2_aws s3api head-object --bucket "$CARRACK_R2_BUCKET" --key "$destination_key" \
+            > "$work_dir/r2-head.json"
+    fi
+
+    started_ns=$(date +%s%N)
+    roundtrip_partial="$roundtrip_file.partial"
+    rm -f "$roundtrip_partial"
+    r2_parallel_get "$CARRACK_R2_BUCKET" "$destination_key" "$size" \
+        "$roundtrip_partial" "$work_dir/r2-get"
+    finished_ns=$(date +%s%N)
+    get_duration_ns=$((finished_ns - started_ns))
+    [[ $(stat -c %s "$roundtrip_partial") -eq $size ]] || { printf 'R2 size mismatch: %s\n' "$key" >&2; exit 1; }
+    mv "$roundtrip_partial" "$roundtrip_file"
+    r2_sha256=$(sha256sum "$roundtrip_file" | cut -d' ' -f1)
+    [[ $r2_sha256 == "$source_sha256" ]] || { printf 'R2 hash mismatch: %s\n' "$key" >&2; exit 1; }
+    cmp "$source_file" "$roundtrip_file"
+    chmod 600 "$roundtrip_file"
+
+    completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    destination_etag=$(jq -r '.ETag // empty' "$work_dir/r2-head.json")
+    record=$(jq -cn --argjson source "$source_record" --arg destination_key "$destination_key" \
+        --arg sha256 "$source_sha256" --arg destination_etag "$destination_etag" \
+        --arg completed_at "$completed_at" --argjson size "$size" \
+        '{source:$source,destination_key:$destination_key,destination_size:$size,sha256:$sha256,destination_etag:$destination_etag,parts:[],completed_at:$completed_at}')
+    printf '%s\n' "$record" >> "$ledger"
+    sync "$ledger" "$source_file" "$roundtrip_file"
+
+    jq -cn --arg run_id "$run_id" --arg key "$key" --arg sha256 "$source_sha256" \
+        --arg source_etag "$etag" --argjson bytes "$size" \
+        --argjson source_duration_ns "$source_duration_ns" --argjson put_duration_ns "$put_duration_ns" \
+        --argjson get_duration_ns "$get_duration_ns" \
+        '{schema:"carrack-transfer-benchmark/v1",run_id:$run_id,key:$key,bytes:$bytes,sha256:$sha256,source_etag:$source_etag,source_get_duration_ns:$source_duration_ns,r2_put_duration_ns:$put_duration_ns,r2_get_duration_ns:$get_duration_ns}' \
+        >> "$benchmarks"
+    sync "$benchmarks"
+    printf 'verified %s (%s bytes)\n' "$key" "$size"
+done < "$work_dir/selected.jsonl"
+
+jq -s --arg run_id "$run_id" --argjson source_bytes_reserved "$source_bytes_reserved" \
+    --argjson r2_bytes_reserved "$r2_bytes_reserved" \
+    --argjson r2_get_requests_reserved "$r2_get_requests_reserved" \
+    '{run_id:$run_id,verified_this_run:length,source_bytes_reserved:$source_bytes_reserved,r2_bytes_reserved:$r2_bytes_reserved,r2_get_requests_reserved:$r2_get_requests_reserved,objects:.}' \
+    "$benchmarks"

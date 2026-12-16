@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 4 ]] || {
+    printf 'usage: %s BUCKET PREFIX REGION RUN_ID\n' "$0" >&2
+    exit 2
+}
+
+bucket=$1
+prefix=$2
+region=$3
+run_id=$4
+profile=${CARRACK_AWS_PROFILE:-carrack-inventory}
+maximum_list_requests=${CARRACK_MAXIMUM_LIST_REQUESTS:-10}
+
+[[ $bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+    printf 'invalid bucket: %s\n' "$bucket" >&2
+    exit 2
+}
+if [[ $prefix == - ]]; then
+    prefix=
+fi
+[[ $prefix != /* ]] || {
+    printf 'prefix must be relative, or - for the bucket root\n' >&2
+    exit 2
+}
+[[ $run_id =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$ ]] || {
+    printf 'invalid run ID: %s\n' "$run_id" >&2
+    exit 2
+}
+[[ $maximum_list_requests =~ ^[1-9][0-9]*$ ]] || {
+    printf 'CARRACK_MAXIMUM_LIST_REQUESTS must be positive\n' >&2
+    exit 2
+}
+
+output_parent=runs/inventory
+output_dir="$output_parent/$run_id"
+[[ ! -e $output_dir ]] || {
+    printf 'inventory run already exists: %s\n' "$output_dir" >&2
+    exit 1
+}
+
+mkdir -p "$output_parent"
+work_dir=$(mktemp -d "$output_parent/.inventory.XXXXXX")
+cleanup() {
+    rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+observed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+objects_file="$work_dir/objects.jsonl"
+: > "$objects_file"
+continuation_token=
+list_requests=0
+object_count=0
+compressed_bytes=0
+first_key=
+last_key=
+first_last_modified=
+last_last_modified=
+
+while true; do
+    ((list_requests += 1))
+    if ((list_requests > maximum_list_requests)); then
+        printf 'LIST circuit breaker reached after %s requests\n' "$maximum_list_requests" >&2
+        exit 1
+    fi
+
+    args=(
+        s3api list-objects-v2
+        --profile "$profile"
+        --region "$region"
+        --bucket "$bucket"
+        --prefix "$prefix"
+        --request-payer requester
+        --max-keys 1000
+        --no-paginate
+        --output json
+    )
+    if [[ -n $continuation_token ]]; then
+        args+=(--continuation-token "$continuation_token")
+    fi
+    aws "${args[@]}" > "$work_dir/page.json"
+
+    jq -ce \
+        --arg bucket "$bucket" \
+        --arg observed_at "$observed_at" \
+        '.Contents[]? | {bucket:$bucket,key:.Key,size:.Size,etag:.ETag,last_modified:.LastModified,version_id:null,observed_at:$observed_at}' \
+        "$work_dir/page.json" >> "$objects_file"
+
+    page_count=$(jq '[.Contents[]?] | length' "$work_dir/page.json")
+    page_bytes=$(jq '[.Contents[]?.Size] | add // 0' "$work_dir/page.json")
+    object_count=$((object_count + page_count))
+    compressed_bytes=$((compressed_bytes + page_bytes))
+
+    if ((page_count > 0)); then
+        page_first_key=$(jq -r '.Contents[0].Key' "$work_dir/page.json")
+        page_last_key=$(jq -r '.Contents[-1].Key' "$work_dir/page.json")
+        page_first_modified=$(jq -r '.Contents[0].LastModified' "$work_dir/page.json")
+        page_last_modified=$(jq -r '.Contents[-1].LastModified' "$work_dir/page.json")
+        if [[ -z $first_key ]]; then
+            first_key=$page_first_key
+            first_last_modified=$page_first_modified
+        fi
+        last_key=$page_last_key
+        last_last_modified=$page_last_modified
+    fi
+
+    if [[ $(jq -r '.IsTruncated' "$work_dir/page.json") != true ]]; then
+        break
+    fi
+    continuation_token=$(jq -er '.NextContinuationToken' "$work_dir/page.json")
+done
+
+manifest_sha256=$(sha256sum "$objects_file" | cut -d' ' -f1)
+jq -n \
+    --arg schema carrack-s3-inventory/v1 \
+    --arg bucket "$bucket" \
+    --arg prefix "$prefix" \
+    --arg region "$region" \
+    --arg profile "$profile" \
+    --arg observed_at "$observed_at" \
+    --arg first_key "$first_key" \
+    --arg last_key "$last_key" \
+    --arg first_last_modified "$first_last_modified" \
+    --arg last_last_modified "$last_last_modified" \
+    --arg manifest_sha256 "$manifest_sha256" \
+    --argjson list_requests "$list_requests" \
+    --argjson object_count "$object_count" \
+    --argjson compressed_bytes "$compressed_bytes" \
+    '{schema:$schema,bucket:$bucket,prefix:$prefix,region:$region,profile:$profile,observed_at:$observed_at,list_requests:$list_requests,object_count:$object_count,compressed_bytes:$compressed_bytes,first_key:$first_key,last_key:$last_key,first_last_modified:$first_last_modified,last_last_modified:$last_last_modified,objects_jsonl_sha256:$manifest_sha256}' \
+    > "$work_dir/summary.json"
+
+rm -f "$work_dir/page.json"
+chmod 600 "$objects_file" "$work_dir/summary.json"
+mv "$work_dir" "$output_dir"
+trap - EXIT
+jq . "$output_dir/summary.json"

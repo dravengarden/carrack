@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 1 ]] || die "usage: $0 CAMPAIGN_JSON"
+campaign=$(realpath "$1")
+require_command jq
+[[ -f $campaign ]] || die "campaign file not found: $campaign"
+
+jq -e '
+  . as $campaign
+  | .schema == "carrack-lightsail-fleet/v1"
+  and (.campaign_id | test("^[a-z0-9][a-z0-9-]{2,127}$"))
+  and .hard_cost_ceiling_usd > 0
+  and .shard_count > 0
+  and .maximum_parallel_workers > 0
+  and (.workers | length) > 0
+  and (.workers | length) <= .shard_count
+  and ([.workers[].run_id] | length == (unique | length))
+  and ([.workers[].shard_index] | length == (unique | length))
+  and all(.workers[];
+    .shard_index >= 0 and .shard_index < $campaign.shard_count
+    and .maximum_cost_usd >= 0
+    and (.stack | type) == "string"
+    and (.run_id | type) == "string"
+    and (.var_file | type) == "string"
+    and (.policy | type) == "string")' "$campaign" >/dev/null \
+    || die "invalid fleet campaign"
+
+campaign_id=$(jq -er '.campaign_id' "$campaign")
+ceiling=$(jq -er '.hard_cost_ceiling_usd' "$campaign")
+planned_maximum=$(jq -er '[.workers[].maximum_cost_usd] | add' "$campaign")
+jq -en --argjson planned "$planned_maximum" --argjson ceiling "$ceiling" \
+    '$planned <= $ceiling' | grep -qx true \
+    || die "fleet maximum cost exceeds campaign ceiling"
+
+active_workers=$(jq -r '.workers[].run_id' "$campaign" | while IFS= read -r run_id; do
+    [[ -f $repo_root/runs/$run_id/destroyed.json ]] || printf '%s\n' "$run_id"
+done | wc -l)
+maximum_parallel=$(jq -er '.maximum_parallel_workers' "$campaign")
+((active_workers <= maximum_parallel)) \
+    || die "active worker count exceeds fleet parallelism ceiling"
+
+status_file=$(mktemp)
+trap 'rm -f "$status_file"' EXIT
+overall=0
+while IFS=$'\t' read -r stack run_id var_file policy shard_index maximum_cost; do
+    require_stack "$stack"
+    require_run_id "$run_id"
+    var_file=$(realpath "$var_file")
+    policy=$(realpath "$policy")
+    request="$repo_root/runs/$run_id/approval-request.json"
+    [[ -f $var_file && -f $policy && -f $request ]] \
+        || die "missing worker evidence for $run_id"
+    request_estimate=$(jq -er '.estimated_cost_usd' "$request")
+    request_ceiling=$(jq -er '.hard_cost_ceiling_usd' "$request")
+    jq -en --argjson maximum "$maximum_cost" --argjson estimate "$request_estimate" \
+        --argjson request_ceiling "$request_ceiling" \
+        '$maximum >= $estimate and $maximum <= $request_ceiling' | grep -qx true \
+        || die "worker maximum cost is inconsistent for $run_id"
+    receipt="$repo_root/runs/$run_id/applied.json"
+    if [[ -f $receipt ]]; then
+        receipt_maximum=$(jq -er '
+          select(.schema == "carrack-paid-apply-receipt/v1")
+          | .maximum_cost_usd' "$receipt")
+        jq -en --argjson configured "$maximum_cost" --argjson applied "$receipt_maximum" \
+            '$configured == $applied' | grep -qx true \
+            || die "campaign maximum differs from applied approval for $run_id"
+    fi
+
+    if [[ ! -f $repo_root/runs/$run_id/destroyed.json ]]; then
+        lifecycle="$repo_root/runs/$run_id/self-delete-deployment.json"
+        [[ -f $lifecycle ]] \
+            || die "paid live worker lacks autonomous lifecycle evidence: $run_id"
+        instance_arn=$(jq -er '.instance.value.arn' \
+            "$repo_root/runs/$run_id/resource.json")
+        jq -e --arg run_id "$run_id" --arg instance_arn "$instance_arn" '
+          .schema == "carrack-lightsail-self-delete-deployment/v1"
+          and .infra_run_id == $run_id
+          and .instance_arn == $instance_arn
+          and .transfer_automatic_restart == false
+          and .runtime_max_seconds > 0
+          and .post_transfer_audit_grace_seconds >= 0
+          and .self_delete_service_timeout_seconds
+            > .post_transfer_audit_grace_seconds
+          and .self_delete_maximum_attempts > 0
+          and .self_delete_maximum_attempts <= 3
+          and (.triggers | index("carrack-transfer-worker.service-success"))
+          and (.triggers | index("carrack-transfer-worker.service-failure"))
+          and (any(.triggers[]; endswith("-absolute-deadline")))
+          and .systemd_verification == "passed"' "$lifecycle" >/dev/null \
+            || die "worker lifecycle evidence is not bounded: $run_id"
+    fi
+
+    state=healthy
+    if [[ -f $repo_root/runs/$run_id/destroyed.json ]]; then
+        state=destroyed
+        audit="worker already destroyed"
+    elif audit=$("$script_dir/check-circuit-breaker" \
+        "$stack" "$run_id" "$var_file" "$policy" 2>&1); then
+        if [[ -f $repo_root/runs/$run_id/destroyed.json ]]; then
+            state=destroyed
+        fi
+    else
+        state=error
+        overall=1
+    fi
+    jq -n --arg run_id "$run_id" --arg stack "$stack" \
+        --argjson shard_index "$shard_index" --argjson maximum_cost_usd "$maximum_cost" \
+        --arg state "$state" --arg audit "$audit" \
+        '{run_id:$run_id, stack:$stack, shard_index:$shard_index,
+          maximum_cost_usd:$maximum_cost_usd, state:$state, audit:$audit}' \
+        >>"$status_file"
+done < <(jq -r '.workers[] | [.stack, .run_id, .var_file, .policy,
+  (.shard_index | tostring), (.maximum_cost_usd | tostring)] | @tsv' "$campaign")
+
+jq -s --arg schema carrack-lightsail-fleet-status/v1 \
+    --arg campaign_id "$campaign_id" --arg checked_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson hard_cost_ceiling_usd "$ceiling" \
+    --argjson planned_maximum_cost_usd "$planned_maximum" \
+    '{schema:$schema, campaign_id:$campaign_id, checked_at:$checked_at,
+      hard_cost_ceiling_usd:$hard_cost_ceiling_usd,
+      planned_maximum_cost_usd:$planned_maximum_cost_usd, workers:.}' "$status_file"
+exit "$overall"

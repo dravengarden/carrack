@@ -1,0 +1,908 @@
+#!/usr/bin/env python3
+"""Production-shaped local 0125 canary authority and fail-closed regression.
+
+No production connection or key material. Only synthetic attestation metadata
+is inserted into a disposable SQLite database. Existing 0124 objects retain
+their definitions in the separate check-backup-authority-sqlite upgrade.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+DS = "canary-v2-google-001"
+SINK, ACCOUNT, ENDPOINT, GRANT = "gdrive-canary", "gdrive-acct-1", "gdrive-canary-eg1", "gdrive-grant-1"
+STAGING, CIPHER = "carrack-v2-staging-apac-tokyo", "carrack-v2-ciphertext-apac-tokyo"
+DAY = 86_400_000
+OUT=Path(sys.argv[1]) if len(sys.argv)==2 else None
+if OUT:
+    OUT.mkdir(parents=True,exist_ok=True)
+CLOCK = [int(time.time()*1000)-3_700_000-4*660_001-181_000 if OUT else 1_800_000_000_000]
+if OUT and os.environ.get("CARRACK_PHASE1_TEST_EXPIRED_TOKEN")=="1":
+    # Materialize an actually expired pin at the real Workerd clock.
+    # Never modify a started decision's immutable credential fields.
+    CLOCK[0]-=4_000_000
+# Optional actual shared-wire fixture for the local Worker route tests.
+# No production key or signing material is read from the environment.
+WIRE_PATH = os.environ.get("CARRACK_PHASE1_LOCAL_WIRE_FIXTURE")
+WIRE = json.loads(Path(WIRE_PATH).read_text()) if WIRE_PATH else {}
+OVERRIDES = WIRE.get("digests", {})
+CAPABILITY = os.environ.get("CARRACK_PHASE1_TEST_NO_CAPABILITY") != "1"
+ORPHAN_FIXTURE = os.environ.get("CARRACK_PHASE1_TEST_DEAD_ORPHAN") == "1"
+SIGNER = WIRE.get("signer_key_id", "ckpt-synthetic")
+
+
+def h(value):
+    return OVERRIDES.get(value, hashlib.sha256(value.encode()).hexdigest())
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+db = sqlite3.connect(":memory:")
+db.execute("PRAGMA foreign_keys=ON")
+for migration in sorted((Path(__file__).resolve().parent.parent / "apps/control-worker/migrations").glob("*.sql")):
+    db.executescript(migration.read_text())
+db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+# Advance the disposable D1 clock instead of sleeping through real drains.
+db.create_function("unixepoch", -1, lambda *args: CLOCK[0] / 1000)
+
+
+def insert(table, **values):
+    return db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
+
+
+def reject(action, expected=None):
+    db.execute("SAVEPOINT negative")
+    try:
+        action()
+    except sqlite3.IntegrityError as err:
+        if expected:
+            assert expected in str(err), str(err)
+    else:
+        raise AssertionError("Unsafe transition unexpectedly succeeded")
+    finally:
+        db.execute("ROLLBACK TO negative")
+        db.execute("RELEASE negative")
+
+
+now = CLOCK[0]
+key_id, issuer, keyset = "12" * 8, WIRE.get("issuer_pubkey_hex", "02" + "ab" * 32), h("keyset")
+ids = compact([key_id])
+db.execute("UPDATE crypto_keyring_cutover_state SET mode='cutover_fenced',cutover_epoch=cutover_epoch+1,attestation_issuer_pubkey_hex=?,updated_at_ms=?", (issuer, now-2000))
+db.execute("UPDATE crypto_keyring_cutover_state SET mode='crypto_attested_only',cutover_epoch=cutover_epoch+1,rebind_verified_at_ms=?,updated_at_ms=?", (now-1000,now-1000))
+insert("crypto_attested_archive_keys", archive_id=DS, key_id=key_id,status="active",created_at_ms=now-1000,
+       attested_at_ms=now-1000,key_origin="crypto_worker_generated",issuer_pubkey_hex=issuer,attestation_signature_hex="ab"*64)
+insert("recovery_verification_receipts",receipt_id="escrow-fixture",receipt_kind="key_backup_verified_receipt",
+       archive_id=DS,key_id_set_digest_hex=keyset,key_ids_json=ids,export_bundle_sha256=h("export"),
+       offline_copy_count=2,offline_failure_domains_json=compact(["falcon","macbook-air"]),verified_by="local-fixture",
+       audit_reason="Local synthetic metadata fixture",verified_at_ms=now-500)
+insert("v2_keyring_audits",audit_id="ka1",archive_id=DS,anchor_seq=1,anchor_sha256_hex=h("anchor"),
+       key_ids_json=ids,anchor_key_id_set_digest_hex=keyset,control_key_id_set_digest_hex=keyset,
+       issuer_pubkey_hex=issuer,crypto_drift_json="{}",status="clean",observed_at_ms=now-100,
+       recorded_at_ms=now,actor="local-test",audit_reason="Local synthetic metadata fixture",
+       export_sha256_hex=h("export"),key_backup_receipt_id="escrow-fixture")
+insert("sources",source_id="src-"+DS,name="src-"+DS,provider_kind="fixture",status="active",created_at_ms=now,updated_at_ms=now)
+insert("datasets",dataset_id=DS,source_id="src-"+DS,name=DS,source_region="hawk",sync_policy_json="{}",policy_generation=1,status="active",created_at_ms=now,updated_at_ms=now)
+insert("catalogs",catalog_id="cat-"+DS,dataset_id=DS,source_bucket="local-canary",source_scope_digest_hex=h("scope"),
+       policy_generation=1,active_generation=1,committed_sequence=0,state="active",created_at_ms=now,updated_at_ms=now)
+insert("executors",executor_id="hawk",name="Hawk",kind="hawk",provider="local",source_region="hawk",failure_domain="hawk-zfs",
+       generation=1,status="ready",capabilities_digest_hex=h("hawk"),last_observed_at_ms=now,created_at_ms=now-1000,updated_at_ms=now)
+tags=compact({"cf_provider_kind":"google_drive","cf_drive_id":"my_drive","cf_root_folder_id":"root-canary",
+    "cf_object_prefix":"carrack-v2-canary-","cf_policy_allows_lookup_verify":"true","cf_lookup_verify_datasets":DS,
+    "cf_upload_grant_id":GRANT,"cf_verifier_pubkey_hex":issuer,"cf_account_max_concurrent_shards":"1"})
+insert("v2_archive_sink_inventory",sink_id=SINK,observed_by_executor_id="hawk",observed_by_executor_generation=1,
+       account_id=ACCOUNT,physical_destination_key="gdrive:canary:root",endpoint_generation=ENDPOINT,capability_revision=h("sink"),
+       authority_class="authoritative_backup",transport_class="cloud_api",failure_domain="google-canary",
+       is_non_deletable_or_local=0,uses_managed_third_party_issuer=0,carrenc1_supported=1,max_encoded_pack_bytes=1<<30,
+       status="observed",tags_json=tags,observed_at_ms=now,observation_ttl_ms=DAY,updated_at_ms=now)
+def activate_and_probe():
+    db.execute("UPDATE v2_archive_sink_inventory SET status='active',activated_by='local-test',activated_at_ms=?,updated_at_ms=? WHERE sink_id=?", (now,now,SINK))
+    insert("credential_health",grant_id=GRANT,sink_id=SINK,observed_by_executor_id="hawk",observed_by_executor_generation=1,
+           grant_revision=1,account_id=ACCOUNT,endpoint_generation=ENDPOINT,auth_state="healthy",last_probe_ok_at_ms=now,
+           observer_seen_at_ms=now,probe_max_age_ms=DAY,grant_count_on_client=1,volume_uuid_matched=1,last_observation_request_id=h("probe"),updated_at_ms=now)
+db.execute("SAVEPOINT wrong_transport")
+db.execute("UPDATE v2_archive_sink_inventory SET transport_class='local_archive' WHERE sink_id=?",(SINK,))
+activate_and_probe()
+assert db.execute("SELECT sink_healthy FROM v2_phase1_health").fetchone()[0]==0
+db.execute("ROLLBACK TO wrong_transport")
+db.execute("RELEASE wrong_transport")
+activate_and_probe()
+assert db.execute("SELECT keyring_clean,sink_healthy FROM v2_phase1_health").fetchone()==(1,1)
+# The isolated canary capability never enables either global Tier-1 flag.
+assert db.execute("SELECT crypto_grant_v2_enabled,byte_mover_grant_v2_enabled FROM tier1_tuning_freeze_state").fetchone()==(0,0)
+principal={"sink_id":SINK,"account_id":ACCOUNT,"physical_destination_key":"gdrive:canary:root","endpoint_generation":ENDPOINT,
+           "root_path":"root-canary","capability_revision":h("sink"),"transport_class":"cloud_api","failure_domain":"google-canary",
+           "is_non_deletable_or_local":False,"uses_managed_third_party_issuer":False,"max_encoded_pack_bytes":1<<30}
+policy_digest,hard,allowed,dest=h("policy"),h("hard"),h("bounds"),h("destinations")
+policy={"schema":"carrack-effective-dataset-policy/v1","dataset_id":DS,"archive_id":DS,"physical_root_slug":DS,"catalog_ids":["cat-"+DS],
+        "policy_content_digest_hex":policy_digest,"hard_policy_digest_hex":hard,"allowed_envelope_digest_hex":allowed,
+        "approved_sink_principals":[principal],"selected_placement_sinks":[SINK],
+        "policy":{"replayability":"replayable_upstream","ingest_mode":"stream_collector","packing":{"pack_format":"carrpkv2_member_codecs_v4","member_zstd_level":3,"extent_bytes":512<<20},
+        "encryption":{"mode":"carrenc1_required","require_key_backup_verified_receipt":True},
+        "backup":{"required_sinks":[SINK],"min_authoritative_replicas":1,"min_distinct_failure_domains":1,
+        "min_non_deletable_or_local_domains":0,"allow_managed_third_party_issuer":False,"async_mirrors":[],
+        "drive_checksum_plus_envelope_verify":True,"single_sink_recovery":{"checkpoint_anchor":"external_trusted_head","backup_repair_mode":"unavailable_manual_recovery"}},
+        "scheduling":{"topology_legs":[],"executor_pool_id":"default"},
+        "retention":{"safety_delay_ms":60000,"warm_cache_ttl_ms":0,"max_staging_bytes":8<<30,"archive_lifecycle":{"mode":"permanent"},"deletion_protection":False},
+        "scrub":{"inventory_cadence_days":7,"full_scrub_cycle_days":30}}}
+insert("dataset_identity_reservations",reservation_kind="dataset_archive",scope_id="*",identity_value=DS,dataset_id=DS,archive_id=DS,
+       physical_root_slug=DS,v2_alias_eligible=1,origin="v2_dataset_registry",reserved_at_ms=now)
+insert("policy_and_topology_revisions",record_kind="effective_dataset_policy",record_key=f"effective:{DS}:{policy_digest}",
+       content_digest_hex=policy_digest,schema_id="carrack-effective-dataset-policy/v1",payload_json=compact(policy),
+       created_by="local-fixture",audit_reason="Synthetic fixed canary policy",created_at_ms=now)
+insert("dataset_policy_approvals",approval_ref="approved",dataset_id=DS,expected_predecessor_seq=0,
+       proposed_policy_content_digest_hex=policy_digest,approved_destinations_digest_hex=dest,approved_by="cardea:human",
+       audit_reason="Synthetic fixed canary policy",approved_at_ms=now,expires_at_ms=now+DAY)
+def activate_scope(dataset_id,digest):
+    insert("dataset_policy_activations",dataset_id=dataset_id,activation_seq=1,predecessor_seq=0,archive_id=dataset_id,physical_root_slug=dataset_id,
+       policy_content_digest_hex=digest,hard_policy_digest_hex=hard,allowed_envelope_digest_hex=allowed,
+       approved_destinations_digest_hex=dest,change_class="initial_activation",approval_ref="approved",
+       audit_reason="Synthetic fixed canary policy",activated_by="local-test",activated_at_ms=now)
+reject(lambda:activate_scope("other-v1",policy_digest),"V4 policy activation is restricted")
+insert("dataset_policy_activations",dataset_id=DS,activation_seq=1,predecessor_seq=0,archive_id=DS,physical_root_slug=DS,
+       policy_content_digest_hex=policy_digest,hard_policy_digest_hex=hard,allowed_envelope_digest_hex=allowed,
+       approved_destinations_digest_hex=dest,change_class="initial_activation",approval_ref="approved",
+       audit_reason="Synthetic fixed canary policy",activated_by="local-test",activated_at_ms=now)
+def reserve_generation():
+    insert("archive_generations_v2",dataset_id=DS,generation_seq=1,generation_id="gen1",predecessor_generation_seq=0,generation_kind="standard",
+           archive_id=DS,physical_root_slug=DS,activation_seq=1,catalog_ids_json=compact(["cat-"+DS]),state="reserved",
+           reserved_checkpoint_sha256=h("checkpoint"),namespace_root_sha256=h("namespace"),logical_membership_root_sha256=h("membership"),
+           key_ids_json=ids,key_id_set_digest_hex=keyset,reserved_at_ms=now)
+# The failed ordering must not strand an immutable generation (or any
+# budget/escrow side effects). Enabling afterwards remains possible.
+reject(reserve_generation,"V2 generation admission is closed")
+assert db.execute("SELECT COUNT(*) FROM archive_generations_v2").fetchone()[0]==0
+assert db.execute("SELECT COUNT(*) FROM v2_generation_escrow_bindings").fetchone()[0]==0
+if OUT:
+    db.commit()
+    with sqlite3.connect(OUT/"enrollment.sqlite") as destination:
+        db.backup(destination)
+    (OUT/"reservation.json").write_text(compact({
+        "dataset_id":DS,"generation_id":"gen1","expected_activation_seq":1,
+        "expected_policy_digest_hex":policy_digest,"reserved_checkpoint_sha256":h("checkpoint"),
+        "namespace_root_sha256":h("namespace"),"logical_membership_root_sha256":h("membership"),
+        "key_backup_receipt_id":"escrow-fixture","audit_reason":"Local isolated capability reservation regression"
+    }))
+reject(lambda:insert("v2_canary_grant_capability",dataset_id="v1-other",enabled_at_ms=now,actor="fixture",audit_reason="Bad scope"))
+insert("v2_canary_grant_capability",dataset_id=DS,enabled_at_ms=now,actor="fixture",audit_reason="Isolated capability only")
+reserve_generation()
+assert db.execute("SELECT COUNT(*) FROM archive_generations_v2").fetchone()[0]==1
+if not CAPABILITY:
+    print("Phase 1 generation admission refuses missing capability without durable birth; enable then reserve succeeds")
+    sys.exit(0)
+reject(lambda:insert("v2_generation_escrow_bindings",dataset_id=DS,generation_seq=1,audit_id="ka1",
+    export_sha256_hex=h("wrong-export"),key_backup_receipt_id="escrow-fixture"),"exact accepted audit")
+insert("v2_generation_escrow_bindings",dataset_id=DS,generation_seq=1,audit_id="ka1",
+    export_sha256_hex=h("export"),key_backup_receipt_id="escrow-fixture")
+# Two objects, with a multi-wave stage fixture (11 full 32MiB parts and a tail).
+def encoded(plain):
+    return plain+64+((plain+1048559)//1048560)*16
+sizes={"D0":11*(32<<20)+987,"R0":16384}
+def cipher_digest(ordinal):
+    return hashlib.sha256(b"x"*encoded(sizes[ordinal])).hexdigest() if ordinal=="R0" else h("cipher-"+ordinal)
+
+def r2_etag(attempt_id):
+    return hashlib.md5(b"x"*encoded(sizes["R0"]),usedforsecurity=False).hexdigest() if attempt_id=="seal-R0" else h("etag-"+attempt_id)[:32]
+
+def dump_fixture(name):
+    if OUT:
+        db.commit()
+        with sqlite3.connect(OUT/(name+".sqlite")) as destination:
+            db.backup(destination)
+        head=db.execute("SELECT fence_seq,chain_hash FROM v2_temp_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone() or (0,"0"*64)
+        (OUT/(name+"-fence.json")).write_text(compact({"state":"armed","epoch":1,"fence_seq":head[0],"chain_hash":head[1]}))
+dump_fixture("reserved")
+for ordinal,plain in sizes.items():
+    role="data" if ordinal=="D0" else "recovery"
+    insert("v2_generation_object_plan",dataset_id=DS,generation_seq=1,ordinal=ordinal,role=role,
+        plaintext_sha256_hex=h("plain-"+ordinal),plaintext_bytes=plain,ciphertext_bytes=encoded(plain),wire_version=4,
+        frozen_manifest_sha256_hex=h("manifest-"+ordinal),member_range_json=WIRE.get("member_range_json","{}") if role=="data" else None,
+        member_range_digest_hex=h("range") if role=="data" else None,frame_manifest_digest_hex=h("frames-"+ordinal),
+        plan_binding_digest_hex=h("plan-"+ordinal),plan_entry_json=WIRE.get("entries",{}).get(ordinal,"{}"))
+def freeze_fixture():
+    insert("v2_generation_signing_keys",dataset_id=DS,generation_seq=1,ed25519_verify_public_key_b64=WIRE.get("public_key_b64","synthetic-public-key"),
+           signer_key_id=SIGNER,signed_checkpoint_b64=WIRE.get("signed_checkpoint_b64","synthetic-checkpoint"),reserved_checkpoint_sha256=h("checkpoint"),
+           physical_plan_root=h("physical-plan"),frozen_plan_digest_hex=h("full-plan"),occupancy_ceiling_bytes=8<<30,frozen_at_ms=now)
+db.execute("SAVEPOINT oversized")
+for ordinal in ["D1","D2"]:
+    plain=(1<<30)-65536
+    insert("v2_generation_object_plan",dataset_id=DS,generation_seq=1,ordinal=ordinal,role="data",
+        plaintext_sha256_hex=h("plain-"+ordinal),plaintext_bytes=plain,ciphertext_bytes=encoded(plain),wire_version=4,
+        frozen_manifest_sha256_hex=h("manifest-"+ordinal),member_range_json="{}",member_range_digest_hex=h("range-"+ordinal),
+        frame_manifest_digest_hex=h("frames-"+ordinal),plan_binding_digest_hex=h("plan-"+ordinal),plan_entry_json="{}")
+reject(freeze_fixture,"complete plan")
+db.execute("ROLLBACK TO oversized")
+db.execute("RELEASE oversized")
+db.execute("SAVEPOINT object_count")
+for n in range(1,24):
+    ordinal="D"+str(n)
+    insert("v2_generation_object_plan",dataset_id=DS,generation_seq=1,ordinal=ordinal,role="data",
+        plaintext_sha256_hex=h("count-"+ordinal),plaintext_bytes=1024,ciphertext_bytes=encoded(1024),wire_version=4,
+        frozen_manifest_sha256_hex=h("manifest-"+ordinal),member_range_json="{}",member_range_digest_hex=h("range-"+ordinal),
+        frame_manifest_digest_hex=h("frames-"+ordinal),plan_binding_digest_hex=h("plan-"+ordinal),plan_entry_json="{}")
+reject(freeze_fixture,"complete plan")
+db.execute("ROLLBACK TO object_count")
+db.execute("RELEASE object_count")
+freeze_fixture()
+reject(lambda:db.execute("UPDATE v2_generation_object_plan SET plaintext_bytes=1 WHERE ordinal='D0'"),"immutable")
+binding=compact({"dataset_id":DS,"generation_seq":1,"ordinals":list(sizes),"plan_bindings":[{"ordinal":o,"plan_binding_digest_hex":h("plan-"+o)} for o in sizes]})
+task_digest=h(binding)
+insert("tasks",task_id="task_0123456789abcdef0123456789abcdef01234567",task_kind="v2.stage",task_schema=1,source="src-"+DS,dataset=DS,source_region="hawk",
+       observation_id="gen1",member_set_root_hex=task_digest,member_count=2,source_bytes=sum(sizes.values()),
+       destination_bytes_limit=sum(sizes.values()),network_bytes_limit=2*sum(sizes.values()),runtime_limit_ms=2*DAY,
+       not_before_ms=now,deadline_ms=now+2*DAY,state="pending",selected_executor_id="hawk",selected_executor_generation=1,
+       placement_plan_digest_hex=task_digest,frozen_plan_digest_hex=task_digest,idempotency_key="stage-task-unique",created_by="local-test",
+       audit_reason="Exact V2 staging lease fixture",created_at_ms=now,updated_at_ms=now)
+insert("placement_plans",placement_plan_id="stage-placement",task_id="task_0123456789abcdef0123456789abcdef01234567",planner_revision="v2-phase1",input_digest_hex=task_digest,
+       selected_executor_id="hawk",selected_executor_generation=1,allowance_requirement="none",decision="selected",
+       explanation_json="{}",created_at_ms=now,expires_at_ms=now+2*DAY)
+reject(lambda:db.execute("UPDATE tasks SET state='leased',lease_expires_at_ms=?,lease_token_hash_hex=?,attempt_count=1 WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(now+120000,h("token"))),"immutable staging")
+insert("v2_stage_task_specs",task_id="task_0123456789abcdef0123456789abcdef01234567",dataset_id=DS,generation_seq=1,executor_id="hawk",executor_generation=1,
+       deadline_ms=now+2*DAY,spec_kind="v2.stage",spec_schema=1,spec_json=binding,spec_sha256_hex=task_digest,created_at_ms=now)
+db.execute("UPDATE tasks SET state='leased',lease_expires_at_ms=?,lease_token_hash_hex=?,attempt_count=1 WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(now+120000,h("token")))
+insert("task_attempts",task_id="task_0123456789abcdef0123456789abcdef01234567",attempt=1,executor_id="hawk",executor_generation=1,lease_token_hash_hex=h("token"),leased_at_ms=now,lease_expires_at_ms=now+120000)
+if OUT and WIRE:
+    db.commit()
+    # A real signed result route needs a live lease on the real Workerd
+    # clock. Clone only disposable state and do not disturb the other cases.
+    with sqlite3.connect(OUT/"stage-regression.sqlite") as destination:
+        db.backup(destination)
+        result_token="aa"*32
+        live_expiry=int(time.time()*1000)+1_800_000
+        destination.execute("UPDATE tasks SET lease_expires_at_ms=?,lease_token_hash_hex=? WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(live_expiry,h(result_token)))
+        destination.execute("UPDATE task_attempts SET lease_expires_at_ms=?,lease_token_hash_hex=? WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(live_expiry,h(result_token)))
+    (OUT/"regression-result.json").write_text(compact({"attempt":1,"lease_token":result_token,"frozen_plan_digest_hex":task_digest,
+        "outcome":"failed","receipt_digest_hex":None,"report_schema":"carrack-v2-stage-result/v1","report":{"receipts":[],"v1_regression":True}}))
+# The accepted failed result, associated observation and alert are one
+# SQLite transaction even without an operator hold request.
+db.execute("SAVEPOINT stage_regression")
+regression={"receipts":[],"v1_regression":True}
+def report_regression(outcome="failed",schema="carrack-v2-stage-result/v1"):
+    insert("task_attempt_results",task_id="task_0123456789abcdef0123456789abcdef01234567",attempt=1,executor_id="hawk",executor_generation=1,
+           outcome=outcome,receipt_digest_hex=None if outcome=="failed" else h(compact(regression)),
+           report_schema=schema,report_json=compact(regression),report_sha256_hex=h("regression"),reported_at_ms=CLOCK[0])
+reject(lambda:report_regression("succeeded"),"exact frozen uploaded")
+reject(lambda:report_regression(schema="carrack-catalog-version/v1"),"exact frozen uploaded")
+reject(report_regression,"accepted lease-bound")
+assert db.execute("SELECT COUNT(*) FROM v2_admission_holds WHERE kind='v1_regression'").fetchone()[0]==0
+db.execute("UPDATE task_attempts SET finished_at_ms=?,outcome='failed' WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(CLOCK[0],))
+report_regression()
+assert db.execute("SELECT kind,scope,dataset_id,cleared_at_ms FROM v2_admission_holds").fetchone()==("v1_regression","dataset",DS,None)
+assert db.execute("SELECT observation_id,actor FROM v2_admission_hold_observations").fetchone()==("stage-regression:task_0123456789abcdef0123456789abcdef01234567:1","hawk")
+assert db.execute("SELECT alert_kind,severity FROM control_alerts WHERE alert_kind='cf_data_plane.v1_regression'").fetchone()==("cf_data_plane.v1_regression","critical")
+assert db.execute("SELECT COUNT(*) FROM v2_phase1_admission_open").fetchone()[0]==0
+assert db.execute("SELECT COUNT(*) FROM audit_events WHERE action='v2_stage_v1_regression' AND resource_id='task_0123456789abcdef0123456789abcdef01234567'").fetchone()[0]==1
+db.execute("ROLLBACK TO stage_regression")
+db.execute("RELEASE stage_regression")
+# Accounting for dedicated actuals preserves missing and shared meters.
+insert("v2_spend_ledger",entry_id="gen-est",dataset_id=DS,generation_seq=1,operation_id="gen-est",utc_day="2027-01-15",
+       entry_kind="generation_estimate",meters_json="{}",tariff_id="fixture",cost_nano_usd=100000,observed_at_ms=now)
+insert("v2_spend_ledger",entry_id="op-est",dataset_id=DS,generation_seq=1,operation_id="op-est",utc_day="2027-01-15",
+       entry_kind="operation_estimate",meters_json=compact({"worker_cpu_ms":200,"r2_class_a_ops":10}),shared_meters_json=compact({"worker_cpu_ms":100}),
+       tariff_id="fixture",cost_nano_usd=49000,observed_at_ms=now)
+insert("v2_spend_ledger",entry_id="actual",dataset_id=DS,operation_id="actual",utc_day="2027-01-15",entry_kind="daily_actual",
+       meters_json=compact({"worker_cpu_ms":1}),tariff_id="fixture",cost_nano_usd=20,observed_at_ms=now,
+       sample_sha256_hex=h("sample"),baseline_sha256_hex=h("baseline"))
+assert json.loads(db.execute("SELECT actual_meters FROM v2_spend_daily").fetchone()[0])["worker_cpu_ms"]==101
+assert json.loads(db.execute("SELECT actual_meters FROM v2_spend_daily").fetchone()[0])["r2_class_a_ops"]==10
+assert db.execute("SELECT amount FROM v2_spend_outstanding").fetchone()[0]==51000
+
+def hold(hold_id,kind="budget"):
+    insert("v2_admission_holds",hold_id=hold_id,kind=kind,scope="dataset",dataset_id=DS,reason="Test held admission",
+           opened_at_ms=CLOCK[0],opened_by="local-test")
+
+def clear(hold_id):
+    db.execute("UPDATE v2_admission_holds SET cleared_at_ms=?,cleared_by='local-test',clear_reason='Synthetic hold resolved' WHERE hold_id=?",
+               (CLOCK[0],hold_id))
+
+def attempt(ordinal,kind,suffix=""):
+    attempt_id=kind+"-"+ordinal+suffix
+    if kind=="stage":
+        key=f"v2/datasets/{DS}/ingest/hawk/1/attempts/{attempt_id}/pack.carrpk"
+        operation,bucket,scope="client_staging_upload",STAGING,"staging"
+    elif kind=="seal":
+        key=f"v2/datasets/{DS}/packs/attempts/{attempt_id}/u.carrenc1"
+        operation,bucket,scope="crypto_seal_encrypt",CIPHER,"ciphertext"
+    else:
+        key=f"carrack-v2-canary-{attempt_id}.carrenc1"
+        operation,bucket,scope="sink_copy_verify",SINK,SINK
+    insert("v2_write_attempts",attempt_id=attempt_id,attempt_kind=operation,dataset_id=DS,
+           task_id="task_0123456789abcdef0123456789abcdef01234567" if kind=="stage" else None,generation_seq=1,winner_scope_id=scope,
+           logical_object_id=ordinal,repair_seq=0,plan_binding_digest_hex=h("plan-"+ordinal),bucket=bucket,physical_key=key,
+           incarnation_id="inc-"+attempt_id,state="live_uploading",created_at_ms=CLOCK[0],upload_deadline_ms=CLOCK[0]+1800000,
+           publication_deadline_ms=CLOCK[0]+2700000,late_write_window_ends_at_ms=CLOCK[0]+3000000,grant_ledger_epoch=1)
+    return attempt_id
+
+hold("budget-hold")
+reject(lambda:attempt("D0","stage"),"admission")
+clear("budget-hold")
+stage=attempt("D0","stage")
+# A registered multipart session binds exact 12-part geometry; replacement is forbidden.
+# Staging presign accounting is separate from publication or occupancy release.
+insert("v2_spend_ledger",entry_id="mpu-create",dataset_id=DS,generation_seq=1,operation_id="stage-multipart:"+stage,
+       utc_day="2027-01-15",entry_kind="operation_estimate",meters_json="{}",tariff_id="fixture",cost_nano_usd=4500,observed_at_ms=now)
+session={"attempt_id":stage,"bucket":STAGING,"physical_key":db.execute("SELECT physical_key FROM v2_write_attempts WHERE attempt_id=?",(stage,)).fetchone()[0],
+         "incarnation_id":"inc-"+stage,"upload_id":"mpu-fixture","part_size_bytes":32<<20,"part_count":12,
+         "expected_plaintext_bytes":sizes["D0"],"expected_plaintext_sha256_hex":h("plain-D0"),"registered_at_ms":now}
+reject(lambda:insert("v2_staging_upload_sessions",**{**session,"part_count":8}))
+insert("v2_staging_upload_sessions",**session)
+reject(lambda:db.execute("UPDATE v2_staging_upload_sessions SET upload_id='alternate'"),"immutable")
+reject(lambda:db.execute("UPDATE v2_occupancy SET released_at_ms=?,absence_evidence_sha256_hex=?",(now,h("lost-complete"))),"confirmed absence")
+
+def admit_wave(operation, executor="hawk", executor_generation=1):
+    # The signed HTTP handler verifies the 1..8/9..12 geometry separately;
+    # this exercises the exact live lease check in its atomic ledger batch.
+    count=db.execute("SELECT COUNT(*) FROM v2_spend_ledger").fetchone()[0]
+    insert("v2_spend_ledger",entry_id=operation,dataset_id=DS,generation_seq=1,operation_id=operation,
+           utc_day="2027-01-15",entry_kind="operation_estimate",meters_json="{}",tariff_id="fixture",
+           cost_nano_usd=36000,observed_at_ms=CLOCK[0],admission_ledger_count=count,projected_exposure_nano_usd=1000000)
+    insert("v2_staging_presign_checks",operation_id=operation,attempt_id=stage,executor_id=executor,
+           executor_generation=executor_generation)
+admit_wave("wave-1-8")
+reject(lambda:admit_wave("foreign-executor","other"),"exact live canary lease")
+reject(lambda:admit_wave("stale-generation",executor_generation=2),"exact live canary lease")
+CLOCK[0]+=60_000
+# Renew the identical live task and attempt lease; the second wave is issued
+# after the original lease would have expired, with the frozen spec intact.
+renew_until=CLOCK[0]+300_000
+db.execute("UPDATE tasks SET lease_expires_at_ms=?,updated_at_ms=? WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(renew_until,CLOCK[0]))
+db.execute("UPDATE task_attempts SET lease_expires_at_ms=? WHERE task_id='task_0123456789abcdef0123456789abcdef01234567' AND attempt=1",(renew_until,))
+CLOCK[0]+=61_000
+admit_wave("wave-9-12")
+hold("presign-budget-hold")
+reject(lambda:admit_wave("held-wave"),"budget or health admission")
+clear("presign-budget-hold")
+
+
+# Publication is the existing winner transaction plus additive V2 evidence.
+def publish(attempt_id,ordinal,kind,source=None):
+    now=CLOCK[0]
+    plain=sizes[ordinal]
+    digest=h("plain-"+ordinal) if kind=="stage" else cipher_digest(ordinal)
+    n=plain if kind=="stage" else encoded(plain)
+    if kind!="stage":
+        gd=h("grant-"+attempt_id); op="crypto_seal_encrypt" if kind=="seal" else "sink_copy_verify"
+        def insert_grant():
+            insert("v2_attempt_grants",attempt_id=attempt_id,grant_operation=op,grant_schema_version=2,attempt_grant_digest_hex=gd,
+                   credential_grant_id=GRANT if kind=="sink" else None,credential_grant_revision=1 if kind=="sink" else None,
+                   issued_at_ms=now,grant_expires_at_ms=now+600000,expires_at_ms=now+30*DAY)
+        insert_grant()
+        insert("v2_canary_grant_sources",attempt_id=attempt_id,source_attempt_id=source,
+               attempt_grant_digest_hex=gd,expected_plaintext_sha256_hex=h("plain-"+ordinal) if kind=="seal" else None,
+               expected_frame_manifest_digest_hex=h("frames-"+ordinal) if kind=="seal" else None,
+               expected_pack_wire_version=4 if kind=="seal" else None,source_etag=r2_etag(source),issued_at_ms=now)
+    else:
+        gd=None
+    if db.execute("SELECT state FROM v2_write_attempts WHERE attempt_id=?",(attempt_id,)).fetchone()[0]=="live_uploading":
+        db.execute("UPDATE v2_write_attempts SET state='live_uploaded',uploaded_at_ms=? WHERE attempt_id=?",(now,attempt_id))
+    bucket,key,inc,scope=db.execute("SELECT bucket,physical_key,incarnation_id,winner_scope_id FROM v2_write_attempts WHERE attempt_id=?",(attempt_id,)).fetchone()
+    insert("v2_publication_winners",dataset_id=DS,generation_seq=1,winner_scope_id=scope,logical_object_id=ordinal,repair_seq=0,
+           winning_attempt_id=attempt_id,bucket=bucket,physical_key=key,incarnation_id=inc,
+           cipher_sha256_hex=digest,encoded_bytes=n,published_at_ms=now,
+           remote_drive_id="my_drive" if kind=="sink" else None,remote_file_id="file-"+ordinal if kind=="sink" else None,
+           remote_revision_id="rev-"+ordinal if kind=="sink" else None,remote_content_hash=digest if kind=="sink" else None,
+           verified_attempt_grant_digest_hex=gd,verified_receipt_completed_at_ms=now if gd else None,
+           verified_credential_grant_revision=1 if kind=="sink" else None)
+    db.execute("UPDATE v2_write_attempts SET state='published',published_at_ms=? WHERE attempt_id=?",(now,attempt_id))
+    if kind!="sink":
+        insert("v2_published_r2_identities",attempt_id=attempt_id,bucket=bucket,physical_key=key,incarnation_id=inc,r2_etag=r2_etag(attempt_id),
+               encoded_bytes=n,sha256_hex=digest)
+    if kind=="seal":
+        insert("v2_seal_publication_evidence",attempt_id=attempt_id,dataset_id=DS,generation_seq=1,ordinal=ordinal,staging_attempt_id=source,
+               key_id=key_id,frame_manifest_digest_hex=h("frames-"+ordinal),plaintext_sha256_hex=h("plain-"+ordinal),plaintext_bytes=plain,
+               wire_version=4,cipher_sha256_hex=digest,encoded_bytes=n,seal_receipt_sha256_hex=h("seal-receipt-"+ordinal),sealed_at_ms=now)
+    elif kind=="sink":
+        insert("v2_sink_publication_evidence",attempt_id=attempt_id,dataset_id=DS,generation_seq=1,ordinal=ordinal,seal_attempt_id=source,
+               sink_id=SINK,account_id=ACCOUNT,endpoint_generation=ENDPOINT,grant_revision=1,provider_file_id="file-"+ordinal,
+               head_revision_id="rev-"+ordinal,remote_parent_id="root-canary",remote_object_name=key,encoded_bytes=n,cipher_sha256_hex=digest,
+               verification_mode="lookup_envelope",verified_at_ms=now,sink_receipt_sha256_hex=h("sink-receipt-"+ordinal),verifier_pubkey_hex=issuer)
+
+# A separate dead orphan tests the same complete matcher. It has no task
+# or artifact identities and no winner or write grant.
+if not OUT:
+    db.execute("SAVEPOINT result_before_winners")
+    second=attempt("R0","stage")
+    for aid in (stage,second):
+        db.execute("UPDATE v2_write_attempts SET state='live_uploaded',uploaded_at_ms=? WHERE attempt_id=?",(now,aid))
+    receipts_before=[{"ordinal":o,"attempt_id":"stage-"+o,"bucket":STAGING,
+        "key":db.execute("SELECT physical_key FROM v2_write_attempts WHERE attempt_id=?",("stage-"+o,)).fetchone()[0],
+        "etag":r2_etag("stage-"+o),"pack_bytes":sizes[o],"pack_sha256":h("plain-"+o),
+        "frame_manifest_digest_hex":h("frames-"+o),"r2_class_a_ops_attempted":1} for o in sizes]
+    prior={"receipts":receipts_before,"v1_regression":False}
+    insert("task_attempt_results",task_id="task_0123456789abcdef0123456789abcdef01234567",attempt=1,executor_id="hawk",executor_generation=1,
+        outcome="succeeded",receipt_digest_hex=h(compact(prior)),report_schema="carrack-v2-stage-result/v1",report_json=compact(prior),
+        report_sha256_hex=h("report-before"),reported_at_ms=CLOCK[0])
+    db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(CLOCK[0],))
+    db.execute("UPDATE tasks SET state='output_uploaded',lease_token_hash_hex=NULL,lease_expires_at_ms=NULL WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'")
+    assert db.execute("SELECT state FROM tasks WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'").fetchone()[0]=="output_uploaded"
+    publish(stage,"D0","stage")
+    assert db.execute("SELECT state FROM tasks WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'").fetchone()[0]=="output_uploaded"
+    publish(second,"R0","stage")
+    assert db.execute("SELECT state FROM tasks WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'").fetchone()[0]=="committed"
+    db.execute("ROLLBACK TO result_before_winners")
+    db.execute("RELEASE result_before_winners")
+orphan=attempt("D0","seal","-orphan") if not OUT or ORPHAN_FIXTURE else None
+for ordinal in sizes:
+    st=stage if ordinal=="D0" else attempt(ordinal,"stage")
+    publish(st,ordinal,"stage")
+    seal=attempt(ordinal,"seal")
+    publish(seal,ordinal,"seal",st)
+    copy=attempt(ordinal,"sink")
+    publish(copy,ordinal,"sink",seal)
+
+if not OUT:
+    ref_now=CLOCK[0]
+    insert("storage_pools",storage_pool_id="ref-pool",name="Synthetic ref pool",provider="cloudflare-r2",
+           bucket_name="local-ref-pool",location_hint="apac",failure_domain="fixture",status="active",
+           write_priority=0,created_at_ms=ref_now,updated_at_ms=ref_now)
+    for key,inc in ((session["physical_key"],session["incarnation_id"]),("v2/datasets/"+DS+"/packs/aux.carrpk","aux-ref")):
+        insert("staging_copies",physical_key=key,incarnation_id=inc,dataset_id=DS,storage_pool_id="ref-pool",
+            generation_seq=1,bound_activation_seq=1,encoded_bytes=1024,cipher_sha256=h("ref"),state="active",
+            deletion_protection=0,warm_cache_expires_at_ms=ref_now,created_at_ms=ref_now,updated_at_ms=ref_now)
+    insert("v2_copy_active_references",ref_id="expired-ref",copy_table="staging_copies",physical_key=session["physical_key"],
+           incarnation_id=session["incarnation_id"],ref_kind="task_lease",task_id="task_0123456789abcdef0123456789abcdef01234567",holder_executor_id="hawk",
+           lease_expires_at_ms=ref_now+1000,created_at_ms=ref_now)
+    insert("artifacts",artifact_id="ref-artifact",source="src-"+DS,logical_path="fixture",acquisition_kind="fixture",
+           body_bytes=1024,sha256_hex=h("artifact"),created_at_ms=ref_now)
+    insert("artifact_copies",artifact_copy_id="ref-artifact-copy",artifact_id="ref-artifact",storage_pool_id="ref-pool",
+           object_key=session["physical_key"],source_region="hawk",collector_id="hawk",stored_bytes=1024,
+           stored_sha256_hex=h("artifact"),verification_state="retired",created_at_ms=ref_now,retired_at_ms=ref_now)
+    insert("artifact_copy_leases",artifact_copy_id="ref-artifact-copy",task_id="task_0123456789abcdef0123456789abcdef01234567",lease_kind="restore",
+           lease_expires_at_ms=ref_now+1000)
+
+# Accept a closed, canonical bare-ETag stage report after the exact independent
+# winners; wrong schemas and a different incarnation cannot finalize the task.
+receipts=[{"ordinal":o,"attempt_id":"stage-"+o,"bucket":STAGING,
+           "key":db.execute("SELECT physical_key FROM v2_write_attempts WHERE attempt_id=?",("stage-"+o,)).fetchone()[0],
+           "etag":r2_etag("stage-"+o),"pack_bytes":sizes[o],"pack_sha256":h("plain-"+o),
+           "frame_manifest_digest_hex":h("frames-"+o),"r2_class_a_ops_attempted":1} for o in sizes]
+report={"receipts":receipts,"v1_regression":False}
+def result(report, schema="carrack-v2-stage-result/v1"):
+    insert("task_attempt_results",task_id="task_0123456789abcdef0123456789abcdef01234567",attempt=1,executor_id="hawk",executor_generation=1,
+           outcome="succeeded",receipt_digest_hex=h(compact(report)),report_schema=schema,report_json=compact(report),
+           report_sha256_hex=h("task-report"),reported_at_ms=CLOCK[0])
+reject(lambda:result(report,"carrack-catalog-version/v1"),"exact frozen uploaded")
+reject(lambda:result({**report,"receipts":[{**receipts[0],"etag":"0"*32},receipts[1]]}),"exact frozen uploaded")
+result(report)
+db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'",(CLOCK[0],))
+db.execute("UPDATE tasks SET state='output_uploaded',lease_token_hash_hex=NULL,lease_expires_at_ms=NULL WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'")
+assert db.execute("SELECT state FROM tasks WHERE task_id='task_0123456789abcdef0123456789abcdef01234567'").fetchone()[0]=="committed"
+
+if OUT:
+    (OUT/"commit-context.json").write_text(compact({
+        "sizes":sizes,"key_id":key_id,"keyset":keyset,"verified_at_ms":CLOCK[0],
+        "cipher_digests":{o:cipher_digest(o) for o in sizes},
+    }))
+# Delayed commit: existing 0116 proof gate must accept the live D1 verification
+# timestamp even though all original sink receipts are more than one hour old.
+CLOCK[0]+=3_700_000
+if orphan:
+    db.execute("UPDATE v2_write_attempts SET state='dead',dead_at_ms=?,dead_reason='upload_deadline_expired' WHERE attempt_id=?",(CLOCK[0],orphan))
+dump_fixture("precommit")
+def proof(verified_at):
+    insert("replica_proofs_v2",proof_id="proof",dataset_id=DS,generation_seq=1,sink_id=SINK,account_id=ACCOUNT,
+           physical_root_slug=DS,endpoint_generation=ENDPOINT,codec="carrenc1",reserved_checkpoint_sha256=h("checkpoint"),
+           namespace_root_sha256=h("namespace"),logical_membership_root_sha256=h("membership"),replica_root_sha256=h("replica"),
+           key_id=key_id,key_ids_json=ids,key_id_set_digest_hex=keyset,encoded_bytes=encoded(sizes["R0"]),
+           cipher_sha256=cipher_digest("R0"),provider_file_id="file-R0",provider_version="rev-R0",verified_at_ms=verified_at)
+
+reject(lambda:proof(now),"failed generation root")
+proof(CLOCK[0])
+def attest(commit_time):
+    insert("v2_generation_commit_attestations",dataset_id=DS,generation_seq=1,replica_manifest_b64="manifest",
+           replica_root_sha256=h("replica"),commit_attestation_b64="attestation",commit_attestation_sha256=h("attest"),
+           commit_attestation_sig_b64="ab"*64,signer_key_id=SIGNER,counted_replica_set_digest=h("counted"),
+           proof_id="proof",committed_at_ms=commit_time)
+db.execute("SAVEPOINT changed_pin")
+db.execute("UPDATE v2_archive_sink_inventory SET status='quarantined' WHERE sink_id=?",(SINK,))
+reject(lambda:attest(CLOCK[0]),"complete verified plan")
+db.execute("ROLLBACK TO changed_pin")
+db.execute("RELEASE changed_pin")
+db.execute("SAVEPOINT keyring_failure")
+hold("audit-failed","keyring_audit")
+insert("v2_admission_hold_observations",observation_id="new-audit-failure",hold_id="audit-failed",observed_at_ms=CLOCK[0],actor="fixture",reason="Missing offline anchor")
+reject(lambda:attest(CLOCK[0]),"complete verified plan")
+db.execute("ROLLBACK TO keyring_failure")
+db.execute("RELEASE keyring_failure")
+hold("commit-budget-hold","budget")
+attest(CLOCK[0])
+reject(lambda:db.execute("UPDATE archive_generations_v2 SET state='committed',commit_attestation_sha256=?,commit_attestation_sig_b64=?,commit_attestation_signer_key_id=?,committed_at_ms=?",
+                         (h("attest"),"ab"*64,SIGNER,CLOCK[0]+60001)))
+db.execute("UPDATE archive_generations_v2 SET state='committed',commit_attestation_sha256=?,commit_attestation_sig_b64=?,commit_attestation_signer_key_id=?,committed_at_ms=?",
+           (h("attest"),"ab"*64,SIGNER,CLOCK[0]))
+clear("commit-budget-hold")
+for mode in ("local_dir_restore","api_clean_restore"):
+    consent="gdrive-restore-online-fixture-0001" if mode=="api_clean_restore" else None
+    receipt=dict(receipt_id=mode,receipt_kind=mode,archive_id=DS,key_id_set_digest_hex=keyset,key_ids_json=ids,
+           generation_seq=1,sink_id=SINK,endpoint_generation=ENDPOINT,grant_id=consent,
+           driver_revision="fixture",checkpoint_sha256=h("checkpoint"),namespace_root_sha256=h("namespace"),replica_root_sha256=h("replica"),
+           verified_by="local-fixture",audit_reason="Synthetic pinned restore receipt",verified_at_ms=CLOCK[0],expires_at_ms=CLOCK[0]+90*DAY)
+    reject(lambda:insert("recovery_verification_receipts",**receipt),"independent exact")
+    insert("v2_canary_drill_evidence",receipt_id=mode,dataset_id=DS,generation_seq=1,proof_id="proof",mode=mode,
+           run_id="run-"+mode,online_consent_id=consent,offline_evidence_sha256_hex=h(mode),authority_sha256_hex=h("authority"),
+           keyring_export_sha256_hex=h("export"),custody_failure_domain="falcon" if consent else "macbook-air",
+           evidence_json="{}",evidence_sha256_hex=h("evidence-"+mode),recorded_at_ms=CLOCK[0])
+    reject(lambda:insert("recovery_verification_receipts",**{**receipt,"expires_at_ms":CLOCK[0]+91*DAY}),"independent exact")
+    insert("recovery_verification_receipts",**receipt)
+    if mode=="local_dir_restore":
+        assert db.execute("SELECT COUNT(*) FROM v2_canary_qualifying_replica").fetchone()[0]==0
+def scrub(ordinal, mode, outcome="ok",revision=1):
+    # The local fixture uses synthetic signed-grant/receipt placeholders.
+    # Actual cryptographic signature verification is exercised in Workerd.
+    ts = CLOCK[0]
+    scrub_id = f"scrub-{mode}-{ordinal}-{ts}-{outcome}"
+    receipt = h(scrub_id)
+    body = {"scrub_id":scrub_id,"dataset_id":DS,"generation_seq":1,"ordinal":ordinal,
+            "sink_id":SINK,"account_id":ACCOUNT,"endpoint_generation":ENDPOINT,"grant_id":GRANT,
+            "grant_revision":revision,"mode":mode,"provider_file_id":"file-"+ordinal,"head_revision_id":"rev-"+ordinal,
+            "remote_parent_id":"root-canary","encoded_bytes":encoded(sizes[ordinal]),
+            "cipher_sha256_hex":cipher_digest(ordinal)}
+    insert("v2_scrub_executions",scrub_id=scrub_id,dataset_id=DS,generation_seq=1,ordinal=ordinal,sink_id=SINK,
+           endpoint_generation=ENDPOINT,grant_json=compact({"payload":body}),attempt_grant_digest_hex=h("grant-"+scrub_id),
+           verifier_pubkey_hex=issuer,mode=mode,issued_at_ms=ts-1000,expires_at_ms=ts+60000)
+    db.execute("UPDATE v2_scrub_executions SET result_json=?,result_receipt_sha256_hex=?,outcome=?,verified_at_ms=?,result_origin='signed_receipt',result_recorded_at_ms=? WHERE scrub_id=?",
+               (compact({"scrub_id":scrub_id,"outcome":outcome}),receipt,outcome,ts,ts,scrub_id))
+    due = ts + ((7 if mode=="lookup" else 30)*DAY if outcome=="ok" else 0)
+    db.execute(f"UPDATE v2_replica_scrub_schedule SET last_{mode}_at_ms=?,last_{mode}_outcome=?,last_{mode}_receipt_sha256_hex=?,next_{mode}_at_ms=? WHERE ordinal=?",
+               (ts,outcome,receipt,due,ordinal))
+
+for ordinal in sizes:
+    insert("v2_replica_scrub_schedule",dataset_id=DS,generation_seq=1,ordinal=ordinal,sink_id=SINK,endpoint_generation=ENDPOINT,
+           sink_attempt_id="sink-"+ordinal,provider_file_id="file-"+ordinal,head_revision_id="rev-"+ordinal,
+           next_lookup_at_ms=CLOCK[0]+7*DAY,next_full_at_ms=CLOCK[0]+30*DAY)
+    reject(lambda:db.execute("UPDATE v2_replica_scrub_schedule SET last_full_at_ms=?,last_full_outcome='ok',last_full_receipt_sha256_hex=? WHERE ordinal=?",
+                             (CLOCK[0],h("fabricated"),ordinal)),"exact accepted scrub result")
+    scrub(ordinal,"full")
+# Candidate binds the exact published R2 identity, never a V1 bucket.
+candidate={"attempt_id":stage,"dataset_id":DS,"generation_seq":1,"ordinal":"D0","class":"staging","bucket":STAGING,
+           "physical_key":session["physical_key"],"incarnation_id":session["incarnation_id"],"r2_etag":r2_etag(stage),
+           "encoded_bytes":sizes["D0"],"state":"candidate","created_at_ms":CLOCK[0]}
+reject(lambda:insert("v2_temp_copy_retirements",**{**candidate,"bucket":"carrack-staging-apac-tokyo"}))
+reject(lambda:insert("v2_temp_copy_retirements",**{**candidate,"r2_etag":"wrong"}))
+insert("v2_temp_copy_retirements",**candidate)
+def bind_decision(token_lifetime=3_600_000,revision=1,digest=None):
+    epoch=db.execute("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1").fetchone()
+    db.execute("UPDATE v2_temp_copy_retirements SET state='retire_committed',hold_epoch=?,policy_epoch=?,decision_digest_hex=?,retire_committed_at_ms=?,token_grant_revision=?,token_expires_at_ms=?,token_observed_at_ms=? WHERE attempt_id=?",
+               (*epoch,digest or h("decision"+str(CLOCK[0])),CLOCK[0],revision,CLOCK[0]+token_lifetime,CLOCK[0],stage))
+reject(bind_decision,"live exact eligibility")
+CLOCK[0]+=60_001
+if not OUT:
+    def base_eligible():
+        return db.execute("SELECT base_eligible FROM v2_temp_retirement_eligibility WHERE attempt_id=?",(stage,)).fetchone()[0]
+    assert base_eligible()==0
+    db.execute("UPDATE v2_copy_active_references SET released_at_ms=? WHERE ref_id='expired-ref'",(CLOCK[0],))
+    assert base_eligible()==0
+    db.execute("UPDATE artifact_copy_leases SET released_at_ms=? WHERE artifact_copy_id='ref-artifact-copy'",(CLOCK[0],))
+    assert base_eligible()==1
+    aux="v2/datasets/"+DS+"/packs/aux.carrpk"
+    insert("v2_extended_holds",v2_hold_id="extended-other-key",scope_kind="consumer_lease",
+           scope_id="staging_copies:"+aux+":aux-ref",dataset_id=DS,target_copy_table="staging_copies",
+           target_physical_key=aux,target_incarnation_id="aux-ref",reason="Broader dataset hold",
+           created_by="fixture",created_at_ms=CLOCK[0],expires_at_ms=CLOCK[0]+60000)
+    assert base_eligible()==0
+    db.execute("UPDATE v2_extended_holds SET released_at_ms=? WHERE v2_hold_id='extended-other-key'",(CLOCK[0],))
+    assert base_eligible()==1
+reject(lambda:bind_decision(2_999_999),"live exact eligibility")
+# The proof/escrow/restore guard is exercised here, never bypassed.
+assert db.execute("SELECT COUNT(*) FROM v2_live_qualifying_replicas WHERE dataset_id=?",(DS,)).fetchone()[0]==1
+# All generic V1-shaped hold scopes remain effective against a V2 key.
+for scope,scope_id in (("global","*"),("dataset",DS),("task","task_0123456789abcdef0123456789abcdef01234567"),("artifact","unresolved-artifact"),("artifact_copy","unresolved-copy")):
+    hold_id="scope-hold-"+scope
+    insert("retention_holds",retention_hold_id=hold_id,scope_kind=scope,scope_id=scope_id,reason="synthetic scoped hold",
+           created_by="local-test",created_at_ms=CLOCK[0])
+    reject(bind_decision,"live exact eligibility")
+    db.execute("UPDATE retention_holds SET released_at_ms=? WHERE retention_hold_id=?",(CLOCK[0],hold_id))
+# Sink-scoped extended hold is enforced independently of copy identity.
+insert("v2_extended_holds",v2_hold_id="extended-global",scope_kind="sink",scope_id=SINK,
+       reason="Conservative extended hold",created_by="fixture",created_at_ms=CLOCK[0])
+reject(bind_decision,"live exact eligibility")
+db.execute("UPDATE v2_extended_holds SET released_at_ms=? WHERE v2_hold_id='extended-global'",(CLOCK[0],))
+if orphan:
+    CLOCK[0]+=660_001
+    a=db.execute("SELECT bucket,physical_key,incarnation_id FROM v2_write_attempts WHERE attempt_id=?",(orphan,)).fetchone()
+    insert("v2_temp_copy_retirements",attempt_id=orphan,dataset_id=DS,generation_seq=1,ordinal="D0",**{"class":"dead_orphan"},
+           bucket=a[0],physical_key=a[1],incarnation_id=a[2],
+           r2_etag=hashlib.md5(b"retained dead orphan",usedforsecurity=False).hexdigest(),
+           encoded_bytes=len(b"retained dead orphan"),state="candidate",created_at_ms=CLOCK[0])
+    def orphan_eligibility():
+        return db.execute("SELECT base_eligible,dead_eligible FROM v2_temp_retirement_eligibility WHERE attempt_id=?",(orphan,)).fetchone()
+    assert orphan_eligibility()==(1,1)
+    for scope, scope_id in (("global","*"),("dataset",DS),("artifact","unbound"),("artifact_copy","unbound"),("task","unbound")):
+        insert("retention_holds",retention_hold_id="orphan-"+scope,scope_kind=scope,scope_id=scope_id,reason="Unknown orphan identity",
+               created_by="fixture",created_at_ms=CLOCK[0])
+        assert orphan_eligibility()==(0,1)
+        db.execute("UPDATE retention_holds SET released_at_ms=? WHERE retention_hold_id=?",(CLOCK[0],"orphan-"+scope))
+    # Start exactly one dead orphan. A K4 outage must not force deletion;
+    # neither a forged class nor a changed HEAD may unblock the interlock.
+    if not OUT:
+        db.execute("SAVEPOINT dead_orphan_started")
+    saved_clock=CLOCK[0]
+    epoch=db.execute("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1").fetchone()
+    orphan_decision=h("dead-orphan-start")
+    db.execute("""UPDATE v2_temp_copy_retirements SET state='retire_committed',hold_epoch=?,policy_epoch=?,
+           decision_digest_hex=?,retire_committed_at_ms=? WHERE attempt_id=?""",(*epoch,orphan_decision,CLOCK[0],orphan))
+    CLOCK[0]+=660001
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='orphan-test',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+    old_chain=hashlib.sha256(bytes(32)+bytes.fromhex(orphan_decision)).hexdigest()
+    insert("v2_temp_retirement_fence_log",fence_seq=1,attempt_id=orphan,decision_digest_hex=orphan_decision,
+           prev_chain="0"*64,chain_hash=old_chain,created_at_ms=CLOCK[0],executor_lease_id="orphan-test")
+    # Outage/reauthorization required after the start: no live delete authority.
+    db.execute("UPDATE credential_health SET auth_state='reauthorization_required',observer_seen_at_ms=?,updated_at_ms=?,last_observation_request_id=? WHERE grant_id=?",(CLOCK[0],CLOCK[0],h("orphan-outage"),GRANT))
+    assert orphan_eligibility()==(0,1)
+    if OUT:
+        db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=? WHERE singleton=1",(CLOCK[0]-180001,))
+        dump_fixture("started-orphan")
+        (OUT/"orphan.bin").write_bytes(b"retained dead orphan")
+        (OUT/"orphan-key").write_text(a[1])
+        print("Phase 1 started dead-orphan local Workerd fixture")
+        sys.exit(0)
+    def orphan_refresh():
+        insert("credential_refresh_interlocks",refresh_op_id="orphan-k4",grant_id=GRANT,sink_id=SINK,account_id=ACCOUNT,
+               endpoint_generation=ENDPOINT,base_grant_revision=1,phase="intent",created_at_ms=CLOCK[0],updated_at_ms=CLOCK[0])
+    reject(orphan_refresh,"all retirement decisions settled")
+    row=db.execute("SELECT r2_etag,encoded_bytes FROM v2_temp_copy_retirements WHERE attempt_id=?",(orphan,)).fetchone()
+    event={"schema":"carrack-v2-temp-retirement-abandon/v1","outcome":"retain","transition_id":"orphan-retain",
+           "attempt_id":orphan,"dataset_id":DS,"generation_seq":1,"class":"dead_orphan",
+           "bucket":a[0],"physical_key":a[1],"incarnation_id":a[2],"head":{"etag":row[0],"bytes":row[1]},
+           "started_decision_digest_hex":orphan_decision,"started_fence_seq":1,
+           "token_grant_revision":None,"token_expires_at_ms":None,"token_observed_at_ms":None,
+           "observed_at_ms":CLOCK[0],"audit_reason":"Local exact orphan retain while Google unavailable"}
+    def append_orphan(e):
+        doc=compact(e); digest=hashlib.sha256(doc.encode()).hexdigest()
+        chain=hashlib.sha256(bytes.fromhex(old_chain)+bytes.fromhex(digest)).hexdigest()
+        insert("v2_temp_retirement_fence_log",fence_seq=2,attempt_id=orphan,decision_digest_hex=digest,prev_chain=old_chain,
+               chain_hash=chain,created_at_ms=CLOCK[0],executor_lease_id="orphan-test",event_kind="abandon_started",
+               abandoned_start_seq=1,abandonment_json=doc)
+        return chain
+    reject(lambda:append_orphan({**event,"class":"ciphertext"}),"exact present started identity")
+    reject(lambda:append_orphan({**event,"head":{"etag":"changed","bytes":row[1]}}),"exact present started identity")
+    reject(lambda:append_orphan({**event,"token_grant_revision":1}),"exact present started identity")
+    insert("v2_temp_retirement_authority",singleton=1,epoch=1,nonce_sha256_hex=h("orphan-nonce"),updated_at_ms=CLOCK[0],audit_reason="Local disarm")
+    chain=append_orphan(event)
+    prior={"state":"disarmed","epoch":1,"fence_seq":1,"chain_hash":old_chain}
+    target={**prior,"fence_seq":2,"chain_hash":chain}
+    insert("v2_temp_fence_transitions",transition_id="orphan-retain",request_sha256_hex=h("orphan-retain"),
+           kind="abandon_started",from_epoch=1,to_epoch=1,to_nonce_sha256_hex=h("orphan-nonce"),
+           prior_fence_json=compact(prior),prior_etag="exact-prior",target_fence_json=compact(target),target_fence_seq=2,target_chain_hash=chain,
+           created_at_ms=CLOCK[0],audit_reason=event["audit_reason"],created_lease_id="orphan-test")
+    reject(orphan_refresh,"all retirement decisions settled")
+    db.execute("UPDATE v2_temp_fence_transitions SET completed_at_ms=?,completed_etag='ack',completed_lease_id='orphan-test' WHERE transition_id='orphan-retain'",(CLOCK[0],))
+    assert db.execute("SELECT state FROM v2_temp_copy_retirements WHERE attempt_id=?",(orphan,)).fetchone()==("candidate",)
+    assert db.execute("SELECT released_at_ms FROM v2_occupancy WHERE attempt_id=?",(orphan,)).fetchone()==(None,)
+    assert db.execute("SELECT COUNT(*) FROM v2_temp_retirement_fence_log").fetchone()==(2,)
+    reject(lambda:insert("v2_attempt_pins",pin_id="orphan-late",attempt_id=orphan,pin_kind="copy_lease",holder_id="fixture",created_at_ms=CLOCK[0]),"fences new pins")
+    orphan_refresh()
+    for phase in ("interlock_armed","dispatched"):
+        db.execute("UPDATE credential_refresh_interlocks SET phase=?,updated_at_ms=? WHERE refresh_op_id='orphan-k4'",(phase,CLOCK[0]))
+    reject(lambda:db.execute("UPDATE credential_refresh_interlocks SET phase='fenced_aborted',cleared_at_ms=?,updated_at_ms=? WHERE refresh_op_id='orphan-k4'",(CLOCK[0],CLOCK[0])),
+           "dispatched canary refresh requires exact audited recovery")
+    # Refresh alone does not delete or release the retained object.
+    assert orphan_eligibility()==(0,1)
+    db.execute("ROLLBACK TO dead_orphan_started")
+    db.execute("RELEASE dead_orphan_started")
+    CLOCK[0]=saved_clock
+insert("v2_attempt_pins",pin_id="reader-pin",attempt_id=stage,pin_kind="copy_lease",holder_id="local-reader",created_at_ms=CLOCK[0])
+reject(bind_decision,"live exact eligibility")
+db.execute("UPDATE v2_attempt_pins SET released_at_ms=? WHERE pin_id='reader-pin'",(CLOCK[0],))
+bind_decision()
+reject(lambda:insert("v2_attempt_pins",pin_id="late-pin",attempt_id=stage,pin_kind="copy_lease",
+                      holder_id="late-reader",created_at_ms=CLOCK[0]),"fences new pins")
+CLOCK[0]+=660001
+for ordinal in sizes:
+    scrub(ordinal,"lookup")
+dump_fixture("prestart-stage")
+# Hold during drain blocks start; changing epochs requires a new drain.
+hold("scrub-hold","scrub_failure")
+db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='test-lease',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+def start_delete():
+    decision=db.execute("SELECT decision_digest_hex FROM v2_temp_copy_retirements WHERE attempt_id=?",(stage,)).fetchone()[0]
+    chain=hashlib.sha256(bytes(32)+bytes.fromhex(decision)).hexdigest()
+    insert("v2_temp_retirement_fence_log",fence_seq=1,attempt_id=stage,decision_digest_hex=decision,prev_chain="0"*64,
+           chain_hash=chain,created_at_ms=CLOCK[0],executor_lease_id="test-lease")
+reject(start_delete,"delete start")
+clear("scrub-hold")
+bind_decision()
+reject(start_delete,"delete start")
+CLOCK[0]+=660001
+db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='test-lease',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+for ordinal in sizes:
+    scrub(ordinal,"lookup")
+for outcome in ("missing","mismatch","inconclusive"):
+    CLOCK[0]+=1
+    scrub("D0","lookup",outcome)
+    reject(start_delete,"delete start")
+CLOCK[0]+=1
+scrub("D0","lookup")
+db.execute("SAVEPOINT unresolved_scrub")
+CLOCK[0]+=1001
+old=db.execute("SELECT grant_json FROM v2_scrub_executions WHERE ordinal='D0' AND mode='lookup' ORDER BY issued_at_ms DESC LIMIT 1").fetchone()[0]
+grant=json.loads(old);grant["payload"]["scrub_id"]="unresolved-lookup"
+insert("v2_scrub_executions",scrub_id="unresolved-lookup",dataset_id=DS,generation_seq=1,ordinal="D0",sink_id=SINK,endpoint_generation=ENDPOINT,
+       grant_json=compact(grant),attempt_grant_digest_hex=h("unresolved"),verifier_pubkey_hex=issuer,mode="lookup",
+       issued_at_ms=CLOCK[0],expires_at_ms=CLOCK[0]+60000)
+assert db.execute("SELECT published_eligible FROM v2_temp_retirement_eligibility WHERE attempt_id=?",(stage,)).fetchone()[0]==0
+reject(start_delete,"delete start")
+db.execute("ROLLBACK TO unresolved_scrub")
+db.execute("RELEASE unresolved_scrub")
+start_delete()
+reject(lambda:db.execute("UPDATE v2_temp_copy_retirements SET state='candidate',hold_epoch=NULL,policy_epoch=NULL,decision_digest_hex=NULL,retire_committed_at_ms=NULL,fence_seq=NULL,delete_started_at_ms=NULL,token_grant_revision=NULL,token_expires_at_ms=NULL,token_observed_at_ms=NULL WHERE attempt_id='stage-D0'"),"irreversible")
+if not OUT:
+    # Expired started decisions have a non-destructive, externally fenced
+    # terminal disposition. They may never simply change token or revert.
+    db.execute("SAVEPOINT abandon_started")
+    before_abandon_clock=CLOCK[0]
+    old_decision,old_expiry,old_observed=db.execute(
+        "SELECT decision_digest_hex,token_expires_at_ms,token_observed_at_ms FROM v2_temp_copy_retirements WHERE attempt_id=?",(stage,)).fetchone()
+    old_chain=db.execute("SELECT chain_hash FROM v2_temp_retirement_fence_log WHERE fence_seq=1").fetchone()[0]
+    def reset_old():
+        db.execute("UPDATE v2_temp_copy_retirements SET state='candidate',hold_epoch=NULL,policy_epoch=NULL,decision_digest_hex=NULL,retire_committed_at_ms=NULL,fence_seq=NULL,delete_started_at_ms=NULL,token_grant_revision=NULL,token_expires_at_ms=NULL,token_observed_at_ms=NULL WHERE attempt_id=?",(stage,))
+    def refresh_intent():
+        insert("credential_refresh_interlocks",refresh_op_id="abandon-k4",grant_id=GRANT,sink_id=SINK,account_id=ACCOUNT,
+               endpoint_generation=ENDPOINT,base_grant_revision=1,phase="intent",created_at_ms=CLOCK[0],updated_at_ms=CLOCK[0])
+    reject(refresh_intent,"all retirement decisions settled")
+    reject(lambda:db.execute("UPDATE v2_temp_copy_retirements SET token_expires_at_ms=? WHERE attempt_id=?",(old_expiry+DAY,stage)),"delete start")
+    event={"schema":"carrack-v2-temp-retirement-abandon/v1","outcome":"retain","transition_id":"expire-retain",
+           "attempt_id":stage,"dataset_id":DS,"generation_seq":1,"class":"staging","bucket":STAGING,"physical_key":candidate["physical_key"],
+           "incarnation_id":candidate["incarnation_id"],"head":{"etag":candidate["r2_etag"],"bytes":candidate["encoded_bytes"]},
+           "started_decision_digest_hex":old_decision,"started_fence_seq":1,
+           "token_grant_revision":1,"token_expires_at_ms":old_expiry,"token_observed_at_ms":old_observed,
+           "audit_reason":"Synthetic exact disarmed retain decision"}
+    def append_abandonment(e):
+        doc=compact({**e,"observed_at_ms":CLOCK[0]})
+        digest=hashlib.sha256(doc.encode()).hexdigest()
+        chain=hashlib.sha256(bytes.fromhex(old_chain)+bytes.fromhex(digest)).hexdigest()
+        insert("v2_temp_retirement_fence_log",fence_seq=2,attempt_id=stage,decision_digest_hex=digest,prev_chain=old_chain,
+               chain_hash=chain,created_at_ms=CLOCK[0],executor_lease_id="test-lease",event_kind="abandon_started",
+               abandoned_start_seq=1,abandonment_json=doc)
+        return chain
+    reject(lambda:append_abandonment(event),"expired pinned token")
+    CLOCK[0]=old_expiry+1
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='test-lease',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+    insert("v2_temp_retirement_authority",singleton=1,epoch=1,nonce_sha256_hex=h("abandon-nonce"),updated_at_ms=CLOCK[0],audit_reason="Synthetic prior disarm")
+    assert db.execute("SELECT token_live,lookup_token_live FROM v2_temp_retirement_eligibility WHERE attempt_id=?",(stage,)).fetchone()==(0,0)
+    reject(lambda:append_abandonment({**event,"head":{"etag":"wrong","bytes":candidate["encoded_bytes"]}}),"exact present started identity")
+    reject(lambda:append_abandonment({**event,"started_decision_digest_hex":"0"*64}),"exact present started identity")
+    chain=append_abandonment(event)
+    prior={"state":"disarmed","epoch":1,"fence_seq":1,"chain_hash":old_chain}
+    target={"state":"disarmed","epoch":1,"fence_seq":2,"chain_hash":chain}
+    transition={"transition_id":"expire-retain","request_sha256_hex":h("abandon-request"),"kind":"abandon_started",
+                "from_epoch":1,"to_epoch":1,"to_nonce_sha256_hex":h("abandon-nonce"),"prior_fence_json":compact(prior),
+                "prior_etag":"exact-prior","target_fence_json":compact(target),"target_fence_seq":2,"target_chain_hash":chain,
+                "created_at_ms":CLOCK[0],"audit_reason":event["audit_reason"],"created_lease_id":"test-lease"}
+    reject(lambda:insert("v2_temp_fence_transitions",**{**transition,"prior_fence_json":compact({**prior,"state":"armed"})}),"exact disarmed fence append")
+    insert("v2_temp_fence_transitions",**transition)
+    assert db.execute("SELECT state FROM v2_temp_copy_retirements WHERE attempt_id=?",(stage,)).fetchone()[0]=="delete_started"
+    reject(reset_old,"irreversible")
+    reject(refresh_intent,"all retirement decisions settled")
+    reject(lambda:db.execute("UPDATE v2_temp_fence_transitions SET completed_at_ms=?,completed_etag='ack',completed_lease_id='wrong' WHERE transition_id='expire-retain'",(CLOCK[0],)),"complete once")
+    db.execute("UPDATE v2_temp_fence_transitions SET completed_at_ms=?,completed_etag='ack',completed_lease_id='test-lease' WHERE transition_id='expire-retain'",(CLOCK[0],))
+    assert db.execute("SELECT state,fence_seq,token_grant_revision FROM v2_temp_copy_retirements WHERE attempt_id=?",(stage,)).fetchone()==("candidate",None,None)
+    assert db.execute("SELECT released_at_ms FROM v2_occupancy WHERE attempt_id=?",(stage,)).fetchone()[0] is None
+    assert db.execute("SELECT event_kind FROM v2_temp_retirement_fence_log ORDER BY fence_seq").fetchall()==[("delete_start",),("abandon_started",)]
+    reject(lambda:insert("v2_attempt_pins",pin_id="abandoned-pin",attempt_id=stage,pin_kind="copy_lease",holder_id="fixture",created_at_ms=CLOCK[0]),"fences new pins")
+    reject(bind_decision,"live exact eligibility")
+    refresh_intent()
+    # Model the existing K4 authority's promotion and clearance locally,
+    # then require new full verification and the whole normal drain.
+    def clear_refresh(op_id,next_revision):
+        for phase in ("interlock_armed","dispatched","staged"):
+            db.execute("UPDATE credential_refresh_interlocks SET phase=?,updated_at_ms=? WHERE refresh_op_id=?",(phase,CLOCK[0],op_id))
+        db.execute("UPDATE credential_refresh_interlocks SET phase='promoted',promoted_grant_revision=?,updated_at_ms=? WHERE refresh_op_id=?",(next_revision,CLOCK[0],op_id))
+        db.execute("UPDATE credential_health SET grant_revision=?,observer_seen_at_ms=?,last_probe_ok_at_ms=?,updated_at_ms=?,last_observation_request_id=? WHERE grant_id=?",
+                   (next_revision,CLOCK[0],CLOCK[0],CLOCK[0],h(op_id+"-probe"),GRANT))
+        db.execute("UPDATE credential_refresh_interlocks SET phase='cleared',cleared_at_ms=?,updated_at_ms=? WHERE refresh_op_id=?",(CLOCK[0],CLOCK[0],op_id))
+    clear_refresh("abandon-k4",2)
+    reject(lambda:bind_decision(revision=2),"live exact eligibility")
+    CLOCK[0]+=2000
+    scrub("D0","full",revision=2)
+    reject(lambda:bind_decision(revision=2),"live exact eligibility")
+    # The second object takes >10 minutes. The *signed* full scrubs
+    # remain valid, but the 60-minute access token has <50 minutes left.
+    CLOCK[0]+=660_001
+    scrub("R0","full",revision=2)
+    reject(lambda:bind_decision(revision=2,digest=old_decision),"live exact eligibility")
+    reject(lambda:bind_decision(revision=2,token_lifetime=2_939_999),"live exact eligibility")
+    insert("credential_refresh_interlocks",refresh_op_id="long-scrub-k4",grant_id=GRANT,sink_id=SINK,account_id=ACCOUNT,
+           endpoint_generation=ENDPOINT,base_grant_revision=2,phase="intent",created_at_ms=CLOCK[0],updated_at_ms=CLOCK[0])
+    reject(lambda:bind_decision(revision=2),"live exact eligibility")
+    clear_refresh("long-scrub-k4",3)
+    reject(lambda:bind_decision(revision=2),"live exact eligibility")
+    reject(lambda:bind_decision(revision=3,token_lifetime=2_999_999),"live exact eligibility")
+    assert db.execute("SELECT COUNT(*) FROM v2_temp_retirement_abandonment_unqualified").fetchone()==(0,)
+    # A fresh signed failure still suspends the durable qualification.
+    db.execute("SAVEPOINT more_full_fail")
+    CLOCK[0]+=2000
+    scrub("D0","full",outcome="mismatch",revision=3)
+    reject(lambda:bind_decision(revision=3),"live exact eligibility")
+    db.execute("ROLLBACK TO more_full_fail")
+    db.execute("RELEASE more_full_fail")
+    bind_decision(revision=3)
+    new_decision=db.execute("SELECT decision_digest_hex FROM v2_temp_copy_retirements WHERE attempt_id=?",(stage,)).fetchone()[0]
+    assert new_decision!=old_decision
+    def append_new_start():
+        insert("v2_temp_retirement_fence_log",fence_seq=3,attempt_id=stage,decision_digest_hex=new_decision,prev_chain=chain,
+               chain_hash=hashlib.sha256(bytes.fromhex(chain)+bytes.fromhex(new_decision)).hexdigest(),
+               created_at_ms=CLOCK[0],executor_lease_id="test-lease")
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='test-lease',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+    reject(append_new_start,"delete start")
+    CLOCK[0]+=660001
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='test-lease',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+    reject(append_new_start,"delete start")
+    for ordinal in sizes:
+        scrub(ordinal,"lookup",revision=3)
+    append_new_start()
+    assert db.execute("SELECT state,fence_seq,token_grant_revision FROM v2_temp_copy_retirements WHERE attempt_id=?",(stage,)).fetchone()==("delete_started",3,3)
+    assert db.execute("SELECT COUNT(*) FROM v2_temp_retirement_fence_log").fetchone()[0]==3
+    db.execute("ROLLBACK TO abandon_started")
+    db.execute("RELEASE abandon_started")
+    CLOCK[0]=before_abandon_clock
+db.execute("UPDATE v2_temp_copy_retirements SET state='absent_confirmed',absent_confirmed_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",(CLOCK[0],h("absence"),stage))
+db.execute("UPDATE v2_occupancy SET released_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",(CLOCK[0],h("absence"),stage))
+assert db.execute("SELECT released_at_ms FROM v2_occupancy WHERE attempt_id=?",(stage,)).fetchone()[0]==CLOCK[0]
+assert db.execute("SELECT COUNT(*) FROM archive_encryption_keys").fetchone()[0]==0
+assert db.execute("SELECT COUNT(*) FROM dataset_retention_owners").fetchone()[0]==0
+assert db.execute("SELECT COUNT(*) FROM v2_rollout_budget_stop").fetchone()[0]==0
+assert not db.execute("PRAGMA foreign_key_check").fetchall()
+# The Worker fixture exercises the real R2 fence and the actual
+# HEAD/delete/absence executor for a small ciphertext object. The source
+# test clock is advanced but every D1 state transition uses the same guards.
+if OUT:
+    c_attempt="seal-R0"
+    obj=db.execute("SELECT bucket,physical_key,incarnation_id,r2_etag,encoded_bytes FROM v2_published_r2_identities WHERE attempt_id=?",(c_attempt,)).fetchone()
+    insert("v2_temp_copy_retirements",attempt_id=c_attempt,dataset_id=DS,generation_seq=1,ordinal="R0",**{"class":"ciphertext"},
+           bucket=obj[0],physical_key=obj[1],incarnation_id=obj[2],r2_etag=obj[3],encoded_bytes=obj[4],state="candidate",created_at_ms=CLOCK[0])
+    epoch=db.execute("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1").fetchone()
+    decision=h("cipher-retirement-decision")
+    def commit_copy(attempt,decision):
+        db.execute("UPDATE v2_temp_copy_retirements SET state='retire_committed',hold_epoch=?,policy_epoch=?,decision_digest_hex=?,retire_committed_at_ms=?,token_grant_revision=1,token_expires_at_ms=?,token_observed_at_ms=? WHERE attempt_id=?",
+                   (*epoch,decision,CLOCK[0],CLOCK[0]+3_600_000,CLOCK[0],attempt))
+    # M7 retires every published staging winner before any ciphertext.
+    reject(lambda:commit_copy(c_attempt,decision),"live exact eligibility")
+    s_attempt="stage-R0"
+    stage_identity=db.execute("SELECT bucket,physical_key,incarnation_id,r2_etag,encoded_bytes FROM v2_published_r2_identities WHERE attempt_id=?",(s_attempt,)).fetchone()
+    insert("v2_temp_copy_retirements",attempt_id=s_attempt,dataset_id=DS,generation_seq=1,ordinal="R0",**{"class":"staging"},
+           bucket=stage_identity[0],physical_key=stage_identity[1],incarnation_id=stage_identity[2],r2_etag=stage_identity[3],encoded_bytes=stage_identity[4],state="candidate",created_at_ms=CLOCK[0])
+    stage_decision=h("second-stage-decision")
+    commit_copy(s_attempt,stage_decision)
+    CLOCK[0]+=660001
+    for ordinal in sizes:
+        scrub(ordinal,"lookup")
+    dump_fixture("prestart-latest-stage")
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='stage2-test',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+    prev=db.execute("SELECT chain_hash FROM v2_temp_retirement_fence_log WHERE fence_seq=1").fetchone()[0]
+    chain=hashlib.sha256(bytes.fromhex(prev)+bytes.fromhex(stage_decision)).hexdigest()
+    insert("v2_temp_retirement_fence_log",fence_seq=2,attempt_id=s_attempt,decision_digest_hex=stage_decision,prev_chain=prev,chain_hash=chain,
+           created_at_ms=CLOCK[0],executor_lease_id="stage2-test")
+    db.execute("UPDATE v2_temp_copy_retirements SET state='absent_confirmed',absent_confirmed_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",
+               (CLOCK[0],h("stage2-absence"),s_attempt))
+    db.execute("UPDATE v2_occupancy SET released_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",
+               (CLOCK[0],h("stage2-absence"),s_attempt))
+    commit_copy(c_attempt,decision)
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=? WHERE singleton=1",(CLOCK[0],))
+    CLOCK[0]+=660001
+    for ordinal in sizes:
+        scrub(ordinal,"lookup")
+    dump_fixture("prestart-cipher")
+    (OUT/"cipher.bin").write_bytes(b"x"*obj[4])
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='cipher-test',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120000,))
+    prev=db.execute("SELECT chain_hash FROM v2_temp_retirement_fence_log WHERE fence_seq=2").fetchone()[0]
+    chain=hashlib.sha256(bytes.fromhex(prev)+bytes.fromhex(decision)).hexdigest()
+    insert("v2_temp_retirement_fence_log",fence_seq=3,attempt_id=c_attempt,decision_digest_hex=decision,prev_chain=prev,
+           chain_hash=chain,created_at_ms=CLOCK[0],executor_lease_id="cipher-test")
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=? WHERE singleton=1",(CLOCK[0],))
+    dump_fixture("started-cipher")
+    # Create a crashed lease whose effective free interval is already
+    # long enough at the real Workerd clock. No manual lock cleanup.
+    saved_clock=CLOCK[0]
+    CLOCK[0]-=600_000
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='expired-crash',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(CLOCK[0]+120_000,))
+    CLOCK[0]=saved_clock
+    dump_fixture("started-expired-lock")
+
+    (OUT/"fixture-keys.json").write_text(compact({"stage_key":session["physical_key"],"latest_stage_key":stage_identity[1],"cipher_key":obj[1]}))
+print("Phase 1 synthetic authority: isolated lease, multipart/occupancy, ledger, delayed 0116 proof, scrub/drain epochs and irreversible retirement accepted")

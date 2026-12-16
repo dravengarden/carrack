@@ -1,0 +1,58 @@
+{
+  "my_drive": {
+    "id": "scrub-ok",
+    "name": "carrack-v2-canary-scrub-ok.enc",
+    "parents": [
+      "folder-canary"
+    ],
+    "size": "72",
+    "headRevisionId": "rev-scrub-ok",
+    "trashed": false,
+    "sha256Checksum": "50081ab19d6af77f04e295d61853d25837f31f2c4122ed33ed936c2cb065fbf5"
+  },
+  "scrub_no_checksum": {
+    "id": "scrub-no-checksum",
+    "name": "carrack-v2-canary-scrub-no-checksum.enc",
+    "parents": [
+      "folder-canary"
+    ],
+    "size": "72",
+    "headRevisionId": "rev-scrub-no-checksum",
+    "trashed": false
+  },
+  "shared_drive": {
+    "id": "scrub-ok",
+    "name": "carrack-v2-canary-scrub-ok.enc",
+    "parents": [
+      "folder-canary"
+    ],
+    "size": "72",
+    "headRevisionId": "rev-scrub-ok",
+    "trashed": false,
+    "sha256Checksum": "50081ab19d6af77f04e295d61853d25837f31f2c4122ed33ed936c2cb065fbf5",
+    "driveId": "drive-shared-01"
+  },
+  "expected_sha256": "50081ab19d6af77f04e295d61853d25837f31f2c4122ed33ed936c2cb065fbf5",
+  "sessions": [
+    [
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&keepRevisionForever=true&fields=id,name,parents,size,sha256Checksum,headRevisionId,driveId,trashed&upload_id=session-1",
+      true
+    ],
+    [
+      "https://www.googleapis.com/upload/drive/v3/files?upload_protocol=resumable&upload_id=opaque%2B%2F%3D&session_crd=coordinate",
+      true
+    ],
+    [
+      "http://127.0.0.1:12345/upload/drive/v3/files?uploadType=resumable&upload_id=session-1",
+      true
+    ],
+    [
+      "https://www.googleapis.com/upload/drive/v3/files?upload_id=session-1&unknown=1",
+      false
+    ],
+    [
+      "https://www.googleapis.com/upload/drive/v3/files?upload_id=session-1&upload_id=session-2",
+      false
+    ]
+  ]
+}

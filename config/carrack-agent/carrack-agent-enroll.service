@@ -1,0 +1,43 @@
+[Unit]
+Description=Enroll one Carrack executor generation
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/carrack/carrack-agent.env
+ConditionPathExists=/etc/carrack/credentials/executor-bootstrap-secret
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/carrack/carrack-agent.env
+StateDirectory=carrack-agent
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=executor-bootstrap-secret:/etc/carrack/credentials/executor-bootstrap-secret
+ExecStart=/usr/local/libexec/carrack-agent enroll \
+  --connect-url ${CARRACK_CONNECT_URL} \
+  --username ${CARRACK_BOOTSTRAP_USERNAME} \
+  --secret-file %d/executor-bootstrap-secret \
+  --private-key-file /var/lib/carrack-agent/identity/key.pem \
+  --provider-resource-identity ${CARRACK_PROVIDER_RESOURCE_IDENTITY} \
+  --role ${CARRACK_EXECUTOR_ROLE}
+Nice=19
+CPUWeight=1
+CPUQuota=10%
+MemoryHigh=32M
+MemoryMax=48M
+IOWeight=1
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+# This unit is intentionally not enabled. The typed bootstrap procedure starts
+# it once after delivering the short-lived secret through a root-only channel.

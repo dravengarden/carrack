@@ -1,0 +1,22 @@
+version = 1
+evaluation_ms = 1800000900000
+select = "kind == 'v2_assignment'"
+group_by = ["job"]
+max_groups = 128
+
+[fields]
+kind = { attr = "msg", type = "string" }
+job = { attr = "attributes.job", type = "string" }
+outcome = { attr = "attributes.outcome", type = "string" }
+
+[track]
+pattern = "without"
+key = "job"
+max_keys = 128
+ttl_ms = 900000
+start = "outcome == 'started'"
+end = "outcome == 'failed' || outcome == 'pending' || outcome == 'succeeded'"
+duration_ms = 300000
+
+[reduce]
+stalls = { op = "count" }

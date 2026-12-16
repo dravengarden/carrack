@@ -1,0 +1,13 @@
+{
+  "intent_kind": "executor.register_hawk",
+  "intent_schema": 1,
+  "payload": {
+    "executor_id": "hawk",
+    "name": "hawk",
+    "source_region": "cn-east-home",
+    "failure_domain": "hawk-home",
+    "capabilities_digest_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "agent_release_sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "audit_reason": "Register Hawk for verified raw materialization"
+}

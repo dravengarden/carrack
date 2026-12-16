@@ -1,0 +1,1812 @@
+#!/usr/bin/env bash
+# Local Workerd/D1/R2 only. Exercise the actual conditional external fence,
+# exact-key physical executor and disarmed HEAD-only reconciliation.
+set -euo pipefail
+umask 077
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+state="$(mktemp -d "${TMPDIR:-/tmp}/carrack-v2-fence-local.XXXXXX")"
+pid=""
+stop_worker() {
+  if [[ -n "$pid" ]]; then
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    pid=""
+  fi
+}
+cleanup() {
+  local rc=$?
+  stop_worker
+  if [[ "$rc" != 0 ]]; then
+    for log in "$state"/*/worker.log; do
+      if [[ -s "$log" ]]; then echo "=== $log ===" >&2; tail -50 "$log" >&2; fi
+    done
+  fi
+  rm -rf "$state"
+  return "$rc"
+}
+trap cleanup EXIT
+export WRANGLER_SEND_METRICS=false
+cd "$repo"
+ops/check-v2-phase1-canary-sqlite "$state/fixtures"
+CARRACK_PHASE1_TEST_EXPIRED_TOKEN=1 ops/check-v2-phase1-canary-sqlite "$state/expired-fixtures"
+CARRACK_PHASE1_TEST_DEAD_ORPHAN=1 ops/check-v2-phase1-canary-sqlite "$state/orphan-fixtures"
+cp "$state/orphan-fixtures/started-orphan.sqlite" "$state/fixtures/started-orphan.sqlite"
+jq '.state="disarmed"' "$state/orphan-fixtures/started-orphan-fence.json" >"$state/fixtures/started-orphan-fence.json"
+orphan_key="$(cat "$state/orphan-fixtures/orphan-key")"
+cp "$state/expired-fixtures/started-cipher.sqlite" "$state/fixtures/expired-start.sqlite"
+jq '.state="disarmed"' "$state/expired-fixtures/started-cipher-fence.json" >"$state/fixtures/expired-start-fence.json"
+# Shared synthetic migration/pressure fixture, including the separately
+# gated Wave 2 contracts. No cloud I/O or production database is involved.
+ops/check-v2-dual-run-sqlite
+python3 - "$state/fixtures" <<'PYSHADOW'
+import re, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+out=Path(sys.argv[1]);out.mkdir(exist_ok=True)
+path=Path("ops/check-v2-dual-run-sqlite").resolve()
+s=path.read_text().split("# An audited pause and the independent admission capability",1)[0]
+# Only the disposable local fixture. Use a real-clock offset so Workerd
+# can continue the already-drained reservation without changing authority.
+s=s.replace('source = (ROOT / "ops/check-v2-phase1-canary-sqlite").read_text()', '''source = (ROOT / "ops/check-v2-phase1-canary-sqlite").read_text()
+    source = source.replace("else 1_800_000_000_000", "else int(time.time()*1000)-2_000_000")''')
+s=s.replace('key=f"v2/datasets/{shadow_id(n)}/{\'ingest\' if bucket==STAGING else \'packs\'}/attempts/{name}/payload"', '''key=(f"v2/datasets/{shadow_id(n)}/ingest/hawk/1/attempts/{name}/payload.carrpk" if bucket==STAGING
+             else f"v2/datasets/{shadow_id(n)}/packs/attempts/{name}/payload.carrenc1")
+        if suffix=="-noncanonical":
+            key=key.removesuffix(".carrenc1")''')
+s=s.replace('r2_etag=h("etag-"+name)[:32]','r2_etag=(hashlib.md5(b"x"*a["reserved_bytes"],usedforsecurity=False).hexdigest() if a["reservation_id"] in ("abandoned-worker","superseded-worker") else h("etag-"+name)[:32])')
+s=s.replace('evidence_sha256_hex=h("grant-reconcile-"+name)','evidence_sha256_hex=h("receipt-"+name) if a["reservation_id"] in ("abandoned-worker","superseded-worker") else h("grant-reconcile-"+name)')
+s=s.replace('chain=h(prev+fields["decision_sha256_hex"])','chain=hashlib.sha256(bytes.fromhex(prev)+bytes.fromhex(fields["decision_sha256_hex"])).hexdigest()')
+def load_shadow_fixture(source):
+    if source==s:
+        # The successor and early ordinal both drain before local Workerd starts.
+        source=source.replace("-2_000_000","-2_600_000").replace('("abandoned-worker","superseded-worker")','("abandoned-worker","superseded-worker","w2-enabled-early")')
+    ns={"__file__":str(path),"__name__":"__main__"}
+    exec(compile(source,str(path),'exec'),ns)
+    globals().update(ns)
+
+load_shadow_fixture(s)
+def arm_both():
+    prior=record("v2_shadow_retirement_authority")
+    epoch=prior["epoch"]+1
+    transition=f"fixture-arm-{epoch}"
+    nonce=h(f"synthetic-shadow-nonce-{epoch}")
+    allow=[]
+    for n in (1,2):
+        rev=scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",enrollment(n))
+        allow.append(dict(enrollment_id=enrollment(n),capability_revision=rev))
+        insert("v2_shadow_retirement_allowlist",enrollment_id=enrollment(n),epoch=epoch,nonce_sha256_hex=nonce,capability_revision=rev,audit_reason=AUDIT)
+    hdr=dict(state="armed",epoch=epoch,nonce_sha256_hex=nonce,allowlist_sha256_hex=h(compact(allow)))
+    digest=h(compact(hdr))
+    insert("v2_shadow_fence_transitions",transition_id=transition,from_epoch=prior["epoch"],from_nonce_sha256_hex=prior["nonce_sha256_hex"],
+           from_external_sha256_hex=prior["external_fence_sha256_hex"],to_epoch=epoch,to_nonce_sha256_hex=nonce,to_state="armed",
+           to_external_sha256_hex=digest,allowlist_sha256_hex=hdr["allowlist_sha256_hex"],request_sha256_hex=h(transition),
+           actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+    insert("v2_shadow_fence_transition_acks",transition_id=transition,external_etag="local-fixture-etag",
+           external_sha256_hex=digest,acknowledged_at_ms=now())
+    db.execute("UPDATE v2_shadow_retirement_authority SET epoch=?,nonce_sha256_hex=?,state='armed',external_fence_sha256_hex=?,updated_at_ms=?,audit_reason=?",
+               (epoch,nonce,digest,now(),AUDIT))
+    return hdr
+
+def save_shadow(name,hdr,head=None,*,snapshot=False):
+    seq,chain=head if head is not None else (db.execute("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone() or (0,ZERO))
+    out.joinpath(name+"-fence.json").write_text(compact(dict(schema="carrack-v2-shadow-retirement-fence/v1",header=hdr,fence_seq=seq,chain_sha256_hex=chain)))
+    if snapshot:
+        out.joinpath(name+".sqlite").write_bytes(db.serialize())
+        return
+    db.commit()
+    with sqlite3.connect(out/(name+".sqlite")) as dest:db.backup(dest)
+
+def abandon(reservation):
+    insert("v2_shadow_abandonment_intents",reservation_id=reservation,reason="operator_abandonment",fenced_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    insert("v2_shadow_abandonment_reconciliations",reservation_id=reservation,reconciliation_sha256_hex=h("drain-"+reservation),reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='operator_abandonment',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id=?",(now(),AUDIT,reservation))
+
+# Execute the actual production due/candidate SQL on a populated upgraded
+# D1, not a second reimplementation of those predicates.
+ret=Path("apps/control-worker/src/cf_v2_phase1_retirement.rs").read_text()
+scrub=Path("apps/control-worker/src/cf_v2_phase1_scrub.rs").read_text()
+drill=Path("apps/control-worker/src/cf_v2_phase1_drill.rs").read_text()
+def sql(source,name):
+    return re.search(r'const '+name+r'\s*:\s*&str\s*=\s*"([^"]*)"',source).group(1)
+fields={name:sql(ret,name) for name in ("COPY_FIELDS","COPY_JOINS","CLASS_GATES","EXTRA_GATES","EARLY_FENCE")}
+fields.update(PAGE=24,CIPHERTEXT_BUCKET=CIPHER,STAGING_BUCKET=STAGING)
+def retirement_sql(name):
+    return re.search(r'fn '+name+r'\(\).*?format!\(\s*"([^"]*)"',ret,re.S).group(1).format(**fields)
+candidate_sql=retirement_sql("candidates_sql")
+out.joinpath("shadow-candidates.sql").write_text(candidate_sql)
+def candidates(repair=False):
+    return db.execute(candidate_sql,(now(),int(repair))).fetchall()
+def due(limit=2,at=None):
+    at=now() if at is None else at
+    return db.execute(sql(scrub,"DUE_SQL"),(at,at-18*3600000,at-300000,limit)).fetchall()
+
+@contextmanager
+def checkpoint(name):
+    saved=now()
+    db.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    finally:
+        db.execute(f"ROLLBACK TO {name}")
+        db.execute(f"RELEASE {name}")
+        clock[0]=saved
+
+def selected(reservation,repair=True):
+    return {row[6]:row[7] for row in candidates(repair) if row[1]==reservation}
+
+def reconstruct(reservation,revision,incident):
+    precommit_loss(incident,reservation)
+    initial=record("v2_shadow_attempt_sets","reservation_id=? AND ordinal='D0' AND revision=1",(reservation,))
+    pin="pin-"+incident
+    insert("v2_shadow_repair_source_pins",pin_id=pin,incident_id=incident,affected_reservation_id=reservation,ordinal="D0",
+           source_manifest_sha256_hex=h("source-"+reservation),source_pin_sha256_hex=h(pin),
+           plan_binding_digest_hex=initial["plan_binding_digest_hex"],logical_membership_root_sha256=h("members-"+reservation),
+           namespace_root_sha256=h("namespace-"+reservation),verification_sha256_hex=h("verified-"+pin),
+           verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+    insert("v2_shadow_attempt_sets",**(initial|dict(revision=revision,kind="reconstruction",incident_id=incident,
+           source_pin_id=pin,created_at_ms=now())))
+
+def live_stage_task(reservation,ordinal,revision,aid):
+    g=record("v2_shadow_generations","reservation_id=?",(reservation,))
+    task_id="task-"+aid
+    kind="stage" if revision==1 else "repair_stage"
+    task(task_id,g["archive_id"],"v2.shadow."+kind.replace("_","-"),1,1024,task_id,state="pending")
+    t=record("tasks","task_id=?",(task_id,))
+    side=compact(dict(stage_binding=dict(attempt_id=aid)))
+    insert("v2_shadow_task_specs",task_id=task_id,operation_id=task_id,request_sha256_hex=h(task_id),
+           enrollment_id=g["enrollment_id"],archive_id=g["archive_id"],reservation_id=reservation,generation_seq=g["generation_seq"],
+           ordinal=ordinal,attempt_set_revision=revision,kind=kind,member_root_sha256_hex=t["member_set_root_hex"],
+           plan_binding_digest_hex=scalar("SELECT plan_binding_digest_hex FROM v2_shadow_object_plan WHERE reservation_id=? AND ordinal=?",reservation,ordinal),
+           member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=t["runtime_limit_ms"],
+           deadline_ms=t["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+           side_spec_json=side,side_spec_sha256_hex=h(side))
+    insert("task_attempts",task_id=task_id,attempt=1,executor_id="hawk",executor_generation=1,
+           lease_token_hash_hex=h("lease-"+task_id),leased_at_ms=now(),lease_expires_at_ms=now()+60000)
+    return task_id
+
+def read_scope(reservation,ordinal,pin=None):
+    en,seq=one("SELECT enrollment_id,generation_seq FROM v2_shadow_generations WHERE reservation_id=?",reservation)
+    return db.execute(sql(scrub,"READ_SCOPE_SQL"),(en,reservation,seq,ordinal,pin,now()+60000)).fetchone()
+
+def precommit_read(reservation,revision):
+    ordinal="D0"
+    p=record("v2_shadow_object_plan","reservation_id=? AND ordinal=?",(reservation,ordinal))
+    retained=scalar("SELECT retained_until_ms FROM v2_shadow_windows WHERE reservation_id=?",reservation)
+    pin=h("ordinal-pin-"+reservation)
+    insert("v2_shadow_ordinal_source_pins",pin_sha256_hex=pin,reservation_id=reservation,ordinal=ordinal,
+           plan_binding_digest_hex=p["plan_binding_digest_hex"],plaintext_sha256_hex=p["plaintext_sha256_hex"],
+           plaintext_bytes=p["plaintext_bytes"],immutable_locator_digest_hex=h("locator-"+reservation),
+           verification_sha256_hex=h("verified-"+pin),verified_at_ms=now(),retained_until_ms=retained)
+    assert read_scope(reservation,ordinal,h("wrong-pin")) is None
+    row=read_scope(reservation,ordinal,pin)
+    assert row[6]==revision and row[8]=="reserved"
+    remote=json.loads(row[4])
+    verification_id="precommit-"+reservation
+    execution=dict(verification_id=verification_id,reservation_id=reservation,ordinal=ordinal,revision=revision,
+        sink_attempt_id=row[5],provider_file_id=remote["provider_file_id"],head_revision_id=remote["head_revision_id"],
+        grant_revision=1,source_pin_sha256_hex=pin)
+    insert("v2_shadow_precommit_executions",**execution,grant_sha256_hex=h(verification_id),issued_at_ms=now(),expires_at_ms=now()+60000)
+    insert("v2_shadow_precommit_verifications",**execution,source_retained_until_ms=retained,
+           receipt_sha256_hex=h("receipt-"+verification_id),verified_at_ms=now())
+    return pin
+
+def scrub_full_reads(reservation,revision):
+    commands=sorted(row[3] for row in due(24) if row[1]==reservation and row[5]=="full")
+    assert commands==["D0","R0","marker"],commands
+    for ordinal in commands:
+        row=read_scope(reservation,ordinal)
+        sch=record("v2_shadow_scrub_schedule","reservation_id=? AND ordinal=?",(reservation,ordinal))
+        remote=json.loads(row[4])
+        assert row[5:8]==(sch["copy_attempt_id"],revision if ordinal=="D0" else 1,sch["revision"])
+        assert (remote["provider_file_id"],remote["head_revision_id"])==(sch["provider_file_id"],sch["head_revision_id"])
+    full_scrub(reservation)
+
+def worker_decision(aid,klass,incident=None,lookup=None):
+    o=record("v2_shadow_occupancy","attempt_id=?",(aid,))
+    e=record("v2_shadow_r2_evidence","attempt_id=?",(aid,))
+    en=scalar("SELECT enrollment_id FROM v2_shadow_generations WHERE reservation_id=?",o["reservation_id"])
+    epoch,nonce=one("SELECT epoch,nonce_sha256_hex FROM v2_shadow_retirement_authority")
+    he,pe=one("SELECT hold_epoch,policy_epoch FROM control_hold_state")
+    decision="worker-decision-"+aid
+    digest=h(decision)
+    db.execute(sql(ret,"DECISION_SQL"),(decision,aid,klass,incident,o["bucket"],o["physical_key"],o["incarnation_id"],
+        e["r2_etag"],e["encoded_bytes"],None,epoch,nonce,scalar("SELECT revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en),
+        he,pe,scalar("SELECT revision FROM v2_shadow_current_policies WHERE enrollment_id=?",en),
+        scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en),
+        1 if lookup else None,now()+3600000 if lookup else None,now() if lookup else None,lookup,digest,now()))
+    return decision,digest
+
+def worker_start(decision,digest,allowed=True,level=1):
+    lease,expires="worker-fixture-lease",now()+90000
+    db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=?,lease_expires_at_ms=?,free_since_ms=0",(lease,expires))
+    seq,prev=db.execute("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone() or (0,ZERO)
+    seq+=1
+    chain=hashlib.sha256(bytes.fromhex(prev)+bytes.fromhex(digest)).hexdigest()
+    def append(repair):
+        return db.execute(retirement_sql("append_sql"),(now(),repair,seq,decision,prev,chain,lease))
+    reject(lambda:append(0),"fence_seq")
+    if not allowed:
+        reject(lambda:append(1),"fence_seq")
+        return
+    if level==2:reject(lambda:append(1),"fence_seq")
+    append(level)
+    def live(repair):
+        return db.execute(retirement_sql("live_sql"),(now(),repair,decision,digest,seq,lease,expires)).fetchone()
+    assert live(level)==(1,) and live(0) is None
+    if level==2:assert live(1) is None
+    return live
+
+def exact_sizes(target):
+    # Solve the exact encoded geometry; no manufactured occupancy/credit.
+    for r in range(MIB,MIB+4096):
+        d=(target-MARKER_ALLOWANCE-r-encoded(r))//2
+        d-=(encoded(d)-d)//2
+        for plain in range(d-32,d+33):
+            if plain+encoded(plain)+r+encoded(r)+MARKER_ALLOWANCE==target:
+                return {"D0":plain,"R0":r}
+    raise AssertionError("No exact footprint at protected cap")
+db.execute("SAVEPOINT shared_fixture")
+start=now()
+# Initial one-window qualification and full exact absence before continuation.
+reserve(1,"first",small,i1)
+for ordinal in small: final_copy(1,"first",ordinal)
+commit("first",1)
+first_anchor=marker_anchor(1,"first")
+drill_batch(1,first_anchor,"initial",["first"],"initial")
+drill_mode(1,"initial","api_clean_restore","offline-a",["first"])
+drill_mode(1,"initial","local_dir_restore","offline-b",["first"])
+full_scrub("first")
+assert not db.execute(sql(ret,"COMPLETABLE_SQL"),("initial",)).fetchall()
+hdr=arm_both()
+clock[0]+=780001
+retire_generation("first","recovery_proven")
+assert db.execute(sql(ret,"COMPLETABLE_SQL"),("initial",)).fetchall()
+insert("v2_shadow_drill_batch_completions",batch_id="initial",completed_at_ms=now(),evidence_sha256_hex=h("initial-complete"),audit_reason=AUDIT)
+# Earlier committed K and newer healthy N each freeze a 1 GiB stored
+# window. Include actual legacy canary retry charges and a second exact
+# ordinary footprint to reach C=5 GiB, H=3 GiB, S=0 exactly.
+reserve(1,"K",large,i2)
+for ordinal in large: final_copy(1,"K",ordinal)
+commit("K",1)
+marker_anchor(1,"K")
+reserve(1,"N",large,i3)
+for ordinal in large: final_copy(1,"N",ordinal)
+commit("N",1)
+anchor=marker_anchor(1,"N")
+live["attempt"]("D0","seal","-p207-pressure")
+other=exact_sizes(5*GIB-capacity()[0])
+reserve(2,"other",other,j1)
+for ordinal in other:final_copy(2,"other",ordinal)
+commit("other",2)
+other_anchor=marker_anchor(2,"other",marker_bytes=2*MIB)
+assert capacity()[:4]==(5*GIB,3*GIB,0,8*GIB),capacity()
+reject(lambda:live["attempt"]("R0","seal","-p207-blocked"),"legacy reservation exceeds shared")
+insert("v2_shadow_loss_incidents",incident_id="loss-K",enrollment_id=enrollment(1),affected_reservation_id="K",
+       affected_proof_id="proof-K",kind="committed_loss",lost_before_qualification=1,evidence_sha256_hex=h("loss-K"),
+       confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+heads=db.execute(sql(ret,"HEADS_SQL")).fetchall()
+assert [x[4] for x in heads]==["N","other"],heads
+assert [x[0] for x in db.execute(sql(ret,"TARGETS_SQL"),(enrollment(1),3))]==["N"]
+drill_batch(1,anchor,"pressure-targets",["N"],"capacity")
+drill_batch(2,other_anchor,"second-target",["other"],"initial")
+# Reject both a forged incident and metadata-only disposition for K.
+drill_mode(1,"pressure-targets","api_clean_restore","offline-a",["N"],("K","loss-K"),True)
+b=record("v2_shadow_drill_batches","batch_id=?",("pressure-targets",))
+a=record("v2_shadow_head_anchors","enrollment_id=? AND anchor_revision=?",(enrollment(1),anchor))
+bad=db.execute(sql(drill,"DRILL_RECEIPT_SQL"),("bad-same-domain","pressure-targets","local_dir_restore","offline-a","signer-a",
+    a["anchor_sha256_hex"],b["target_set_sha256_hex"],h("bad-same-domain"),a["retained_metadata_sha256_hex"],now(),now()+90*DAY,enrollment(1),anchor))
+assert bad.rowcount==0
+assert scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id='N'")==0
+drill_mode(1,"pressure-targets","local_dir_restore","offline-b",["N"],("K","loss-K"))
+drill_mode(2,"second-target","api_clean_restore","offline-a",["other"])
+drill_mode(2,"second-target","local_dir_restore","offline-b",["other"])
+assert scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id='K'")==0
+assert not candidates()
+assert {row[1] for row in due()}=={"N","other"}
+for reservation in ("N","other"):full_scrub(reservation)
+assert not candidates() # late-write/drain, independent of proof freshness
+clock[0]+=780001
+assert {row[0] for row in candidates()[:2]}=={enrollment(1),enrollment(2)}
+assert all(row[8]==STAGING for row in candidates())
+assert {row[1] for row in candidates()}=={"N","other"}
+# An exact read reference and its released-grant drain forbid the same copy
+# without blocking the other enrollment or unrelated eligible stage copies.
+aid="N-D0-staging-1"
+insert("v2_shadow_copy_references",reference_id="pressure-read",attempt_id=aid,
+       holder_reservation_id="N",kind="read_grant",created_at_ms=now())
+assert aid not in [row[6] for row in candidates()]
+db.execute("UPDATE v2_shadow_copy_references SET released_at_ms=? WHERE reference_id='pressure-read'",(now(),))
+clock[0]+=659999
+assert aid not in [row[6] for row in candidates()]
+clock[0]+=1
+assert aid in [row[6] for row in candidates()]
+# Distinct target modes are not enough without every exact target revision
+# as post-drain lookup evidence; a negative/expired execution never refreshes.
+db.execute("SAVEPOINT expired_shadow_scrub")
+saved=now()
+sch=record("v2_shadow_scrub_schedule","reservation_id='N' AND ordinal='D0'")
+execution=dict(scrub_id="expired-exact",reservation_id="N",ordinal="D0",copy_attempt_id=sch["copy_attempt_id"],
+    schedule_revision=sch["revision"],provider_file_id=sch["provider_file_id"],head_revision_id=sch["head_revision_id"],
+    grant_revision=1,mode="lookup",grant_sha256_hex=h("expired-exact"),issued_at_ms=now(),expires_at_ms=now()+1000)
+reject(lambda:insert("v2_shadow_scrub_executions",**(execution|{"head_revision_id":"wrong-revision"})),"exact live schedule")
+insert("v2_shadow_scrub_executions",**execution)
+clock[0]+=1001
+result=dict(scrub_id="expired-exact",outcome="verified",receipt_sha256_hex=h("late-result"),recorded_at_ms=now())
+reject(lambda:insert("v2_shadow_scrub_results",**result),"stale/expired")
+insert("v2_shadow_scrub_results",**(result|{"outcome":"inconclusive","receipt_sha256_hex":h("expired-inconclusive")}))
+assert scalar("SELECT revision FROM v2_shadow_scrub_schedule WHERE reservation_id='N' AND ordinal='D0'")==sch["revision"]
+assert scalar("SELECT COUNT(*) FROM v2_shadow_full_scrub_qualified WHERE reservation_id='N'")==0
+reject(lambda:insert("v2_shadow_scrub_results",**result),"replacement")
+db.execute("ROLLBACK TO expired_shadow_scrub")
+db.execute("RELEASE expired_shadow_scrub")
+clock[0]=saved
+for ordinal,copy_id,file,revision,schedule_revision in db.execute("SELECT ordinal,copy_attempt_id,provider_file_id,head_revision_id,revision FROM v2_shadow_scrub_schedule WHERE reservation_id='N'").fetchall():
+    sid="post-drain-"+ordinal
+    insert("v2_shadow_scrub_executions",scrub_id=sid,reservation_id="N",ordinal=ordinal,copy_attempt_id=copy_id,provider_file_id=file,
+           head_revision_id=revision,schedule_revision=schedule_revision,grant_revision=1,mode="lookup",grant_sha256_hex=h(sid),
+           issued_at_ms=now(),expires_at_ms=now()+60000)
+    insert("v2_shadow_scrub_results",scrub_id=sid,outcome="verified",receipt_sha256_hex=h("result-"+sid),recorded_at_ms=now())
+assert all(row[6] is not None for row in db.execute(sql(ret,"LOOKUP_SQL"),("N",1,now(),now()-1800000,now())))
+assert all(row[6] is None for row in db.execute(sql(ret,"LOOKUP_SQL"),("N",2,now(),now()-1800000,now())))
+# A retirement-specific hold applies only to its own enrollment.
+insert("v2_shadow_holds",hold_id="retire-pressure-hold",enrollment_id=enrollment(1),kind="retirement",
+       scope_digest_hex=h("retire-hold"),opened_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert {row[1] for row in candidates()}=={"other"}
+insert("v2_shadow_hold_releases",hold_id="retire-pressure-hold",evidence_sha256_hex=h("release-hold"),
+       released_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert db.execute(sql(ret,"COMPLETABLE_SQL"),("pressure-targets",)).fetchall()
+assert not db.execute(sql(ret,"COMPLETABLE_SQL"),("second-target",)).fetchall()
+lost_charge=pending_occupancy("K")
+before=capacity()[0]
+retire_generation("N","recovery_proven")
+assert capacity()[0]<before and pending_occupancy("K")==lost_charge
+retire_generation("other","recovery_proven")
+assert db.execute(sql(ret,"COMPLETABLE_SQL"),("second-target",)).fetchall()
+assert pending_occupancy("K")==lost_charge
+assert scalar("SELECT COUNT(*) FROM v2_shadow_incident_resolutions WHERE incident_id='loss-K'")==0
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded'")==0
+assert capacity()[1]==3*GIB and capacity()[3]<8*GIB
+live["attempt"]("R0","seal","-p207-after-exact-release")
+db.execute("ROLLBACK TO shared_fixture")
+db.execute("RELEASE shared_fixture")
+clock[0]=start
+print("P2-07 shared pressure: exact 5 GiB + protected 3 GiB, distinct-domain targets, exact K exclusion, fresh lookup/drain, stage order, scope isolation and absence release passed")
+
+with checkpoint("wave2_reconstruction"):
+    r="w2-reconstruct"
+    capability(1,2)
+    reserve(1,r,small,i1)
+    stage=attempt(1,r,"D0","staging")
+    seal=attempt(1,r,"D0","seal")
+    stale_task=live_stage_task(r,"D0",1,stage)
+    other=attempt(1,r,"R0","staging",suffix="-active",finish=False)
+    live_stage_task(r,"R0",1,other)
+    precommit_loss("w2-sink-only",r)
+    old_set=record("v2_shadow_attempt_sets","reservation_id=? AND ordinal='D0' AND revision=1",(r,))
+    insert("v2_shadow_attempt_sets",**(old_set|dict(revision=2,kind="sink_only",incident_id="w2-sink-only",
+           retained_cipher_attempt_id=seal,created_at_ms=now())))
+    final_copy(1,r,"D0",2,reuse=seal)
+    resolve_loss("w2-sink-only",r)
+    reconstruct(r,3,"w2-reconstruction-loss")
+    clock[0]+=780001
+    with checkpoint("wave1_reconstruction"):
+        capability(1,1)
+        arm_both()
+        assert selected(r)=={}
+    arm_both()
+    assert selected(r)=={} # A task on the old revision has not finished.
+    db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id=?",(now(),stale_task))
+    assert selected(r,repair=False)=={}
+    assert selected(r)=={stage:"superseded_revision"} # Same revision stage precedes seal.
+    # The slot CAS already requires reconciliation. Simulate a stale
+    # reconciliation read separately, with the authoritative tables intact.
+    db.execute("CREATE TEMP TABLE v2_shadow_grant_reconciliations AS SELECT * FROM main.v2_shadow_grant_reconciliations")
+    db.execute("DELETE FROM temp.v2_shadow_grant_reconciliations WHERE grant_id=?",("grant-"+stage,))
+    assert selected(r)=={}
+    db.execute("DROP TABLE temp.v2_shadow_grant_reconciliations")
+    retire_copy(stage,"superseded_revision")
+    assert selected(r)=={} # Revision 2's retained ciphertext reference is still open.
+    db.execute("UPDATE v2_shadow_copy_references SET released_at_ms=? WHERE attempt_id=?",(now(),seal))
+    clock[0]+=659999
+    assert selected(r)=={}
+    clock[0]+=1
+    p=record("v2_shadow_object_plan","reservation_id=? AND ordinal='D0'",(r,))
+    insert("v2_shadow_replacement_capacity",reservation_id=r,ordinal="D0",revision=3,
+           planned_bytes=p["plaintext_bytes"]+p["ciphertext_bytes"],expected_capacity_revision=capacity()[-1],allocated_at_ms=now())
+    new_stage=attempt(1,r,"D0","staging",revision=3,finish=False)
+    live_stage_task(r,"D0",3,new_stage)
+    assert selected(r)=={seal:"superseded_revision"} # Other ordinal, newer stage and its un-drained grant.
+    with checkpoint("worker_superseded_start"):
+        worker_start(*worker_decision(seal,"superseded_revision"))
+    retire_copy(seal,"superseded_revision")
+
+    with checkpoint("wave2_dead_drain"):
+        finish_attempt(new_stage,"dead_uncertain")
+        db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id IN (SELECT task_id FROM v2_shadow_task_specs WHERE reservation_id=?)",(now(),r))
+        late=scalar("SELECT late_write_ends_at_ms FROM v2_shadow_attempts WHERE attempt_id=?",new_stage)
+        clock[0]=late+DAY-1
+        assert selected(r,repair=False)=={}
+        clock[0]+=1
+        assert selected(r,repair=False)=={new_stage:"dead_orphan"}
+        inspection=orphan_inspection(new_stage,"w2-dead-exact")
+        insert("v2_shadow_retirement_inspections",**inspection)
+        # Releasing an attempt on the current reconstruction may preserve
+        # its preallocation. Only the exact physical occupancy is asserted.
+        retire_copy(new_stage,"dead_orphan",inspection=inspection["inspection_id"])
+        assert scalar("SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id=?",new_stage)==now()
+
+    finish_attempt(new_stage)
+    final_copy(1,r,"D0",3,reuse=attempt(1,r,"D0","seal",revision=3))
+    resolve_loss("w2-reconstruction-loss",r)
+    pin=precommit_read(r,3)
+    with checkpoint("wave1_precommit"):
+        capability(1,1)
+        assert read_scope(r,"D0",pin) is None
+    finish_attempt(other,"dead_uncertain")
+    db.execute("UPDATE task_attempts SET finished_at_ms=? WHERE task_id IN (SELECT task_id FROM v2_shadow_task_specs WHERE reservation_id=?)",(now(),r))
+    final_copy(1,r,"R0")
+    commit(r,1)
+    qualify(1,marker_anchor(1,r),"w2-reconstructed-drill",[r])
+    with checkpoint("wave1_repaired_scrub"):
+        capability(1,1)
+        assert read_scope(r,"D0") is None and read_scope(r,"R0") is not None
+        assert not any(row[1:4]==(r,1,"D0") for row in due(24))
+    scrub_full_reads(r,3)
+    assert selected(r)=={}
+    clock[0]+=780001
+    assert selected(r,repair=False)[new_stage]=="recovery_proven"
+print("P2-07 Wave 2 reconstruction: fenced old stage and seal drain with newer work, dead-orphan drain and exact repaired reads passed")
+
+with checkpoint("wave2_incident"):
+    k,r,incident="w2-K","w2-successor","w2-K-loss"
+    capability(1,2)
+    reserve(1,k,small,i1)
+    for ordinal in small:final_copy(1,k,ordinal)
+    commit(k,1)
+    marker_anchor(1,k)
+    assert any(row[1]==k for row in due(24,now()+7*DAY))
+    affected_stage=k+"-D0-staging-1"
+    clock[0]+=780001
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id=?",k)==0
+    insert("v2_shadow_loss_incidents",incident_id=incident,enrollment_id=enrollment(1),affected_reservation_id=k,
+           affected_proof_id="proof-"+k,kind="committed_loss",lost_before_qualification=1,evidence_sha256_hex=h(incident),
+           confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    insert("v2_shadow_repair_source_pins",pin_id="pin-"+incident,incident_id=incident,affected_reservation_id=k,
+           source_manifest_sha256_hex=h("source-"+k),source_pin_sha256_hex=h("pin-"+incident),
+           logical_membership_root_sha256=h("members-"+k),namespace_root_sha256=h("namespace-"+k),
+           verification_sha256_hex=h("source-"+incident),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+    arm_both()
+    reserve(1,r,small,repair=(incident,k))
+    for ordinal in small:final_copy(1,r,ordinal)
+    pin=precommit_read(r,1)
+    with checkpoint("wave1_successor_precommit"):
+        capability(1,1)
+        assert read_scope(r,"D0",pin) is None
+    assert selected(k)=={}
+    reject(lambda:resolve_loss(incident,r),"qualified successor")
+    commit(r,1,repair=(incident,k))
+    assert selected(k)=={}
+    reject(lambda:resolve_loss(incident,r),"qualified successor")
+    anchor=marker_anchor(1,r)
+    batch_id="w2-repair-drill"
+    drill_batch(1,anchor,batch_id,[r])
+    drill_mode(1,batch_id,"api_clean_restore","offline-a",[r],(k,incident))
+    assert selected(k)=={}
+    reject(lambda:resolve_loss(incident,r),"qualified successor")
+    drill_mode(1,batch_id,"local_dir_restore","offline-b",[r],(k,incident))
+    assert selected(k)=={} # Dual qualification is insufficient during open loss.
+    resolve_loss(incident,r)
+    assert read_scope(k,"D0") is None
+    assert all(row[1]!=k for row in due(24,now()+7*DAY))
+    scrub_full_reads(r,1)
+    clock[0]+=59999
+    assert selected(k)=={}
+    clock[0]+=1
+    assert selected(k,repair=False)=={} and selected(k)[affected_stage]=="incident_superseded"
+    assert selected(r)=={} # The successor's own writes have not drained.
+    with checkpoint("wave1_incident"):
+        capability(1,1)
+        assert selected(k)=={} and read_scope(r,"D0") is None and all(row[1]!=r for row in due(24))
+
+    target=one(sql(ret,"INCIDENT_LOOKUP_SCOPE_SQL"),incident,k,enrollment(1))[1]
+    assert target==r
+    assert not db.execute(sql(ret,"INCIDENT_LOOKUP_SCOPE_SQL"),(incident,r,enrollment(1))).fetchall()
+    for target_id in (k,target):
+        lookup="lookup-"+target_id
+        db.execute(sql(ret,"LOOKUP_INSERT_SQL"),(lookup,affected_stage,1,h("target-"+target_id),
+                   h("receipt-"+target_id),now(),target_id))
+    reject(lambda:worker_decision(affected_stage,"incident_superseded",incident,"lookup-"+k),"typed eligibility")
+    reject(lambda:worker_decision(affected_stage,"incident_superseded",None,"lookup-"+target),"CHECK constraint failed")
+    with checkpoint("worker_incident_start"):
+        decision,digest=worker_decision(affected_stage,"incident_superseded",incident,"lookup-"+target)
+        assert one("SELECT incident_id,reservation_id FROM v2_shadow_retirement_decisions JOIN v2_shadow_retirement_lookups USING(lookup_id) WHERE decision_id=?",decision)==(incident,target)
+        worker_start(decision,digest)
+    charge=pending_occupancy(k)
+    before=capacity()[0]
+    assert charge>0 and capacity()[3]<=8*GIB
+    retire_generation(k,"incident_superseded",incident)
+    assert pending_occupancy(k)==0 and capacity()[0]==before-charge and capacity()[3]<8*GIB
+    clock[0]+=720001
+    assert selected(r,repair=False)[r+"-D0-staging-1"]=="recovery_proven"
+    insert("v2_shadow_drill_batch_completions",batch_id=batch_id,completed_at_ms=now(),evidence_sha256_hex=h("complete-"+batch_id),audit_reason=AUDIT)
+    repaired="w2-accepted-precommit"
+    reserve(1,repaired,small,i2)
+    ciphertext=final_copy(1,repaired,"D0")
+    final_copy(1,repaired,"R0")
+    precommit_loss("w2-acceptance-loss",repaired)
+    slot=record("v2_shadow_attempt_sets","reservation_id=? AND ordinal='D0' AND revision=1",(repaired,))
+    insert("v2_shadow_attempt_sets",**(slot|dict(revision=2,kind="sink_only",incident_id="w2-acceptance-loss",
+           retained_cipher_attempt_id=ciphertext,created_at_ms=now())))
+    final_copy(1,repaired,"D0",2,reuse=ciphertext)
+    resolve_loss("w2-acceptance-loss",repaired)
+    commit(repaired,1)
+    qualify(1,marker_anchor(1,repaired),"w2-accepted-precommit-drill",[repaired])
+    insert("v2_shadow_wave2_acceptances",enrollment_id=enrollment(1),successor_reservation_id=r,precommit_reservation_id=repaired,
+           acceptance_sha256_hex=h("w2-acceptance"),accepted_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    db.execute("UPDATE v2_shadow_capabilities SET early_retirement_enabled=1,revision=revision+1,updated_at_ms=? WHERE enrollment_id=?",(now(),enrollment(1)))
+    hdr=arm_both()
+    early="w2-enabled-early"
+    reserve(1,early,{"D0":1024,"R0":512},i3)
+    final_copy(1,early,"D0")
+    early_stage=early+"-D0-staging-1"
+    with checkpoint("late_write"):
+        precommit_read(early,1)
+        clock[0]=scalar("SELECT late_write_ends_at_ms FROM v2_shadow_attempts WHERE attempt_id=?",early_stage)+659999
+        assert not selected(early,2)
+        clock[0]+=2
+        assert one(sql(ret,"EARLY_LOOKUP_SQL"),early,1,now()-1,now()-1800000,now(),"D0",1)[7] is None
+    clock[0]+=780001
+    assert not selected(early,2) # Missing ordinal pin.
+    pin=precommit_read(early,1)
+    assert one("SELECT class FROM v2_shadow_retirement_class_candidates WHERE attempt_id=?",early_stage)==("early",)
+    assert selected(early)=={}
+    lookup="early-lookup"
+    assert selected(early,2)=={early_stage:"early"}
+    with checkpoint("other_ordinal"):
+        attempt(1,early,"R0","staging",suffix="-live",finish=False)
+        assert selected(early,2)=={early_stage:"early"}
+    def early_read(revision=1):
+        return one(sql(ret,"EARLY_LOOKUP_SQL"),early,revision,now()-1,now()-1800000,now(),"D0",1)
+    assert early_read(2)[7] is None
+    row=early_read()
+    assert row[6:9]==(pin,"precommit-"+early,h("receipt-precommit-"+early))
+    assert not scalar("SELECT COUNT(*) FROM v2_shadow_scrub_schedule WHERE reservation_id=?",early)
+    clock[0]+=60000
+    # Snapshot the unstarted reservation for a real scheduled event.
+    save_shadow("shadow-early",hdr,snapshot=True)
+    db.execute(sql(ret,"EARLY_INSERT_SQL"),(lookup,early_stage,1,h("early-target"),h(lookup),now(),early,row[8]))
+    decision,digest=worker_decision(early_stage,"early",lookup=lookup)
+    live_start=worker_start(decision,digest,level=2)
+    for kind in ("source","integrity","retirement"):
+        with checkpoint("hold"):
+            insert("v2_shadow_holds",hold_id="race",enrollment_id=enrollment(1),kind=kind,
+                   scope_digest_hex=h(kind),opened_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+            assert live_start(2) is None
+    with checkpoint("epoch"):
+        db.execute("UPDATE control_hold_state SET hold_epoch=hold_epoch+1,updated_at_ms=?",(now(),))
+        assert live_start(2) is None
+    with checkpoint("stale"):
+        clock[0]+=1800000
+        assert one(sql(ret,"EARLY_LOOKUP_SQL"),early,1,0,now()-1800000,now(),"D0",1)[7] is None
+    assert pending_occupancy(early)>0 and live_start(2)==(1,)
+
+print("P2-07 Wave 2 committed loss: exact successor lookup, qualification and delay, early pin, grant, post-drain verification and live fences passed")
+
+r="abandoned-worker"
+reserve(1,r,{"D0":1024,"R0":512},i1)
+stage=attempt(1,r,"D0","staging")
+seal=attempt(1,r,"D0","seal")
+abandon(r)
+hdr=arm_both()
+clock[0]+=780001
+retire_copy(stage,"abandoned")
+before=capacity()[0]
+seq,chain=one("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1")
+assert seq==1
+o=record("v2_shadow_occupancy","attempt_id=?",(seal,))
+out.joinpath("shadow-abandoned-key").write_text(o["physical_key"])
+out.joinpath("shadow-abandoned.bin").write_bytes(b"x"*o["reserved_bytes"])
+out.joinpath("shadow-abandoned-meta.json").write_text(compact(dict(attempt_id=seal,before=before,bytes=o["reserved_bytes"])))
+save_shadow("shadow-abandoned",hdr)
+print("P2-07 exact abandoned ciphertext fixture ready")
+
+# A real-clock expired lease on an otherwise exactly disarmed fence. The
+# still-charged abandoned ciphertext proves disabled maintenance cannot
+# acquire a new lease or execute retirement.
+clock[0]+=120001
+disarmed=dict(state="disarmed",epoch=2,nonce_sha256_hex=h("fixture-disarmed-nonce"),allowlist_sha256_hex=h(compact([])))
+digest=h(compact(disarmed))
+insert("v2_shadow_fence_transitions",transition_id="fixture-disarm",from_epoch=1,from_nonce_sha256_hex=hdr["nonce_sha256_hex"],from_external_sha256_hex=h(compact(hdr)),
+       to_epoch=2,to_nonce_sha256_hex=disarmed["nonce_sha256_hex"],to_state="disarmed",to_external_sha256_hex=digest,
+       allowlist_sha256_hex=disarmed["allowlist_sha256_hex"],request_sha256_hex=h("fixture-disarm"),actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+insert("v2_shadow_fence_transition_acks",transition_id="fixture-disarm",external_etag="local-disarmed-etag",external_sha256_hex=digest,acknowledged_at_ms=now())
+db.execute("UPDATE v2_shadow_retirement_authority SET epoch=2,nonce_sha256_hex=?,state='disarmed',external_fence_sha256_hex=?,updated_at_ms=?,audit_reason=?",
+           (disarmed["nonce_sha256_hex"],digest,now(),AUDIT))
+db.execute("UPDATE v2_shadow_retirement_lock SET lease_id='crashed-disabled',lease_expires_at_ms=?,free_since_ms=0",(now()+90000,))
+save_shadow("shadow-disarmed-expired-lock",disarmed)
+db.close()
+
+# Exact verified old ciphertext with a new reconstruction stage still live.
+load_shadow_fixture(s)
+capability(1,2)
+r="superseded-worker"
+reserve(1,r,{"D0":1024,"R0":512},i1)
+stage=attempt(1,r,"D0","staging")
+seal=attempt(1,r,"D0","seal")
+reconstruct(r,2,"superseded-worker-loss")
+hdr=arm_both()
+clock[0]+=780001
+retire_copy(stage,"superseded_revision")
+p=record("v2_shadow_object_plan","reservation_id=? AND ordinal='D0'",(r,))
+insert("v2_shadow_replacement_capacity",reservation_id=r,ordinal="D0",revision=2,
+       planned_bytes=p["plaintext_bytes"]+p["ciphertext_bytes"],expected_capacity_revision=capacity()[-1],allocated_at_ms=now())
+with checkpoint("local_replacement_seed"):
+    new_stage=attempt(1,r,"D0","staging",revision=2,finish=False)
+    assert selected(r)=={seal:"superseded_revision"}
+    replacement=record("v2_shadow_attempts","attempt_id=?",(new_stage,))
+    grant=record("v2_shadow_attempt_grants","attempt_id=?",(new_stage,))
+o=record("v2_shadow_occupancy","attempt_id=?",(seal,))
+out.joinpath("shadow-superseded-meta.json").write_text(compact(dict(attempt_id=seal,key=o["physical_key"],replacement=replacement,grant=grant)))
+out.joinpath("shadow-superseded.bin").write_bytes(b"x"*o["reserved_bytes"])
+save_shadow("shadow-superseded",hdr)
+db.close()
+
+# Dead orphans require a real one-day lifecycle drain, not a manufactured
+# release. Rebuild the same isolated base on an older synthetic clock;
+# retain all birth identities and advance only that clock before starts.
+older=s.replace("int(time.time()*1000)-2_000_000", "int(time.time()*1000)-92_400_000")
+assert older!=s
+load_shadow_fixture(older)
+old_now=now()
+db.commit()
+old_base=sqlite3.connect(":memory:")
+db.backup(old_base)
+
+def restore_old_base():
+    db.commit()
+    old_base.backup(db)
+    clock[0]=old_now
+
+def dead_seal(n,reservation,ordinal,suffix=""):
+    stage=attempt(n,reservation,ordinal,"staging")
+    aid=attempt(n,reservation,ordinal,"seal",suffix=suffix,finish=False)
+    finish_attempt(aid,"dead_uncertain")
+    return stage,aid
+
+# Canary starvation fixture: two absent staging attempts, one previously
+# absence-confirmed but not yet lifecycle-released, the other stuck in
+# delete_started. A third committed exact ciphertext must progress even
+# when both staging inventories still contain an upload. The local runtime
+# returns explicit nonempty inventories (never contacts R2 over the network).
+pending="stage-D0"
+stuck=live["attempt"]("R0","stage","-stuck")
+progress=live["attempt"]("R0","seal","-progress")
+body=b"local exact canary retry residue"
+clock[0]+=3_700_000
+for aid in (pending,stuck,progress):
+    db.execute("UPDATE v2_write_attempts SET state='dead',dead_at_ms=?,dead_reason='upload_deadline_expired' WHERE attempt_id=?",(now(),aid))
+    a=record("v2_write_attempts","attempt_id=?",(aid,))
+    insert("v2_temp_copy_retirements",attempt_id=aid,dataset_id=a["dataset_id"],generation_seq=1,ordinal=a["logical_object_id"],**{"class":"dead_orphan"},
+           bucket=a["bucket"],physical_key=a["physical_key"],incarnation_id=a["incarnation_id"],state="candidate",created_at_ms=now(),
+           r2_etag=hashlib.md5(body,usedforsecurity=False).hexdigest() if aid==progress else None,encoded_bytes=len(body) if aid==progress else 0)
+
+def canary_commit(aid):
+    he,pe=one("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1")
+    db.execute("UPDATE v2_temp_copy_retirements SET state='retire_committed',hold_epoch=?,policy_epoch=?,decision_digest_hex=?,retire_committed_at_ms=? WHERE attempt_id=?",
+               (he,pe,h("canary-fair-"+aid),now(),aid))
+
+for aid in (pending,stuck):canary_commit(aid)
+clock[0]+=660001
+db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='fixture-canary-fair',lease_expires_at_ms=?,free_since_ms=0",(now()+120000,))
+chain=ZERO
+for seq,aid in enumerate((pending,stuck),1):
+    prev=chain
+    decision=h("canary-fair-"+aid)
+    chain=hashlib.sha256(bytes.fromhex(prev)+bytes.fromhex(decision)).hexdigest()
+    insert("v2_temp_retirement_fence_log",fence_seq=seq,attempt_id=aid,decision_digest_hex=decision,prev_chain=prev,chain_hash=chain,
+           created_at_ms=now(),executor_lease_id="fixture-canary-fair")
+    if aid==pending:
+        db.execute("UPDATE v2_temp_copy_retirements SET state='absent_confirmed',absent_confirmed_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",(now(),h("prior-staging-absence"),aid))
+db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=?",(now(),))
+clock[0]=old_now+DAY+5_000_000
+# Refresh only the local fixture's ordinary sink health metadata after
+# the one-day wait; all immutable plan, attempt and retirement rows remain.
+db.execute("UPDATE v2_archive_sink_inventory SET observed_at_ms=?,updated_at_ms=? WHERE sink_id='gdrive-canary'",(now(),now()))
+db.execute("UPDATE credential_health SET last_probe_ok_at_ms=?,observer_seen_at_ms=?,updated_at_ms=?,last_observation_request_id=? WHERE grant_id='gdrive-grant-1'",(now(),now(),now(),h("fresh-canary-health")))
+canary_commit(progress)
+clock[0]+=660001
+assert one("SELECT base_eligible,dead_eligible FROM v2_temp_retirement_eligibility WHERE attempt_id=?",progress)==(1,1)
+assert scalar("SELECT released_at_ms FROM v2_occupancy WHERE attempt_id=?",pending) is None
+out.joinpath("canary-shadow-no-starvation-fence.json").write_text(compact(dict(state="armed",epoch=1,fence_seq=2,chain_hash=chain)))
+keys={aid:scalar("SELECT physical_key FROM v2_write_attempts WHERE attempt_id=?",aid) for aid in (pending,stuck,progress)}
+out.joinpath("canary-shadow-no-starvation-meta.json").write_text(compact(dict(pending=pending,stuck=stuck,progress=progress,keys=keys)))
+out.joinpath("canary-shadow-no-starvation.bin").write_bytes(body)
+db.commit()
+with sqlite3.connect(out/"canary-shadow-no-starvation.sqlite") as dest:db.backup(dest)
+restore_old_base()
+
+# Unacknowledged absent shadow start, invalidated by the control hold
+# epoch before ack. Keep a scoped hold open so the first recovery tick
+# settles only the old start, without immediately making a new decision.
+reserve(1,"orphan-worker",small,i1)
+orphan_stage,orphan=dead_seal(1,"orphan-worker","D0")
+abandon("orphan-worker")
+hdr=arm_both()
+clock[0]=old_now+DAY+5_000_000
+retire_copy(orphan_stage,"abandoned")
+o=record("v2_shadow_occupancy","attempt_id=?",(orphan,))
+assert [row[6] for row in candidates()]==[orphan]
+inspection="unacknowledged-absent-inspection"
+insert("v2_shadow_retirement_inspections",inspection_id=inspection,attempt_id=orphan,bucket=o["bucket"],physical_key=o["physical_key"],
+       incarnation_id=o["incarnation_id"],head_state="absent",r2_etag=None,observed_bytes=0,observation_sha256_hex=h(inspection),observed_at_ms=now())
+en=enrollment(1)
+he,pe=one("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1")
+decision="unacknowledged-absent-decision"
+insert("v2_shadow_retirement_decisions",decision_id=decision,attempt_id=orphan,**{"class":"dead_orphan"},incident_id=None,
+       bucket=o["bucket"],physical_key=o["physical_key"],incarnation_id=o["incarnation_id"],r2_etag=None,encoded_bytes=0,inspection_id=inspection,
+       epoch=1,nonce_sha256_hex=hdr["nonce_sha256_hex"],hold_revision=scalar("SELECT revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en),
+       control_hold_epoch=he,control_policy_epoch=pe,policy_revision=scalar("SELECT revision FROM v2_shadow_current_policies WHERE enrollment_id=?",en),
+       capability_revision=scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en),
+       token_grant_revision=None,token_expires_at_ms=None,token_observed_at_ms=None,lookup_id=None,decision_sha256_hex=h(decision),decided_at_ms=now(),audit_reason=AUDIT)
+db.execute("UPDATE v2_shadow_retirement_lock SET lease_id='crashed-orphan-start',lease_expires_at_ms=?,free_since_ms=0",(now()+90000,))
+seq,prev=one("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1")
+seq+=1
+chain=hashlib.sha256(bytes.fromhex(prev)+bytes.fromhex(h(decision))).hexdigest()
+insert("v2_shadow_retirement_fence_log",fence_seq=seq,decision_id=decision,previous_chain_sha256_hex=prev,chain_sha256_hex=chain,
+       lease_id="crashed-orphan-start",started_at_ms=now())
+db.execute("UPDATE control_hold_state SET hold_epoch=hold_epoch+1,updated_at_ms=? WHERE singleton=1",(now(),))
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_live WHERE decision_id=?",decision)==0
+reject(lambda:insert("v2_shadow_fence_acknowledgements",fence_seq=seq,chain_sha256_hex=chain,epoch=1,nonce_sha256_hex=hdr["nonce_sha256_hex"],external_etag="stale-ack",acknowledged_at_ms=now()),"exact live start")
+reject(lambda:insert("credential_refresh_interlocks",refresh_op_id="orphan-k4",grant_id="grant-1",sink_id="gdrive-shadow-1",account_id="account-1",endpoint_generation="endpoint-1",base_grant_revision=1,phase="intent",created_at_ms=now(),updated_at_ms=now()),"unresolved shadow retirement")
+insert("v2_shadow_holds",hold_id="orphan-retry-hold",enrollment_id=en,kind="retirement",scope_digest_hex=h("orphan-hold"),opened_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+out.joinpath("shadow-orphan-unack-meta.json").write_text(compact(dict(attempt_id=orphan,key=o["physical_key"],decision_id=decision,inspection_id=inspection,fence_seq=seq)))
+save_shadow("shadow-orphan-unack",hdr,(seq-1,prev))
+restore_old_base()
+
+# A malformed but schema-accepted physical suffix is the oldest candidate
+# in lane one. Lane two and the next canonical lane-one copy must progress;
+# repeated noncanonical inspections modify one cursor and one warning only.
+reserve(1,"rotate-one",small,i1)
+bad_stage,bad=dead_seal(1,"rotate-one","D0","-noncanonical")
+good_stage,good=dead_seal(1,"rotate-one","R0")
+abandon("rotate-one")
+reserve(2,"rotate-two",small,j1)
+other_stage,other=dead_seal(2,"rotate-two","D0")
+abandon("rotate-two")
+hdr=arm_both()
+clock[0]=old_now+DAY+5_000_000
+for stage in (bad_stage,good_stage,other_stage):retire_copy(stage,"abandoned")
+assert [row[6] for row in candidates()]==[bad,other,good]
+out.joinpath("shadow-cursor-rotation-meta.json").write_text(compact(dict(bad=bad,good=good,other=other,
+    bad_key=scalar("SELECT physical_key FROM v2_shadow_occupancy WHERE attempt_id=?",bad))))
+save_shadow("shadow-cursor-rotation",hdr)
+old_base.close()
+db.close()
+print("P2-07 review fixtures: disabled stale lease, canary nonempty multipart, unacknowledged absent orphan, noncanonical cursor rotation")
+PYSHADOW
+(cd apps/control-worker && worker-build --release --out-dir "$state/worker-code" >/dev/null)
+wrangler="$repo/apps/control-worker/node_modules/.bin/wrangler"
+# Wrangler's local one-shot CLI can leave its parent process alive after
+# a successful Workerd write. Use the same pinned Miniflare dependency
+# directly for disposable D1/R2 fixture I/O; the scheduled Worker itself
+# still executes in the real local runtime.
+cat >"$state/local-fixture.cjs" <<'JSLOCAL'
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const [repo, persist, action, object, flag, file] = process.argv.slice(2);
+const { Miniflare, Response } = require(require.resolve("miniflare", {
+  paths: [require("node:fs").realpathSync(path.join(repo, "apps/control-worker/node_modules/wrangler"))]
+}));
+const [bucket, ...parts] = (object || "").split("/");
+const key = parts.join("/");
+
+// Exercise the actual compiled Worker with a local-only outbound S3
+// inventory stub. Wrangler's ordinary --test-scheduled cases below use
+// the same Workerd runtime; only this scenario needs a synthetic response
+// to the exact signed multipart inventory request. Never use real R2
+// credentials, resolve the fake endpoint, or permit other outbound I/O.
+async function scheduledFence() {
+  const early = action === "shadow-early";
+  let tokenLifetime = 60000;
+  const cfg = JSON.parse(await fs.readFile(object, "utf8"));
+  const meta = JSON.parse(await fs.readFile(flag, "utf8"));
+  const expected = new Set(early ? [] : [meta.keys[meta.pending], meta.keys[meta.stuck]]);
+  const seen = new Set();
+  let unexpected = 0;
+  const root = path.dirname(cfg.main);
+  const mf = new Miniflare({
+    name: cfg.name,
+    compatibilityDate: cfg.compatibility_date,
+    modulesRoot: root,
+    modules: [
+      { type: "ESModule", path: path.join(root, "acceptance.mjs"), contents: `
+        import Control from "./index.js";
+        export * from "./index.js";
+        export default class extends Control {
+          async fetch(request) {
+            if (new URL(request.url).pathname === "/__scheduled") {
+              await this.scheduled({ cron: "* * * * *", scheduledTime: Date.now(), noRetry() {} });
+              return new Response("Ran local scheduled event");
+            }
+            return super.fetch(request);
+          }
+        }
+      ` },
+      { type: "ESModule", path: cfg.main },
+      { type: "CompiledWasm", path: path.join(root, "index_bg.wasm") }
+    ],
+    defaultPersistRoot: path.join(persist, "v3"),
+    d1Databases: { CONTROL_DB: "phase1-fence-local-test" },
+    r2Buckets: { V2_STAGING_R2: "carrack-v2-staging-apac-tokyo", V2_CIPHERTEXT_R2: "carrack-v2-ciphertext-apac-tokyo" },
+    durableObjects: { AGENT_SOCKET: { className: "AgentSocket", useSQLite: true }, BROWSER_STATE_STREAM: { className: "BrowserStateStream", useSQLite: true } },
+    bindings: {
+      ...cfg.vars,
+      ...(early ? {
+        CARRACK_V2_SHADOW_REPAIR_ENABLED:"true", CARRACK_V2_SHADOW_EARLY_RETIREMENT_ENABLED:"true",
+        BYTE_MOVER_ADMIN_TOKEN:"synthetic-status-only"
+      } : {}),
+      CARRACK_R2_ACCOUNT_ID: "0".repeat(32),
+      CARRACK_R2_ENDPOINT: "https://inventory.fixture.invalid",
+      CARRACK_V2_STAGING_R2_APAC_TOKYO_BUCKET: "carrack-v2-staging-apac-tokyo",
+      CARRACK_V2_STAGING_R2_APAC_TOKYO_PARENT_ACCESS_KEY_ID: "synthetic-local-inventory-access",
+      CARRACK_V2_STAGING_R2_APAC_TOKYO_PARENT_SECRET_ACCESS_KEY: "synthetic-local-inventory-secret"
+    },
+    serviceBindings: early ? {V2_BYTE_MOVER: async request => {
+      if(request.method !== "GET" || new URL(request.url).pathname !== "/api/v1/sink-accounts/google_drive/account-1")
+        throw new Error("Unexpected retirement service request");
+      return Response.json({account_id:"account-1",sink_id:"gdrive-shadow-1",grant_id:"grant-1",
+        endpoint_generation:"endpoint-1",drive_id:"drive-1",root_folder_id:"root-1",grant_revision:1,
+        access_expires_at_ms:Date.now()+tokenLifetime,observed_at_ms:Date.now(),has_access_token:true,activity_busy:false});
+    }} : {},
+    outboundService: async request => {
+      const url = new URL(request.url);
+      const prefix = url.searchParams.get("prefix");
+      if (request.method !== "GET" || url.origin !== "https://inventory.fixture.invalid" ||
+          url.pathname !== "/carrack-v2-staging-apac-tokyo" || !url.searchParams.has("uploads") ||
+          !expected.has(prefix) || !request.headers.has("authorization")) {
+        unexpected++;
+        return new Response("Unexpected local outbound operation", { status: 503 });
+      }
+      seen.add(prefix);
+      if(early) return new Response(`<ListMultipartUploadsResult><Prefix>${prefix}</Prefix><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>`);
+      return new Response(`<ListMultipartUploadsResult><Prefix>${prefix}</Prefix><IsTruncated>false</IsTruncated><Upload><Key>${prefix}</Key><UploadId>synthetic-open-mpu</UploadId></Upload></ListMultipartUploadsResult>`,
+        { headers: { "content-type": "application/xml" } });
+    }
+  });
+  try {
+    if (early) {
+      const assert = require("node:assert/strict");
+      const db = await mf.getD1Database("CONTROL_DB");
+      const where = " WHERE reservation_id='w2-enabled-early'";
+      const copies = (await db.prepare("SELECT * FROM v2_shadow_occupancy"+where).all()).results;
+      assert.equal(copies.length,2);
+      const bucket = c => mf.getR2Bucket(c.bucket.includes("staging")?"V2_STAGING_R2":"V2_CIPHERTEXT_R2");
+      await (await mf.getR2Bucket("V2_CIPHERTEXT_R2")).put("control/v2-shadow-fence.json",JSON.stringify(meta));
+      for(const c of copies) {
+        if(c.bucket.includes("staging")) expected.add(c.physical_key);
+        await (await bucket(c)).put(c.physical_key,Buffer.alloc(c.reserved_bytes,120));
+      }
+      const tick = async () => assert.equal(await (await mf.dispatchFetch("http://local/__scheduled")).text(),"Ran local scheduled event");
+      const charge = async () => (await db.prepare("SELECT charged_bytes FROM v2_shadow_shared_capacity").first()).charged_bytes;
+      const before = await charge();
+      await tick();
+      assert.equal(await db.prepare("SELECT 1 FROM v2_shadow_retirement_decisions WHERE class='early'").first(),null);
+      assert.equal(await charge(),before);
+      for(const c of copies) assert(await (await bucket(c)).head(c.physical_key));
+      tokenLifetime=3600000;
+      for(let i=0;i<4;i++) await tick();
+      for(const c of copies) {
+        assert.equal(await (await bucket(c)).head(c.physical_key),null);
+        const proof = await db.prepare("SELECT d.class,a.multipart_empty_complete,a.completed_session_provenance FROM v2_shadow_absence_receipts a JOIN v2_shadow_retirement_fence_log l USING(fence_seq) JOIN v2_shadow_retirement_decisions d USING(decision_id) WHERE a.attempt_id=?").bind(c.attempt_id).first();
+        const staging = Number(c.bucket.includes("staging"));
+        assert.deepEqual(proof,{class:"early",multipart_empty_complete:staging,completed_session_provenance:1-staging});
+      }
+      assert.equal(seen.size,1);
+      assert.equal(unexpected,0);
+      assert.equal(await charge(),before-copies.reduce((sum,c)=>sum+c.reserved_bytes,0));
+      return;
+    }
+    const result = await mf.dispatchFetch("http://local/__scheduled");
+    if (!result.ok || (await result.text()) !== "Ran local scheduled event") throw new Error("local scheduled event failed");
+    if (unexpected || seen.size !== expected.size) throw new Error("Did not observe both exact nonempty multipart inventories");
+  } finally {
+    await mf.dispose();
+  }
+}
+
+(async () => {
+  if (action === "canary-fairness" || action === "shadow-early") { await scheduledFence(); return; }
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response(null); } }",
+    defaultPersistRoot: path.join(persist, "v3"),
+    ...(action === "init"
+      ? { d1Databases: { DB: "phase1-fence-local-test" } }
+      : { r2Buckets: { BUCKET: bucket } })
+  });
+  try {
+    if (action === "init") {
+      const db = await mf.getD1Database("DB");
+      await db.exec("CREATE TABLE probe_init(id INTEGER)");
+      return;
+    }
+    if (!["carrack-v2-staging-apac-tokyo", "carrack-v2-ciphertext-apac-tokyo"].includes(bucket) || !key) {
+      throw new Error("unexpected local fixture bucket/key");
+    }
+    const r2 = await mf.getR2Bucket("BUCKET");
+    if (action === "put" && flag === "--file") {
+      const data = await fs.readFile(file);
+      const result = await r2.put(key, data);
+      if (!result || result.size !== data.length) throw new Error("fixture put did not complete");
+    } else if (action === "get" && flag === "--file") {
+      const result = await r2.get(key);
+      if (!result) { process.exitCode = 1; return; }
+      await fs.writeFile(file, Buffer.from(await result.arrayBuffer()));
+    } else if (action === "delete" && !flag) {
+      await r2.delete(key);
+    } else {
+      throw new Error("unexpected local fixture operation");
+    }
+  } finally {
+    await mf.dispose();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+JSLOCAL
+
+token="synthetic-local-fence-operator-0123456789"
+nonce="synthetic-local-fence-nonce-0123456789ab"
+nonce_sha="$(printf '%s' "$nonce" | sha256sum | cut -d' ' -f1)"
+staging="carrack-v2-staging-apac-tokyo"
+ciphertext="carrack-v2-ciphertext-apac-tokyo"
+stage_key="$(jq -er .stage_key "$state/fixtures/fixture-keys.json")"
+latest_stage_key="$(jq -er .latest_stage_key "$state/fixtures/fixture-keys.json")"
+cipher_key="$(jq -er .cipher_key "$state/fixtures/fixture-keys.json")"
+printf 'local wrong identity' >"$state/wrong.bin"
+printf 'unrelated local sentinel' >"$state/sentinel.bin"
+
+setup() {
+  local name="$1" fixture="$2" armed="$3"
+  echo "Local fence case: $name"
+  dir="$state/$name"
+  mkdir -p "$dir"
+  config="$dir/wrangler.json"
+  persist="$dir/persist"
+  local datasets='[]'
+  [[ "$armed" != yes ]] || datasets='["canary-v2-google-001"]'
+  jq -nc --arg main "$state/worker-code/index.js" --arg t "$token" --arg nonce "$nonce" --arg datasets "$datasets" '{
+    name:"carrack-v2-phase1-fence-local",main:$main,compatibility_date:"2026-03-01",
+    d1_databases:[{binding:"CONTROL_DB",database_name:"phase1-fence-local",database_id:"phase1-fence-local-test"}],
+    durable_objects:{bindings:[{name:"AGENT_SOCKET",class_name:"AgentSocket"},{name:"BROWSER_STATE_STREAM",class_name:"BrowserStateStream"}]},
+    migrations:[{tag:"local-only",new_sqlite_classes:["AgentSocket","BrowserStateStream"]}],
+    r2_buckets:[{binding:"V2_STAGING_R2",bucket_name:"carrack-v2-staging-apac-tokyo"},{binding:"V2_CIPHERTEXT_R2",bucket_name:"carrack-v2-ciphertext-apac-tokyo"}],
+    vars:{CARRACK_ENVIRONMENT:"development",CONTROL_API_TOKEN:$t,CARRACK_CONTAINER_LAUNCH_ENABLED:"false",
+      CARRACK_CATALOG_TRANSFER_PLANNING_ENABLED:"false",CARRACK_V2_CANARY_DATASET_ID:"canary-v2-google-001",
+      CARRACK_V2_TEMP_RETIREMENT_DATASETS:$datasets,CARRACK_V2_TEMP_RETIREMENT_EPOCH:"1",
+      CARRACK_V2_TEMP_RETIREMENT_NONCE:$nonce,CARRACK_V2_GC_EXTERNAL_ENABLED:"false",
+      CARRACK_V2_STAGING_R2_BUCKET_NAME:"carrack-v2-staging-apac-tokyo",CARRACK_V2_CIPHERTEXT_R2_BUCKET_NAME:"carrack-v2-ciphertext-apac-tokyo"}
+  }' >"$config"
+  # One verified local layout is enough for all independent fixtures.
+  # Avoid repeated Wrangler CLI workerd startup/port races.
+  if [[ ! -d "$state/d1-layout" ]]; then
+    mkdir -p "$persist"
+    timeout -k 5s 45s node "$state/local-fixture.cjs" "$repo" "$persist" init >/dev/null
+    mapfile -t dbs < <(find "$persist/v3/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+    test "${#dbs[@]}" = 1
+    python3 - "${dbs[0]}" <<'PYINIT'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    assert c.execute("PRAGMA quick_check").fetchone()==("ok",)
+    assert c.execute("SELECT name FROM sqlite_master WHERE name='probe_init'").fetchone()==("probe_init",)
+PYINIT
+    cp -a "$persist/v3/d1" "$state/d1-layout"
+  else
+    mkdir -p "$persist/v3"
+    cp -a "$state/d1-layout" "$persist/v3/d1"
+  fi
+  mapfile -t dbs < <(find "$persist/v3/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+  test "${#dbs[@]}" = 1
+  python3 - "$state/fixtures/$fixture.sqlite" "${dbs[0]}" "$nonce_sha" "$armed" <<'PY'
+import sqlite3,sys,time
+with sqlite3.connect(sys.argv[1]) as source,sqlite3.connect(sys.argv[2]) as dest:
+    source.backup(dest)
+    if sys.argv[4]=="yes":
+        dest.execute("INSERT INTO v2_temp_retirement_authority VALUES(1,1,?,?,'Local exact fence authority')",(sys.argv[3],int(time.time()*1000)))
+    dest.commit()
+    dest.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+PY
+  local_r2 put "$staging/unrelated-sentinel" --file "$state/sentinel.bin" >/dev/null
+  local_r2 put "$ciphertext/unrelated-sentinel" --file "$state/sentinel.bin" >/dev/null
+}
+local_r2() {
+  timeout -k 5s 90s node "$state/local-fixture.cjs" "$repo" "$persist" "$@"
+}
+local_d1() {
+  # Only the disposable test database, with the Worker stopped.
+  python3 - "${dbs[0]}" "$1" <<'PYD1'
+import json,sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    c.row_factory=sqlite3.Row
+    if sys.argv[2].lstrip().upper().startswith("SELECT"):
+        rows=[dict(r) for r in c.execute(sys.argv[2])]
+    else:
+        c.executescript(sys.argv[2])
+        rows=[]
+    print(json.dumps([{"results":rows}]))
+PYD1
+}
+start_worker() {
+  # Another local Workerd can claim the ephemeral port between the
+  # socket probe and Wrangler binding it. Retry only this startup race.
+  for _ in 1 2 3; do
+    if start_worker_once; then return 0; fi
+    stop_worker
+    grep -q 'Address already in use' "$dir/worker.log" || return 1
+  done
+  return 1
+}
+start_worker_once() {
+  local port
+  port="$(python3 -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')" || return 1
+  base="http://127.0.0.1:$port"
+  setsid "$wrangler" dev --config "$config" --local --persist-to "$persist" --ip 127.0.0.1 --port "$port" --inspector-port 0 --test-scheduled --show-interactive-dev-session=false >"$dir/worker.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 60); do
+    if ! kill -0 "$pid" 2>/dev/null; then return 1; fi
+    if curl -fsS --max-time 2 -H "Authorization: Bearer $token" "$base/api/v1/v2-cf-data-plane/temp-retirement/status" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+get_status() { curl -fsS --max-time 15 -H "Authorization: Bearer $token" "$base/api/v1/v2-cf-data-plane/temp-retirement/status"; }
+post_route() {
+  curl -fsS --max-time 30 -H "Authorization: Bearer $token" -H 'content-type: application/json'     -H "Idempotency-Key: $1" -d "$3" "$base/api/v1/v2-cf-data-plane/$2"
+}
+schedule() { curl -fsS --max-time 35 "$base/__scheduled?cron=*+*+*+*+*" >/dev/null; }
+assert_sentinels() {
+  local_r2 get "$staging/unrelated-sentinel" --file "$dir/sentinel-staging.bin" >/dev/null
+  local_r2 get "$ciphertext/unrelated-sentinel" --file "$dir/sentinel-cipher.bin" >/dev/null
+  cmp "$state/sentinel.bin" "$dir/sentinel-staging.bin"
+  cmp "$state/sentinel.bin" "$dir/sentinel-cipher.bin"
+}
+
+shadow_enabled() {
+  jq --arg enabled "$1" '.vars.CARRACK_V2_SHADOW_RETIREMENT_ENABLED=$enabled' "$config" >"$dir/shadow-config.json"
+  mv "$dir/shadow-config.json" "$config"
+}
+select_case() {
+  dir="$state/$1"
+  config="$dir/wrangler.json"
+  persist="$dir/persist"
+  mapfile -t dbs < <(find "$persist/v3/d1" -name '*.sqlite' ! -name metadata.sqlite -type f)
+  test "${#dbs[@]}" = 1
+}
+wait_shadow_drain() {
+  # Real D1 time, not a backdated lock. Other acceptance cases normally
+  # complete the wait; only sleep the remaining part of the 120s drain.
+  local seconds
+  seconds="$(python3 - "$1" <<'PYDRAIN'
+import math,sys,time
+print(max(0,math.ceil((int(sys.argv[1])+120000-time.time()*1000)/1000)))
+PYDRAIN
+)"
+  test "$seconds" -le 121
+  if (( seconds > 0 )); then sleep "$seconds"; fi
+}
+shadow_fixture_epoch() {
+  # P2-11 owns the shadow transition route. Here, on a stopped disposable
+  # Worker only, exercise the exact D1 disarm/rearm guard and external
+  # document/ack sequence, then let the real status path prove rollback.
+  local target="$1"
+  local_r2 get "$ciphertext/control/v2-shadow-fence.json" --file "$dir/shadow-prior.json" >/dev/null
+  python3 - "${dbs[0]}" "$dir/shadow-prior.json" "$dir/shadow-target.json" "$target" <<'PYEPOCH'
+import hashlib,json,re,sqlite3,sys,time
+from pathlib import Path
+def digest(v):return hashlib.sha256(json.dumps(v,separators=(",",":")).encode()).hexdigest()
+with sqlite3.connect(sys.argv[1]) as db:
+    prior=json.loads(Path(sys.argv[2]).read_text())
+    a=prior["header"]
+    assert db.execute("SELECT state,epoch,nonce_sha256_hex,external_fence_sha256_hex FROM v2_shadow_retirement_authority").fetchone()==(a["state"],a["epoch"],a["nonce_sha256_hex"],digest(a))
+    assert db.execute("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone()==(prior["fence_seq"],prior["chain_sha256_hex"])
+    sql=re.search(r'const DRAINED_LOCK_SQL\s*:\s*&str\s*=\s*"([^"]*)"',Path("apps/control-worker/src/cf_v2_phase1_retirement.rs").read_text()).group(1)
+    assert db.execute(sql).fetchone()==(1,),"shadow disarm_ready lock/start gate remained blocked"
+    now=int(time.time()*1000)
+    epoch=a["epoch"]+1
+    nonce=digest("local-orphan-reconciled-epoch-"+str(epoch))
+    allow=[]
+    if sys.argv[4]=="armed":
+        for en,rev in db.execute("SELECT enrollment_id,revision FROM v2_shadow_capabilities ORDER BY enrollment_id"):
+            db.execute("INSERT INTO v2_shadow_retirement_allowlist VALUES(?,?,?,?,?)",(en,epoch,nonce,rev,"Local exact reconciled-start rearm"))
+            allow.append(dict(enrollment_id=en,capability_revision=rev))
+    header=dict(state=sys.argv[4],epoch=epoch,nonce_sha256_hex=nonce,allowlist_sha256_hex=digest(allow))
+    tid=f"local-orphan-epoch-{epoch}"
+    db.execute("INSERT INTO v2_shadow_fence_transitions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (tid,a["epoch"],a["nonce_sha256_hex"],digest(a),epoch,nonce,header["state"],digest(header),header["allowlist_sha256_hex"],digest(tid),"local-fixture","Local exact settled-start fence transition",now))
+    Path(sys.argv[3]).write_text(json.dumps(prior|{"header":header},separators=(",",":")))
+PYEPOCH
+  local_r2 put "$ciphertext/control/v2-shadow-fence.json" --file "$dir/shadow-target.json" >/dev/null
+  local_d1 "INSERT INTO v2_shadow_fence_transition_acks
+      SELECT transition_id,'local-exact-fixture-etag',to_external_sha256_hex,CAST(round(unixepoch('now','subsec')*1000) AS INTEGER)
+      FROM v2_shadow_pending_fence_transitions;
+    UPDATE v2_shadow_retirement_authority SET
+      epoch=(SELECT to_epoch FROM v2_shadow_pending_fence_transitions),nonce_sha256_hex=(SELECT to_nonce_sha256_hex FROM v2_shadow_pending_fence_transitions),
+      state=(SELECT to_state FROM v2_shadow_pending_fence_transitions),external_fence_sha256_hex=(SELECT to_external_sha256_hex FROM v2_shadow_pending_fence_transitions),
+      updated_at_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER),audit_reason='Local exact settled-start fence acknowledgement' WHERE singleton=1" >/dev/null
+}
+
+setup shadow-early shadow-early no
+shadow_enabled true
+local_r2 shadow-early "$config" "$state/fixtures/shadow-early-fence.json" >"$dir/worker.log" 2>&1
+assert_sentinels
+
+# Disabled maintenance must reclaim an expired lease without touching any
+# payload, fence epoch, log or fresh lease. Even status is read-only.
+setup shadow-disabled-expired-lock shadow-disarmed-expired-lock no
+shadow_enabled false
+shadow_key="$(cat "$state/fixtures/shadow-abandoned-key")"
+shadow_attempt="$(jq -er .attempt_id "$state/fixtures/shadow-abandoned-meta.json")"
+local_r2 put "$ciphertext/control/v2-shadow-fence.json" --file "$state/fixtures/shadow-disarmed-expired-lock-fence.json" >/dev/null
+local_r2 put "$ciphertext/$shadow_key" --file "$state/fixtures/shadow-abandoned.bin" >/dev/null
+start_worker
+get_status | jq -e '.shadow_retirement_rollback_safe==false' >/dev/null
+stop_worker
+local_d1 "SELECT lease_id,lease_expires_at_ms,free_since_ms FROM v2_shadow_retirement_lock" | jq -e '.[0].results[0]|.lease_id=="crashed-disabled" and .lease_expires_at_ms>0 and .free_since_ms==0' >/dev/null
+start_worker
+schedule
+get_status | jq -e '.shadow_retirement_rollback_safe==false' >/dev/null
+stop_worker
+disabled_free_since="$(local_d1 "SELECT lease_id,lease_expires_at_ms,free_since_ms FROM v2_shadow_retirement_lock" | jq -er '.[0].results[0]|select(.lease_id==null and .lease_expires_at_ms==0 and .free_since_ms>0)|.free_since_ms')"
+local_d1 "SELECT COUNT(*) AS count FROM v2_shadow_retirement_fence_log" | jq -e '.[0].results[0].count==1' >/dev/null
+local_d1 "SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$shadow_attempt'" | jq -e '.[0].results[0].released_at_ms==null' >/dev/null
+
+# A non-acknowledged absent orphan interrupted by a control epoch bump
+# must retain a reappeared HEAD. Once HEAD is absent again, a new expired-
+# start reconciliation clears K4 and the irreversible-start drain, but
+# does NOT release occupancy or create a stale acknowledgement.
+setup shadow-orphan-unack shadow-orphan-unack no
+shadow_enabled true
+orphan_meta="$state/fixtures/shadow-orphan-unack-meta.json"
+shadow_orphan="$(jq -er .attempt_id "$orphan_meta")"
+shadow_orphan_key="$(jq -er .key "$orphan_meta")"
+orphan_seq="$(jq -er .fence_seq "$orphan_meta")"
+local_r2 put "$ciphertext/control/v2-shadow-fence.json" --file "$state/fixtures/shadow-orphan-unack-fence.json" >/dev/null
+local_r2 put "$ciphertext/$shadow_orphan_key" --file "$state/wrong.bin" >/dev/null
+start_worker
+schedule
+schedule
+stop_worker
+local_d1 "SELECT (SELECT COUNT(*) FROM v2_shadow_started_retirements WHERE fence_seq=$orphan_seq) AS started,
+  (SELECT COUNT(*) FROM v2_shadow_fence_acknowledgements WHERE fence_seq=$orphan_seq) AS ack,
+  (SELECT COUNT(*) FROM v2_shadow_fence_start_reconciliations WHERE fence_seq=$orphan_seq) AS reconciled,
+  (SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$shadow_orphan') AS released" \
+  | jq -e '.[0].results[0]|.started==1 and .ack==0 and .reconciled==0 and .released==null' >/dev/null
+local_r2 get "$ciphertext/$shadow_orphan_key" --file "$dir/reappeared.bin" >/dev/null
+cmp "$state/wrong.bin" "$dir/reappeared.bin"
+if local_r2 get "$ciphertext/control/v2-shadow-retained-starts/$orphan_seq.json" --file "$dir/unexpected-abandonment.json" >/dev/null 2>&1; then
+  echo "Reappeared orphan HEAD must not authorize start reconciliation" >&2; exit 1
+fi
+# Only the disposable fixture changes the externally observed HEAD.
+local_r2 delete "$ciphertext/$shadow_orphan_key" >/dev/null
+start_worker
+schedule
+stop_worker
+local_d1 "SELECT r.r2_etag,r.encoded_bytes,r.lease_id!=l.lease_id AS new_lease,r.reconciled_at_ms-l.started_at_ms AS elapsed,
+  (SELECT COUNT(*) FROM v2_shadow_started_retirements) AS started,
+  (SELECT COUNT(*) FROM v2_shadow_fence_acknowledgements WHERE fence_seq=$orphan_seq) AS ack,
+  (SELECT COUNT(*) FROM v2_shadow_absence_receipts WHERE attempt_id='$shadow_orphan') AS absences,
+  (SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$shadow_orphan') AS released
+  FROM v2_shadow_fence_start_reconciliations r JOIN v2_shadow_retirement_fence_log l USING(fence_seq) WHERE r.fence_seq=$orphan_seq" \
+  | jq -e '.[0].results[0]|.r2_etag==null and .encoded_bytes==0 and .new_lease==1 and .elapsed>=90000 and .started==0 and .ack==0 and .absences==0 and .released==null' >/dev/null
+local_r2 get "$ciphertext/control/v2-shadow-retained-starts/$orphan_seq.json" --file "$dir/orphan-abandonment.json" >/dev/null
+jq -e --arg id "$shadow_orphan" --argjson seq "$orphan_seq" '.head==null and .copy.attempt_id==$id and .fence_seq==$seq' "$dir/orphan-abandonment.json" >/dev/null
+# The same account can now enter and pre-dispatch abort a synthetic K4
+# refresh; this was rejected in the fixture while the old start existed.
+local_d1 "INSERT INTO credential_refresh_interlocks(refresh_op_id,grant_id,sink_id,account_id,endpoint_generation,base_grant_revision,phase,created_at_ms,updated_at_ms)
+  VALUES('orphan-k4','grant-1','gdrive-shadow-1','account-1','endpoint-1',1,'intent',CAST(round(unixepoch('now','subsec')*1000) AS INTEGER),CAST(round(unixepoch('now','subsec')*1000) AS INTEGER));
+  UPDATE credential_refresh_interlocks SET phase='interlock_armed',updated_at_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER) WHERE refresh_op_id='orphan-k4';
+  UPDATE credential_refresh_interlocks SET phase='fenced_aborted',updated_at_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER),cleared_at_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER) WHERE refresh_op_id='orphan-k4'" >/dev/null
+orphan_free_since="$(local_d1 "SELECT free_since_ms FROM v2_shadow_retirement_lock WHERE lease_id IS NULL AND lease_expires_at_ms=0" | jq -er '.[0].results[0].free_since_ms')"
+
+# Canary uses its full independent wave despite both a skipped dead
+# absence and a stuck started row. Prove both actual inventory requests
+# saw nonempty MPU pages, and the committed exact ciphertext was deleted.
+setup canary-shadow-no-starvation canary-shadow-no-starvation yes
+shadow_enabled true
+canary_meta="$state/fixtures/canary-shadow-no-starvation-meta.json"
+canary_progress="$(jq -er .progress "$canary_meta")"
+canary_pending="$(jq -er .pending "$canary_meta")"
+canary_stuck="$(jq -er .stuck "$canary_meta")"
+canary_progress_key="$(jq -er '.keys[.progress]' "$canary_meta")"
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/canary-shadow-no-starvation-fence.json" >/dev/null
+local_r2 put "$ciphertext/$canary_progress_key" --file "$state/fixtures/canary-shadow-no-starvation.bin" >/dev/null
+local_r2 canary-fairness "$config" "$canary_meta" >"$dir/worker.log" 2>&1
+local_d1 "SELECT r.attempt_id,r.state,o.released_at_ms FROM v2_temp_copy_retirements r JOIN v2_occupancy o USING(attempt_id)" \
+  | jq -e --arg pending "$canary_pending" --arg stuck "$canary_stuck" --arg progress "$canary_progress" '.[0].results|any(.[];.attempt_id==$pending and .state=="absent_confirmed" and .released_at_ms==null) and any(.[];.attempt_id==$stuck and .state=="delete_started" and .released_at_ms==null) and any(.[];.attempt_id==$progress and .state=="absent_confirmed" and .released_at_ms>0)' >/dev/null
+if local_r2 get "$ciphertext/$canary_progress_key" --file "$dir/unexpected.bin" >/dev/null 2>&1; then
+  echo "Canary committed cleanup starved behind blocked MPU work" >&2; exit 1
+fi
+assert_sentinels
+echo "P2-07 review: independent canary wave progresses behind two nonempty staging inventories"
+
+# Noncanonical work rotates behind a healthy copy in the same enrollment
+# while another enrollment drains. Repeated blocked ticks preserve the
+# single durable warning and cursor row, with no idle spend/audit growth.
+setup shadow-cursor-rotation shadow-cursor-rotation no
+shadow_enabled true
+rotation_meta="$state/fixtures/shadow-cursor-rotation-meta.json"
+bad_copy="$(jq -er .bad "$rotation_meta")"
+good_copy="$(jq -er .good "$rotation_meta")"
+other_copy="$(jq -er .other "$rotation_meta")"
+bad_key="$(jq -er .bad_key "$rotation_meta")"
+local_r2 put "$ciphertext/control/v2-shadow-fence.json" --file "$state/fixtures/shadow-cursor-rotation-fence.json" >/dev/null
+local_r2 put "$ciphertext/$bad_key" --file "$state/wrong.bin" >/dev/null
+start_worker
+schedule
+stop_worker
+local_d1 "SELECT attempt_id,released_at_ms FROM v2_shadow_occupancy WHERE attempt_id IN ('$bad_copy','$good_copy','$other_copy')" \
+  | jq -e --arg bad "$bad_copy" --arg good "$good_copy" --arg other "$other_copy" '.[0].results|any(.[];.attempt_id==$bad and .released_at_ms==null) and any(.[];.attempt_id==$good and .released_at_ms==null) and any(.[];.attempt_id==$other and .released_at_ms>0)' >/dev/null
+python3 - "${dbs[0]}" "$state/fixtures/shadow-candidates.sql" "$good_copy" "$bad_copy" <<'PYROTATE'
+import sqlite3,sys,time
+from pathlib import Path
+with sqlite3.connect(sys.argv[1]) as db:
+    assert [row[6] for row in db.execute(Path(sys.argv[2]).read_text(),(int(time.time()*1000),0))]==sys.argv[3:]
+PYROTATE
+start_worker
+schedule
+stop_worker
+local_d1 "SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$good_copy'" | jq -e '.[0].results[0].released_at_ms>0' >/dev/null
+cursor_before="$(local_d1 "SELECT last_inspected_at_ms FROM v2_shadow_retirement_cursors WHERE attempt_id='$bad_copy'" | jq -er '.[0].results[0].last_inspected_at_ms')"
+rotation_counts="$(local_d1 "SELECT (SELECT COUNT(*) FROM audit_events) AS audits,(SELECT COUNT(*) FROM audit_events WHERE action='shadow_retirement_noncanonical' AND resource_id='$bad_copy') AS warnings,
+  (SELECT COUNT(*) FROM v2_shadow_spend_ledger) AS spend,(SELECT COUNT(*) FROM v2_shadow_retirement_cursors) AS cursors")"
+jq -e '.[0].results[0].warnings==1' <<<"$rotation_counts" >/dev/null
+start_worker
+schedule
+schedule
+schedule
+stop_worker
+local_d1 "SELECT last_inspected_at_ms FROM v2_shadow_retirement_cursors WHERE attempt_id='$bad_copy'" | jq -e --argjson before "$cursor_before" '.[0].results|length==1 and .[0].last_inspected_at_ms>$before' >/dev/null
+test "$(local_d1 "SELECT (SELECT COUNT(*) FROM audit_events) AS audits,(SELECT COUNT(*) FROM audit_events WHERE action='shadow_retirement_noncanonical' AND resource_id='$bad_copy') AS warnings,
+  (SELECT COUNT(*) FROM v2_shadow_spend_ledger) AS spend,(SELECT COUNT(*) FROM v2_shadow_retirement_cursors) AS cursors")" = "$rotation_counts"
+local_d1 "SELECT (SELECT COUNT(*) FROM v2_shadow_retirement_decisions WHERE attempt_id='$bad_copy') AS decisions,released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$bad_copy'" | jq -e '.[0].results[0]|.decisions==0 and .released_at_ms==null' >/dev/null
+local_r2 get "$ciphertext/$bad_key" --file "$dir/bad-retained.bin" >/dev/null
+cmp "$state/wrong.bin" "$dir/bad-retained.bin"
+assert_sentinels
+echo "P2-07 review: noncanonical rotation, cross-enrollment cleanup and bounded cursor/audit/spend passed"
+
+# Precommit published copies are not scrub failures or retirement candidates.
+setup precommit-not-ready precommit yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/precommit-fence.json" >/dev/null
+start_worker
+schedule
+get_status | jq -e '[.state_counts[].count]|all(.==0)' >/dev/null
+get_status | jq -e 'all(.holds[];.kind!="scrub_failure")' >/dev/null
+stop_worker
+assert_sentinels
+
+# Wrong pre-start ETag: quarantine without physical deletion.
+setup wrong-etag prestart-latest-stage yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/prestart-latest-stage-fence.json" >/dev/null
+local_r2 put "$staging/$latest_stage_key" --file "$state/wrong.bin" >/dev/null
+start_worker
+schedule
+get_status | jq -e 'any(.state_counts[];.state=="quarantined" and .count==1) and any(.holds[];.kind=="retirement_fence")' >/dev/null
+get_status | jq -e 'any(.quarantined_decisions[]; .attempt_id=="stage-R0" and (.decision_digest_hex|length)==64 and (.physical_key|length)>0)' >/dev/null
+stop_worker
+local_d1 "SELECT resource_id,json_extract(detail_json,'$.decision_digest_hex') AS decision FROM audit_events WHERE action='v2_temp_retirement_quarantined'" \
+  | jq -e 'any(.[0].results[]; .resource_id=="stage-R0" and (.decision|length)==64)' >/dev/null
+local_r2 get "$staging/$latest_stage_key" --file "$dir/still-present.bin" >/dev/null
+cmp "$state/wrong.bin" "$dir/still-present.bin"
+assert_sentinels
+
+# Rewind or loss of a previously acknowledged D1 head stops all deletion.
+setup rewind prestart-stage yes
+jq '.fence_seq=1 | .chain_hash=("ab"*32)' "$state/fixtures/prestart-stage-fence.json" >"$dir/rewound-fence.json"
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$dir/rewound-fence.json" >/dev/null
+local_r2 put "$staging/$stage_key" --file "$state/wrong.bin" >/dev/null
+start_worker
+schedule
+get_status | jq -e '.fence_log_match==false and any(.holds[];.kind=="retirement_fence")' >/dev/null
+stop_worker
+local_r2 get "$staging/$stage_key" --file "$dir/still-present.bin" >/dev/null
+cmp "$state/wrong.bin" "$dir/still-present.bin"
+
+# Initial create-only external fence and live disarm with no enabled datasets.
+setup initialize prestart-stage no
+start_worker
+post_route local-init-fence-001 temp-retirement:initialize '{"epoch":1,"audit_reason":"Local initial fence fixture"}' | jq -e '.state=="armed" and .fence_seq==0' >/dev/null
+get_status | jq -e '.fence.state=="armed" and .fence_log_match==true and .enabled_datasets==[]' >/dev/null
+post_route local-disarm-fence-001 temp-retirement:disarm "$(jq -nc '{expected_epoch:1,expected_fence_seq:0,expected_chain_hash:("0"*64),audit_reason:"Local disarm fixture"}')" | jq -e '.fence.state=="disarmed"' >/dev/null
+get_status | jq -e '.fence.state=="disarmed" and .delete_started_count==0' >/dev/null
+stop_worker
+
+# First exact physical delete after D1 append and conditional external PUT.
+setup first-delete prestart-cipher yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/prestart-cipher-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+schedule
+get_status | jq -e '.fence_log_match==true and .fence.fence_seq==3 and any(.state_counts[];.state=="absent_confirmed" and .count>=3)' >/dev/null
+stop_worker
+if local_r2 get "$ciphertext/$cipher_key" --file "$dir/unexpected.bin" >/dev/null 2>&1; then
+  echo "Exact local ciphertext was not deleted" >&2
+  exit 1
+fi
+local_d1 "SELECT released_at_ms FROM v2_occupancy WHERE attempt_id='seal-R0'" | jq -e '.[0].results[0].released_at_ms>0' >/dev/null
+assert_sentinels
+
+# Interrupted D1 append (one ahead of external fence) must reconcile the
+# exact chain before removing the same published ciphertext key.
+setup interrupted started-cipher yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/prestart-cipher-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+get_status | jq -e '.one_pending_append==true' >/dev/null
+schedule
+get_status | jq -e '.fence_log_match==true and .fence.fence_seq==3 and any(.state_counts[];.state=="absent_confirmed" and .count>=3)' >/dev/null
+stop_worker
+if local_r2 get "$ciphertext/$cipher_key" --file "$dir/unexpected.bin" >/dev/null 2>&1; then
+  echo "Reconciled local exact ciphertext still exists" >&2
+  exit 1
+fi
+assert_sentinels
+
+# CRITICAL: a durable started decision is not a permanent authorization to
+# delete a surviving object after recovery authority/hold changes.
+setup started-held started-cipher yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/prestart-cipher-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+local_d1 "INSERT INTO retention_holds(retention_hold_id,scope_kind,scope_id,reason,created_by,created_at_ms)
+ VALUES('late-hold','dataset','canary-v2-google-001','Synthetic hold after delete-start','fixture',CAST(round(unixepoch('now','subsec')*1000) AS INTEGER))" >/dev/null
+start_worker
+schedule
+get_status | jq -e '.fence_log_match==true and .delete_started_count==1' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+# Simulate a previously dispatched DELETE whose response was lost. The
+# HEAD-only reconciler may acknowledge absence despite the hold.
+local_r2 delete "$ciphertext/$cipher_key" >/dev/null
+start_worker
+post_route local-held-absence-001 temp-retirement/status:reconcile '{"audit_reason":"Synthetic late-hold absence reconciliation"}' | jq -e '.confirmed==1 and .deleted==0' >/dev/null
+stop_worker
+assert_sentinels
+
+# Disarm serializes with the irreversible pending append and acknowledges
+# its exact chain while staying disarmed. No physical delete is reachable.
+setup disarm-pending started-cipher yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/prestart-cipher-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+disarm_body="$(jq -c '{expected_epoch:.epoch,expected_fence_seq:.fence_seq,expected_chain_hash:.chain_hash,audit_reason:"Local interrupted append disarm"}' "$state/fixtures/prestart-cipher-fence.json")"
+post_route local-disarm-pending-001 temp-retirement:disarm "$disarm_body" | jq -e '.fence.state=="disarmed" and .fence.fence_seq==3' >/dev/null
+post_route local-disarm-pending-001 temp-retirement:disarm "$disarm_body" | jq -e '.fence.state=="disarmed"' >/dev/null
+get_status | jq -e '.fence_log_match and .pending_transition==null and .delete_started_count==1' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+
+# A crash after durable disarm intent but before its external CAS is also
+# recoverable. Reconcile only the exact recorded predecessor ETag.
+setup disarm-crash-prior started-cipher yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/started-cipher-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+prior_etag="$(get_status | jq -er .fence.etag)"
+stop_worker
+prior="$(jq -c '.' "$state/fixtures/started-cipher-fence.json")"
+target="$(jq -c '.state="disarmed"' "$state/fixtures/started-cipher-fence.json")"
+chain="$(jq -er .chain_hash <<<"$target")"
+local_d1 "UPDATE v2_temp_retirement_executor_lock SET lease_id='crash-disarm',lease_expires_at_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER)+120000,free_since_ms=0;
+ INSERT INTO v2_temp_fence_transitions(transition_id,request_sha256_hex,kind,from_epoch,to_epoch,to_nonce_sha256_hex,prior_fence_json,prior_etag,target_fence_json,target_fence_seq,target_chain_hash,created_at_ms,audit_reason,created_lease_id)
+ VALUES('local-disarm-intent','$(printf 'd%.0s' {1..64})','disarm',1,1,'$nonce_sha','$prior','$prior_etag','$target',3,'$chain',CAST(round(unixepoch('now','subsec')*1000) AS INTEGER),'Local interrupted disarm intent','crash-disarm');
+ UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER)" >/dev/null
+start_worker
+get_status | jq -e '.fence.state=="armed" and .pending_transition.kind=="disarm" and (.fence_log_match|not)' >/dev/null
+post_route local-disarm-intent-reconcile temp-retirement/status:reconcile '{"audit_reason":"Recover exact pending disarm intent"}' | jq -e '.deleted==0 and .confirmed==0' >/dev/null
+get_status | jq -e '.fence.state=="disarmed" and .pending_transition==null and .fence_log_match and .delete_started_count==1' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+
+nonce2="synthetic-local-fence-next-nonce-0123456789"
+nonce2_sha="$(printf '%s' "$nonce2" | sha256sum | cut -d' ' -f1)"
+config_epoch2() {
+  jq --arg nonce "$nonce2" '.vars.CARRACK_V2_TEMP_RETIREMENT_DATASETS="[]" | .vars.CARRACK_V2_TEMP_RETIREMENT_EPOCH="2" | .vars.CARRACK_V2_TEMP_RETIREMENT_NONCE=$nonce' "$config" >"$dir/new-config.json"
+  mv "$dir/new-config.json" "$config"
+}
+# Forward rearm accepts a genuinely expired crashed lock and a disarmed
+# one-ahead append; it preserves the started row, unlike rollback.
+setup rearm-expired started-expired-lock yes
+config_epoch2
+jq '.state="disarmed"' "$state/fixtures/prestart-cipher-fence.json" >"$dir/disarmed.json"
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$dir/disarmed.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+get_status | jq -e '.lock_free_for_ms>=120000 and .one_pending_append and .delete_started_count==1' >/dev/null
+rearm_body="$(jq -c '{previous_epoch:1,epoch:2,expected_fence_seq:.fence_seq,expected_chain_hash:.chain_hash,audit_reason:"Local forward rearm after expired crash"}' "$dir/disarmed.json")"
+post_route local-rearm-expired-001 temp-retirement:rearm "$rearm_body" | jq -e '.fence.state=="armed" and .fence.epoch==2 and .fence.fence_seq==3' >/dev/null
+get_status | jq -e '.fence_log_match and .pending_transition==null and .delete_started_count==1 and .enabled_datasets==[] and .configured_epoch==2 and .nonce_configured' >/dev/null
+forward_hold="$(post_route local-forward-fence-hold-001 admission-holds:open '{"kind":"retirement_fence","scope":"dataset","dataset_id":"canary-v2-google-001","reason":"Synthetic interrupted forward recovery","audit_reason":"Local fence recovery test"}' | jq -er .hold_id)"
+post_route local-forward-fence-clear-001 admission-holds:clear "$(jq -nc --arg id "$forward_hold" '{hold_id:$id,audit_reason:"Local exact forward rearm and HEAD verified"}')" | jq -e '.state=="cleared"' >/dev/null
+
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+
+# Simulate the exact persisted state after the external rearm CAS, before
+# atomic D1 completion. The next audited reconciliation finishes forward.
+setup rearm-crash started-cipher yes
+config_epoch2
+prior="$(jq -c '.state="disarmed"' "$state/fixtures/started-cipher-fence.json")"
+target="$(jq -c '.epoch=2' "$state/fixtures/started-cipher-fence.json")"
+chain="$(jq -er .chain_hash <<<"$target")"
+printf '%s' "$target" >"$dir/target.json"
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$dir/target.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+local_d1 "UPDATE v2_temp_retirement_executor_lock SET lease_id='crash-transition',lease_expires_at_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER)+120000,free_since_ms=0;
+ INSERT INTO v2_temp_fence_transitions(transition_id,request_sha256_hex,kind,from_epoch,to_epoch,to_nonce_sha256_hex,prior_fence_json,prior_etag,target_fence_json,target_fence_seq,target_chain_hash,created_at_ms,audit_reason,created_lease_id)
+ VALUES('local-crash-intent','$(printf 'c%.0s' {1..64})','rearm',1,2,'$nonce2_sha','$prior','prior-etag','$target',3,'$chain',CAST(round(unixepoch('now','subsec')*1000) AS INTEGER),'Local interrupted rearm proof','crash-transition');
+ UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=CAST(round(unixepoch('now','subsec')*1000) AS INTEGER)" >/dev/null
+start_worker
+get_status | jq -e '.fence_log_match==false and .pending_transition.kind=="rearm" and .d1_epoch==1 and .fence.epoch==2' >/dev/null
+post_route local-rearm-reconcile-001 temp-retirement/status:reconcile '{"audit_reason":"Local resume interrupted epoch promotion"}' | jq -e '.deleted==0 and .confirmed==0' >/dev/null
+get_status | jq -e '.fence_log_match and .pending_transition==null and .d1_epoch==2 and .delete_started_count==1' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+
+# Quarantine cannot be cleared for an unknown object. An audited exact
+# nondestructive identity recheck permits the candidate to be reconsidered.
+setup quarantine-resolution prestart-cipher yes
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/prestart-cipher-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/wrong.bin" >/dev/null
+start_worker
+schedule
+get_status | jq -e 'any(.state_counts[];.state=="quarantined" and .count==1)' >/dev/null
+decision="$(get_status | jq -er '.quarantined_decisions[]|select(.attempt_id=="seal-R0").decision_digest_hex')"
+disarm_body="$(get_status | jq -c '.fence|{expected_epoch:.epoch,expected_fence_seq:.fence_seq,expected_chain_hash:.chain_hash,audit_reason:"Local quarantine disarm"}')"
+post_route local-quarantine-disarm-001 temp-retirement:disarm "$disarm_body" >/dev/null
+stop_worker
+qbody="$(jq -nc --arg d "$decision" '{expected_decision_digest_hex:$d,audit_reason:"Local exact quarantine identity recheck"}')"
+start_worker
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'content-type: application/json' -H 'Idempotency-Key: local-quarantine-wrong-001' --data-binary "$qbody" "$base/api/v1/v2-cf-data-plane/temp-retirements/seal-R0:resolve-quarantine")" = 409
+stop_worker
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+post_route local-quarantine-exact-001 temp-retirements/seal-R0:resolve-quarantine "$qbody" | jq -e '.state=="candidate" and .deleted==0' >/dev/null
+get_status | jq -e 'all(.state_counts[]; .state!="quarantined" or .count==0)' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+
+# An expired pinned token must never authorize a physical retry, and K4
+# must remain fenced until the started decision's outcome is acknowledged.
+refresh_body='{"refresh_op_id":"local-expired-k4","grant_id":"gdrive-grant-1","sink_id":"gdrive-canary","account_id":"gdrive-acct-1","endpoint_generation":"gdrive-canary-eg1","base_grant_revision":1}'
+refresh_status() {
+  curl -sS --max-time 20 -o "$dir/k4-response.json" -w '%{http_code}' -H "Authorization: Bearer $token" \
+    -H 'content-type: application/json' -d "$refresh_body" "$base/api/v1/v2-cf-data-plane/refresh-interlocks"
+}
+abandon_body() {
+  get_status | jq -ce '.started_decisions[]|select(.attempt_id=="seal-R0")|{expected_decision_digest_hex:.decision_digest_hex,expected_start_fence_seq:.fence_seq,audit_reason:"Local expired started decision retain recovery"}'
+}
+abandon_status() {
+  curl -sS --max-time 30 -o "$dir/abandon-response.json" -w '%{http_code}' -H "Authorization: Bearer $token" \
+    -H 'content-type: application/json' -H "Idempotency-Key: $1" -d "$2" \
+    "$base/api/v1/v2-cf-data-plane/temp-retirements/seal-R0:abandon-started"
+}
+disable_allowlist() {
+  jq '.vars.CARRACK_V2_TEMP_RETIREMENT_DATASETS="[]"' "$config" >"$dir/disabled-config.json"
+  mv "$dir/disabled-config.json" "$config"
+}
+setup expired-armed expired-start yes
+jq '.state="armed"' "$state/fixtures/expired-start-fence.json" >"$dir/armed.json"
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$dir/armed.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+get_status | jq -e 'any(.started_decisions[];.attempt_id=="seal-R0" and .token_live==0 and .lookup_token_live==0)' >/dev/null
+schedule
+test "$(refresh_status)" = 409
+test "$(abandon_status local-armed-abandon-001 "$(abandon_body)")" = 409
+get_status | jq -e '.delete_started_count==1 and .fence.fence_seq==3' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+
+setup expired-abandon expired-start yes
+disable_allowlist
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/expired-start-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/fixtures/cipher.bin" >/dev/null
+start_worker
+test "$(refresh_status)" = 409
+abandon="$(abandon_body)"
+post_route local-expired-abandon-001 temp-retirements/seal-R0:abandon-started "$abandon" \
+  | jq -e '.fence.state=="disarmed" and .fence.fence_seq==4 and .abandonment.outcome=="retained" and .abandonment.deleted==0' >/dev/null
+post_route local-expired-abandon-001 temp-retirements/seal-R0:abandon-started "$abandon" \
+  | jq -e '.abandonment.outcome=="retained"' >/dev/null
+get_status | jq -e '.delete_started_count==0 and .fence_log_match and .pending_transition==null and any(.abandoned_started_decisions[];.attempt_id=="seal-R0" and .abandoned_start_seq==3 and .abandonment_fence_seq==4)' >/dev/null
+test "$(refresh_status)" = 201
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/fixtures/cipher.bin" "$dir/retained.bin"
+local_d1 "SELECT r.state,o.released_at_ms,(SELECT COUNT(*) FROM v2_temp_retirement_fence_log WHERE attempt_id=r.attempt_id) AS events FROM v2_temp_copy_retirements r JOIN v2_occupancy o USING(attempt_id) WHERE r.attempt_id='seal-R0'" \
+  | jq -e '.[0].results[0]|.state=="candidate" and .released_at_ms==null and .events==2' >/dev/null
+assert_sentinels
+
+setup expired-wrong-identity expired-start yes
+disable_allowlist
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/expired-start-fence.json" >/dev/null
+local_r2 put "$ciphertext/$cipher_key" --file "$state/wrong.bin" >/dev/null
+start_worker
+test "$(abandon_status local-abandon-wrong-head-001 "$(abandon_body)")" = 409
+test "$(refresh_status)" = 409
+get_status | jq -e '.delete_started_count==1 and .fence.fence_seq==3 and .pending_transition==null' >/dev/null
+stop_worker
+local_r2 get "$ciphertext/$cipher_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/wrong.bin" "$dir/retained.bin"
+
+# Independently confirmed absence uses the previous exact start; it must
+# not fabricate an abandonment-of-a-present-object observation.
+setup expired-absent expired-start yes
+disable_allowlist
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/expired-start-fence.json" >/dev/null
+start_worker
+post_route local-abandon-already-absent-001 temp-retirements/seal-R0:abandon-started "$(abandon_body)" \
+  | jq -e '.outcome=="absent_confirmed" and .deleted==0' >/dev/null
+get_status | jq -e '.fence.fence_seq==3 and .delete_started_count==0 and .fence_log_match' >/dev/null
+test "$(refresh_status)" = 201
+stop_worker
+local_d1 "SELECT released_at_ms FROM v2_occupancy WHERE attempt_id='seal-R0'" | jq -e '.[0].results[0].released_at_ms>0' >/dev/null
+
+# A dead orphan has no credential pin. Its matching HEAD can be retained
+# during a credential outage without opening a new delete or releasing bytes.
+setup orphan-abandon started-orphan yes
+disable_allowlist
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/started-orphan-fence.json" >/dev/null
+local_r2 put "$ciphertext/$orphan_key" --file "$state/orphan-fixtures/orphan.bin" >/dev/null
+start_worker
+test "$(refresh_status)" = 409
+orphan_abandon="$(get_status | jq -ce '.started_decisions[]|select(.class=="dead_orphan")|{expected_decision_digest_hex:.decision_digest_hex,expected_start_fence_seq:.fence_seq,audit_reason:"Local outage dead orphan retain"}')"
+post_route local-orphan-retain-001 temp-retirements/seal-D0-orphan:abandon-started "$orphan_abandon" \
+  | jq -e '.fence.state=="disarmed" and .fence.fence_seq==2 and .abandonment.outcome=="retained" and .abandonment.deleted==0' >/dev/null
+test "$(refresh_status)" = 201
+stop_worker
+local_r2 get "$ciphertext/$orphan_key" --file "$dir/retained.bin" >/dev/null
+cmp "$state/orphan-fixtures/orphan.bin" "$dir/retained.bin"
+local_d1 "SELECT r.state,o.released_at_ms,(SELECT COUNT(*) FROM v2_temp_retirement_fence_log WHERE attempt_id=r.attempt_id) AS events FROM v2_temp_copy_retirements r JOIN v2_occupancy o USING(attempt_id) WHERE r.attempt_id='seal-D0-orphan'" \
+  | jq -e '.[0].results[0]|.state=="candidate" and .released_at_ms==null and .events==2' >/dev/null
+assert_sentinels
+
+# Reconcile the durable retain event both before and after its external CAS.
+# The live row remains started (and K4 closed) until exact acknowledgement.
+for side in prior target target-absent orphan-prior orphan-target; do
+  fixture=expired-start
+  copy_id=seal-R0
+  copy_key="$cipher_key"
+  copy_file="$state/fixtures/cipher.bin"
+  target_seq=4
+  if [[ "$side" == orphan-* ]]; then
+    fixture=started-orphan
+    copy_id=seal-D0-orphan
+    copy_key="$orphan_key"
+    copy_file="$state/orphan-fixtures/orphan.bin"
+    target_seq=2
+  fi
+  setup "abandon-crash-$side" "$fixture" yes
+  disable_allowlist
+  local_r2 put "$ciphertext/control/v2-fence.json" --file "$state/fixtures/$fixture-fence.json" >/dev/null
+  local_r2 put "$ciphertext/$copy_key" --file "$copy_file" >/dev/null
+  start_worker
+  prior_etag="$(get_status | jq -er .fence.etag)"
+  stop_worker
+  python3 - "${dbs[0]}" "$state/fixtures/$fixture-fence.json" "$dir/target.json" "$prior_etag" "$nonce_sha" "$copy_id" <<'PYABANDON'
+import hashlib,json,sqlite3,sys,time
+dbpath,prior_path,target_path,etag,nonce_sha,copy_id=sys.argv[1:]
+prior=json.load(open(prior_path))
+compact=lambda v:json.dumps(v,separators=(",",":"))
+with sqlite3.connect(dbpath) as db:
+    db.row_factory=sqlite3.Row
+    row=db.execute("SELECT * FROM v2_temp_copy_retirements WHERE attempt_id=?",(copy_id,)).fetchone()
+    now=int(time.time()*1000)
+    event={"schema":"carrack-v2-temp-retirement-abandon/v1","outcome":"retain","transition_id":"local-abandon-intent",
+        "attempt_id":row["attempt_id"],"dataset_id":row["dataset_id"],"generation_seq":row["generation_seq"],
+        "class":row["class"],"bucket":row["bucket"],"physical_key":row["physical_key"],"incarnation_id":row["incarnation_id"],
+        "head":{"etag":row["r2_etag"],"bytes":row["encoded_bytes"]},"started_decision_digest_hex":row["decision_digest_hex"],
+        "started_fence_seq":row["fence_seq"],"token_grant_revision":row["token_grant_revision"],
+        "token_expires_at_ms":row["token_expires_at_ms"],"token_observed_at_ms":row["token_observed_at_ms"],
+        "observed_at_ms":now,"audit_reason":"Local interrupted abandon retain intent"}
+    digest=hashlib.sha256(compact(event).encode()).hexdigest()
+    chain=hashlib.sha256(bytes.fromhex(prior["chain_hash"])+bytes.fromhex(digest)).hexdigest()
+    target={**prior,"fence_seq":prior["fence_seq"]+1,"chain_hash":chain}
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id='crash-abandon',lease_expires_at_ms=?,free_since_ms=0 WHERE singleton=1",(now+120000,))
+    db.execute("""INSERT INTO v2_temp_retirement_fence_log(fence_seq,attempt_id,decision_digest_hex,prev_chain,chain_hash,created_at_ms,executor_lease_id,event_kind,abandoned_start_seq,abandonment_json)
+        VALUES(?, ?, ?,?,?,?,'crash-abandon','abandon_started',?,?)""",
+        (target["fence_seq"],copy_id,digest,prior["chain_hash"],chain,now,row["fence_seq"],compact(event)))
+    db.execute("""INSERT INTO v2_temp_fence_transitions(transition_id,request_sha256_hex,kind,from_epoch,to_epoch,to_nonce_sha256_hex,prior_fence_json,prior_etag,target_fence_json,target_fence_seq,target_chain_hash,created_at_ms,audit_reason,created_lease_id)
+        VALUES('local-abandon-intent',?,'abandon_started',1,1,?,?,?,?,?, ?,? ,?,'crash-abandon')""",
+        ("f"*64,nonce_sha,compact(prior),etag,compact(target),target["fence_seq"],chain,now,event["audit_reason"]))
+    db.execute("UPDATE v2_temp_retirement_executor_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=? WHERE singleton=1",(now,))
+    with open(target_path,"w") as f: f.write(compact(target))
+PYABANDON
+  if [[ "$side" != prior && "$side" != orphan-prior ]]; then
+    local_r2 put "$ciphertext/control/v2-fence.json" --file "$dir/target.json" >/dev/null
+  fi
+  if [[ "$side" == target-absent ]]; then
+    local_r2 delete "$ciphertext/$cipher_key" >/dev/null
+  fi
+  start_worker
+  get_status | jq -e '.pending_transition.kind=="abandon_started" and .delete_started_count==1 and (.fence_log_match|not)' >/dev/null
+  test "$(refresh_status)" = 409
+  post_route "local-abandon-recovery-$side" temp-retirement/status:reconcile '{"audit_reason":"Recover exact pending non-destructive abandonment"}' \
+    | jq -e '.deleted==0' >/dev/null
+  get_status | jq -e --argjson seq "$target_seq" '.pending_transition==null and .delete_started_count==0 and .fence.state=="disarmed" and .fence.fence_seq==$seq and .fence_log_match' >/dev/null
+  test "$(refresh_status)" = 201
+  stop_worker
+  if [[ "$side" == target-absent ]]; then
+    local_d1 "SELECT released_at_ms FROM v2_occupancy WHERE attempt_id='$copy_id'" | jq -e '.[0].results[0].released_at_ms>0' >/dev/null
+  else
+    local_r2 get "$ciphertext/$copy_key" --file "$dir/retained.bin" >/dev/null
+    cmp "$copy_file" "$dir/retained.bin"
+    local_d1 "SELECT released_at_ms FROM v2_occupancy WHERE attempt_id='$copy_id'" | jq -e '.[0].results[0].released_at_ms==null' >/dev/null
+  fi
+  assert_sentinels
+done
+
+# Already absent after an interrupted delete; disarmed status reconciliation
+# records the exact HEAD 404 without granting any new deletion authority.
+setup crash-after-delete started-cipher yes
+jq '.state="disarmed"' "$state/fixtures/started-cipher-fence.json" >"$dir/disarmed.json"
+local_r2 put "$ciphertext/control/v2-fence.json" --file "$dir/disarmed.json" >/dev/null
+start_worker
+post_route local-reconcile-absence-001 temp-retirement/status:reconcile '{"audit_reason":"Local interrupted delete fixture"}' | jq -e '.confirmed==1 and .deleted==0' >/dev/null
+get_status | jq -e '.fence.state=="disarmed" and .delete_started_count==0 and any(.state_counts[];.state=="absent_confirmed" and .count>=3)' >/dev/null
+stop_worker
+local_d1 "DELETE FROM idempotency_records WHERE scope='v2:retirement:reconcile'" >/dev/null
+start_worker
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'content-type: application/json' -H 'Idempotency-Key: local-reconcile-absence-001' -d '{"audit_reason":"Local interrupted delete fixture"}' "$base/api/v1/v2-cf-data-plane/temp-retirement/status:reconcile")" = 409
+post_route local-reconcile-absence-002 temp-retirement/status:reconcile '{"audit_reason":"New explicit local absence reconciliation"}' | jq -e '.confirmed==0 and .deleted==0' >/dev/null
+stop_worker
+assert_sentinels
+# Actual Wave 1 abandoned ciphertext: independent fence and exact R2
+# identity, no commit, drill, or Google token proof. Initial stage absence
+# is part of the isolated D1 fixture; its historical winner stays intact.
+for scenario in shadow-wrong-etag shadow-held shadow-abandoned; do
+  setup "$scenario" shadow-abandoned no
+  shadow_enabled true
+  shadow_key="$(cat "$state/fixtures/shadow-abandoned-key")"
+  shadow_attempt="$(jq -er .attempt_id "$state/fixtures/shadow-abandoned-meta.json")"
+  local_r2 put "$ciphertext/control/v2-shadow-fence.json" --file "$state/fixtures/shadow-abandoned-fence.json" >/dev/null
+  if [[ "$scenario" == shadow-wrong-etag ]]; then
+    local_r2 put "$ciphertext/$shadow_key" --file "$state/wrong.bin" >/dev/null
+  else
+    local_r2 put "$ciphertext/$shadow_key" --file "$state/fixtures/shadow-abandoned.bin" >/dev/null
+  fi
+  if [[ "$scenario" == shadow-held ]]; then
+    local_d1 "INSERT INTO retention_holds(retention_hold_id,scope_kind,scope_id,reason,created_by,created_at_ms)
+       VALUES('shadow-held','dataset','shadow-raw-1','Synthetic shadow retirement hold','fixture',CAST(round(unixepoch('now','subsec')*1000) AS INTEGER))" >/dev/null
+  fi
+  before_counts="$(local_d1 "SELECT (SELECT COUNT(*) FROM audit_events) AS audits,(SELECT COUNT(*) FROM v2_shadow_spend_ledger) AS spend")"
+  start_worker
+  schedule
+  stop_worker
+  local_d1 "SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$shadow_attempt'" >"$dir/occupancy.json"
+  if [[ "$scenario" == shadow-abandoned ]]; then
+    jq -e '.[0].results[0].released_at_ms>0' "$dir/occupancy.json" >/dev/null
+    local_d1 "SELECT COUNT(*) AS count FROM v2_shadow_retirement_fence_log" | jq -e '.[0].results[0].count==2' >/dev/null
+    local_d1 "SELECT COUNT(*) AS count FROM v2_shadow_attempt_winners WHERE attempt_id='$shadow_attempt'" | jq -e '.[0].results[0].count==1' >/dev/null
+    # A successful start, physical delete and exact absence each have
+    # their own operation estimate; no fourth per-inspection charge.
+    local_d1 "SELECT operation_id FROM v2_shadow_spend_ledger WHERE entry_kind='operation_estimate'" | jq -e '.[0].results|length==3 and any(.[];.operation_id|startswith("shadow-retire-start:")) and any(.[];.operation_id|startswith("shadow-physical-delete")) and any(.[];.operation_id|startswith("shadow-absence"))' >/dev/null
+    if local_r2 get "$ciphertext/$shadow_key" --file "$dir/unexpected.bin" >/dev/null 2>&1; then
+      echo "Exact local shadow ciphertext was not deleted" >&2
+      exit 1
+    fi
+  else
+    jq -e '.[0].results[0].released_at_ms==null' "$dir/occupancy.json" >/dev/null
+    local_d1 "SELECT COUNT(*) AS count FROM v2_shadow_retirement_fence_log" | jq -e '.[0].results[0].count==1' >/dev/null
+    local_r2 get "$ciphertext/$shadow_key" --file "$dir/retained.bin" >/dev/null
+    test "$(local_d1 "SELECT (SELECT COUNT(*) FROM audit_events) AS audits,(SELECT COUNT(*) FROM v2_shadow_spend_ledger) AS spend")" = "$before_counts"
+    if [[ "$scenario" == shadow-wrong-etag ]]; then
+      before_cursor="$(local_d1 "SELECT last_inspected_at_ms FROM v2_shadow_retirement_cursors WHERE attempt_id='$shadow_attempt'" | jq -er '.[0].results[0].last_inspected_at_ms')"
+      start_worker
+      schedule
+      schedule
+      stop_worker
+      local_d1 "SELECT last_inspected_at_ms FROM v2_shadow_retirement_cursors WHERE attempt_id='$shadow_attempt'" | jq -e --argjson before "$before_cursor" '.[0].results|length==1 and .[0].last_inspected_at_ms>$before' >/dev/null
+      test "$(local_d1 "SELECT (SELECT COUNT(*) FROM audit_events) AS audits,(SELECT COUNT(*) FROM v2_shadow_spend_ledger) AS spend")" = "$before_counts"
+    fi
+  fi
+  assert_sentinels
+done
+echo "P2-07 local Workerd shadow exact fenced abandoned ciphertext, held and changed identities passed"
+
+setup shadow-superseded shadow-superseded no
+shadow_enabled true
+meta="$state/fixtures/shadow-superseded-meta.json"
+superseded_attempt="$(jq -er .attempt_id "$meta")"
+new_stage="$(jq -er .replacement.attempt_id "$meta")"
+superseded_key="$(jq -er .key "$meta")"
+# Start the replacement on the Workerd clock so its grant stays live across
+# both scheduled ticks even when the Wasm build or other cases take time.
+python3 - "${dbs[0]}" "$meta" <<'PYREPLACEMENT'
+import json,sqlite3,sys
+from pathlib import Path
+seed=json.loads(Path(sys.argv[2]).read_text())
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("PRAGMA foreign_keys=ON")
+    now=db.execute("SELECT CAST(round(unixepoch('now','subsec')*1000) AS INTEGER)").fetchone()[0]
+    expires=now+600000
+    replacement=seed["replacement"]|dict(created_at_ms=now,deadline_ms=expires,late_write_ends_at_ms=expires)
+    grant=seed["grant"]|dict(issued_at_ms=now,expires_at_ms=expires)
+    for table,values in (("v2_shadow_attempts",replacement),("v2_shadow_attempt_grants",grant)):
+        db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",tuple(values.values()))
+PYREPLACEMENT
+local_r2 put "$ciphertext/control/v2-shadow-fence.json" --file "$state/fixtures/shadow-superseded-fence.json" >/dev/null
+local_r2 put "$ciphertext/$superseded_key" --file "$state/fixtures/shadow-superseded.bin" >/dev/null
+start_worker
+schedule
+stop_worker
+local_d1 "SELECT COUNT(*) AS count FROM v2_shadow_retirement_decisions WHERE attempt_id='$superseded_attempt'" | jq -e '.[0].results[0].count==0' >/dev/null
+local_r2 get "$ciphertext/$superseded_key" --file "$dir/retained.bin" >/dev/null
+jq '.vars.CARRACK_V2_SHADOW_REPAIR_ENABLED="true"' "$config" >"$dir/shadow-config.json"
+mv "$dir/shadow-config.json" "$config"
+start_worker
+schedule
+stop_worker
+local_d1 "SELECT d.class,d.incident_id,o.released_at_ms,(SELECT state FROM v2_shadow_attempts WHERE attempt_id='$new_stage') AS replacement
+  FROM v2_shadow_retirement_decisions d JOIN v2_shadow_occupancy o USING(attempt_id) WHERE d.attempt_id='$superseded_attempt'" \
+  | jq -e '.[0].results|length==1 and .[0].class=="superseded_revision" and .[0].incident_id==null and .[0].released_at_ms>0 and .[0].replacement=="live"' >/dev/null
+if local_r2 get "$ciphertext/$superseded_key" --file "$dir/unexpected.bin" >/dev/null 2>&1; then
+  echo "Exact superseded ciphertext was not deleted" >&2
+  exit 1
+fi
+assert_sentinels
+echo "P2-07 local Workerd superseded ciphertext retires with the repair switch while the replacement stays live"
+
+# The reconciled old orphan start (not its occupancy) no longer blocks
+# the exact drained epoch transition, and the real read-only rollback gate
+# calls disarm_ready for the disarmed, externally matched nonzero epoch.
+select_case shadow-orphan-unack
+wait_shadow_drain "$orphan_free_since"
+shadow_fixture_epoch disarmed
+shadow_enabled false
+start_worker
+get_status | jq -e '.shadow_retirement_rollback_safe==true' >/dev/null
+schedule
+get_status | jq -e '.shadow_retirement_rollback_safe==true' >/dev/null
+stop_worker
+local_d1 "SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$shadow_orphan'" | jq -e '.[0].results[0].released_at_ms==null' >/dev/null
+shadow_fixture_epoch armed
+local_d1 "INSERT INTO v2_shadow_hold_releases VALUES('orphan-retry-hold','$(printf 'fixture-exact-orphan-release' | sha256sum | cut -d' ' -f1)',CAST(round(unixepoch('now','subsec')*1000) AS INTEGER),'local-fixture','Local reconciled orphan retry')" >/dev/null
+shadow_enabled true
+start_worker
+schedule
+stop_worker
+local_d1 "SELECT d.inspection_id,d.epoch,a.fence_seq,o.released_at_ms,
+  (SELECT COUNT(*) FROM v2_shadow_fence_start_reconciliations WHERE fence_seq=$orphan_seq) AS old_reconciliation,
+  (SELECT COUNT(*) FROM v2_shadow_fence_acknowledgements WHERE fence_seq=$orphan_seq) AS old_ack,
+  (SELECT COUNT(*) FROM v2_shadow_retirement_inspections WHERE attempt_id='$shadow_orphan') AS inspections,
+  (SELECT COUNT(*) FROM v2_shadow_started_retirements) AS started
+  FROM v2_shadow_absence_receipts a JOIN v2_shadow_retirement_fence_log l USING(fence_seq)
+  JOIN v2_shadow_retirement_decisions d USING(decision_id) JOIN v2_shadow_occupancy o ON o.attempt_id=d.attempt_id WHERE d.attempt_id='$shadow_orphan'" \
+  | jq -e --arg inspection "$(jq -er .inspection_id "$orphan_meta")" --argjson seq "$orphan_seq" '.[0].results[0]|.inspection_id!=$inspection and .epoch==3 and .fence_seq==($seq+1) and .released_at_ms>0 and .old_reconciliation==1 and .old_ack==0 and .inspections==2 and .started==0' >/dev/null
+local_r2 get "$ciphertext/control/v2-shadow-retained-starts/$orphan_seq.json" --file "$dir/orphan-abandonment-after-retry.json" >/dev/null
+cmp "$dir/orphan-abandonment.json" "$dir/orphan-abandonment-after-retry.json"
+assert_sentinels
+echo "P2-07 review: unacknowledged absent orphan retained/reconciled, K4 and rollback gates clear, fresh inspection retires on rearm"
+
+select_case shadow-disabled-expired-lock
+wait_shadow_drain "$disabled_free_since"
+start_worker
+get_status | jq -e '.shadow_retirement_rollback_safe==true' >/dev/null
+schedule
+get_status | jq -e '.shadow_retirement_rollback_safe==true' >/dev/null
+stop_worker
+local_d1 "SELECT lease_id,lease_expires_at_ms,free_since_ms FROM v2_shadow_retirement_lock" | jq -e --argjson free "$disabled_free_since" '.[0].results[0]|.lease_id==null and .lease_expires_at_ms==0 and .free_since_ms==$free' >/dev/null
+local_d1 "SELECT released_at_ms FROM v2_shadow_occupancy WHERE attempt_id='$shadow_attempt'" | jq -e '.[0].results[0].released_at_ms==null' >/dev/null
+local_d1 "SELECT COUNT(*) AS count FROM v2_shadow_retirement_fence_log" | jq -e '.[0].results[0].count==1' >/dev/null
+local_r2 get "$ciphertext/control/v2-shadow-fence.json" --file "$dir/disarmed-fence-after.json" >/dev/null
+cmp "$state/fixtures/shadow-disarmed-expired-lock-fence.json" "$dir/disarmed-fence-after.json"
+local_r2 get "$ciphertext/$shadow_key" --file "$dir/disabled-retained.bin" >/dev/null
+cmp "$state/fixtures/shadow-abandoned.bin" "$dir/disabled-retained.bin"
+assert_sentinels
+echo "P2-07 review: expired disabled lease reclaimed by cron, read-only disarm/rollback gate passes after real 120s drain without new lease or delete"
+echo "Phase 1 local Workerd fence: precommit, live retry eligibility, disarm/pending append, crashed lock/rearm CAS recovery, quarantine status/resolution, expired-token and dead-orphan retain/K4, abandonment crash recovery, exact delete/absence passed"

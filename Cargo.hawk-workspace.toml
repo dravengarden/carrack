@@ -1,0 +1,89 @@
+[workspace]
+members = [
+  "apps/carrack-agent",
+  "crates/carrack-aliyun-drive-protocol",
+  "crates/carrack-backup-contract",
+  "crates/carrack-backup-index",
+  "crates/carrack-backup-layout",
+  "crates/carrack-backup-pack",
+  "crates/carrack-backup-vfs",
+  "crates/carrack-catalog-replica",
+  "crates/carrack-cloud-drive",
+  "crates/carrack-cloud-drive-aliyun",
+  "crates/carrack-cloud-drive-credentials",
+  "crates/carrack-core",
+  "crates/carrack-transfer",
+  "crates/carrack-transfer-contract",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+rust-version = "1.97.1"
+
+[workspace.dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+anyhow = "1.0.100"
+async-trait = "0.1.89"
+base64 = "0.22.1"
+carrack-agent = { path = "apps/carrack-agent", version = "0.1.0" }
+carrack-aliyun-drive-protocol = { path = "crates/carrack-aliyun-drive-protocol", version = "0.1.0" }
+carrack-backup-contract = { path = "crates/carrack-backup-contract", version = "0.1.0" }
+carrack-backup-index = { path = "crates/carrack-backup-index", version = "0.1.0" }
+carrack-backup-layout = { path = "crates/carrack-backup-layout", version = "0.1.0" }
+carrack-backup-pack = { path = "crates/carrack-backup-pack", version = "0.1.0" }
+carrack-backup-vfs = { path = "crates/carrack-backup-vfs", version = "0.1.0" }
+carrack-cloud-drive = { path = "crates/carrack-cloud-drive", version = "0.1.0" }
+carrack-cloud-drive-aliyun = { path = "crates/carrack-cloud-drive-aliyun", version = "0.1.0" }
+carrack-cloud-drive-credentials = { path = "crates/carrack-cloud-drive-credentials", version = "0.1.0" }
+carrack-core = { path = "crates/carrack-core", version = "0.1.0" }
+carrack-transfer = { path = "crates/carrack-transfer", version = "0.1.0" }
+carrack-transfer-contract = { path = "crates/carrack-transfer-contract", version = "0.1.0" }
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.5.54", features = ["derive", "env"] }
+fs2 = "0.4.3"
+futures-util = "0.3.31"
+getrandom = { version = "0.2.17", features = ["js"] }
+hex = "0.4.3"
+hmac = "0.12.1"
+hickory-resolver = { version = "0.26.1", default-features = false, features = ["tokio"] }
+httpmock = "0.8.2"
+js-sys = "0.3.91"
+md-5 = "0.10.6"
+p256 = { version = "0.14.0", features = ["ecdsa", "pem", "pkcs8", "getrandom"] }
+quick-xml = { version = "0.41.0", features = ["serialize"] }
+regex = "1.12.2"
+reqwest = { version = "0.12.28", default-features = false, features = ["http2", "json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.40.1", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.9"
+tempfile = "3.23.0"
+thiserror = "2.0.17"
+tikv-jemallocator = { version = "0.7.0", default-features = false, features = ["background_threads_runtime_support"] }
+tokio = { version = "1.49.0", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.24.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tokio-util = { version = "0.7.17", features = ["io"] }
+unicode-normalization = "0.1.25"
+url = "2.5.7"
+uuid = { version = "1.19.0", features = ["v4"] }
+walkdir = "2.5.0"
+wasm-bindgen = "0.2.126"
+web-sys = { version = "0.3.91", features = ["Crypto", "CryptoKey", "SubtleCrypto", "WorkerGlobalScope"] }
+zeroize = "1.8.2"
+zstd = "0.13.3"
+
+[workspace.lints.rust]
+warnings = "deny"
+missing_docs = "warn"
+unsafe_code = "forbid"
+unexpected_cfgs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

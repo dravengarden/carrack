@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -eq 4 ]] || {
+    printf 'usage: %s SOURCE_LEDGER DESTINATION_ROOT STATE_DIRECTORY CONCURRENCY\n' "$0" >&2
+    exit 2
+}
+
+source_ledger=$1
+destination_root=$2
+state_directory=$3
+concurrency=$4
+
+: "${CARRACK_S3_ENDPOINT:?CARRACK_S3_ENDPOINT is required}"
+: "${CARRACK_R2_BUCKET:?CARRACK_R2_BUCKET is required}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+
+[[ -f $source_ledger ]] || { printf 'source ledger not found: %s\n' "$source_ledger" >&2; exit 1; }
+[[ $CARRACK_S3_ENDPOINT == https://* ]] || { printf 'S3 endpoint must use HTTPS\n' >&2; exit 2; }
+[[ $concurrency =~ ^[1-9][0-9]*$ && $concurrency -le 32 ]] || {
+    printf 'CONCURRENCY must be between 1 and 32\n' >&2
+    exit 2
+}
+
+mkdir -p "$destination_root" "$state_directory"
+chmod 700 "$destination_root" "$state_directory"
+plan="$state_directory/plan.jsonl"
+ledger="$state_directory/materialization.jsonl"
+errors="$state_directory/errors.log"
+summary="$state_directory/summary.json"
+lock="$state_directory/ledger.lock"
+run_lock="$state_directory/run.lock"
+exec 8>"$run_lock"
+flock -n 8 || {
+    printf 'another materialization is using this state directory\n' >&2
+    exit 1
+}
+find "$destination_root" -type f -name '*.partial.*' -delete
+
+first_type=$(jq -r 'type' "$source_ledger" | sed -n '1p')
+case $first_type in
+    array)
+        jq -c 'sort_by(.destination_key) | reverse | .[]' "$source_ledger" > "$plan"
+        ;;
+    object)
+        jq -sc 'sort_by(.destination_key) | reverse | .[]' "$source_ledger" > "$plan"
+        ;;
+    *)
+        printf 'source ledger must be a JSON array or JSONL objects\n' >&2
+        exit 1
+        ;;
+esac
+
+jq -s -e '
+    length > 0 and
+    all(.[ ];
+        (.destination_key | type) == "string" and
+        (.destination_key | startswith("sources/")) and
+        (.size | type) == "number" and .size >= 0 and
+        (.sha256 | type) == "string" and
+        (.sha256 | test("^[0-9a-f]{64}$")))
+' "$plan" >/dev/null
+
+plan_objects=$(wc -l < "$plan")
+plan_bytes=$(jq -s 'map(.size) | add' "$plan")
+started_ns=$(date +%s%N)
+started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+materialize_one() {
+    local encoded=$1 record key expected_size expected_sha256 destination directory partial
+    local action attempt actual_size actual_sha256 object_started_ns object_finished_ns event
+    record=$(printf '%s' "$encoded" | base64 -d)
+    key=$(jq -er '.destination_key' <<<"$record")
+    expected_size=$(jq -er '.size' <<<"$record")
+    expected_sha256=$(jq -er '.sha256' <<<"$record")
+
+    IFS=/ read -r -a segments <<<"$key"
+    for segment in "${segments[@]}"; do
+        [[ -n $segment && $segment != . && $segment != .. ]] || {
+            printf 'unsafe destination key: %s\n' "$key" >&2
+            return 1
+        }
+    done
+
+    destination="$destination_root/$key"
+    directory=$(dirname "$destination")
+    mkdir -p "$directory"
+    object_started_ns=$(date +%s%N)
+    action=adopted
+
+    if [[ -f $destination ]]; then
+        actual_size=$(stat -c %s "$destination")
+        actual_sha256=$(sha256sum "$destination" | cut -d' ' -f1)
+        if [[ $actual_size -ne $expected_size || $actual_sha256 != "$expected_sha256" ]]; then
+            printf 'existing destination conflicts with ledger: %s\n' "$key" >&2
+            return 1
+        fi
+    else
+        [[ ! -e $destination ]] || {
+            printf 'destination exists but is not a regular file: %s\n' "$key" >&2
+            return 1
+        }
+        action=downloaded
+        partial="$destination.partial.$BASHPID"
+        trap 'rm -f "$partial"' RETURN
+        for attempt in 1 2 3; do
+            rm -f "$partial"
+            if aws --endpoint-url "$CARRACK_S3_ENDPOINT" --region auto s3api get-object \
+                --bucket "$CARRACK_R2_BUCKET" --key "$key" "$partial" >/dev/null; then
+                actual_size=$(stat -c %s "$partial")
+                actual_sha256=$(sha256sum "$partial" | cut -d' ' -f1)
+                if [[ $actual_size -eq $expected_size && $actual_sha256 == "$expected_sha256" ]]; then
+                    break
+                fi
+                printf 'verification failed on attempt %s: %s\n' "$attempt" "$key" >&2
+            fi
+            if [[ $attempt -eq 3 ]]; then
+                printf 'download failed after three attempts: %s\n' "$key" >&2
+                return 1
+            fi
+        done
+        mv -T "$partial" "$destination"
+        sync -f "$destination"
+        trap - RETURN
+    fi
+
+    object_finished_ns=$(date +%s%N)
+    event=$(jq -cn \
+        --arg key "$key" \
+        --arg sha256 "$expected_sha256" \
+        --arg action "$action" \
+        --arg completed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson size "$expected_size" \
+        --argjson duration_ns "$((object_finished_ns - object_started_ns))" \
+        '{schema:"carrack-local-materialization/v1",key:$key,size:$size,sha256:$sha256,action:$action,duration_ns:$duration_ns,completed_at:$completed_at}')
+    {
+        flock 9
+        printf '%s\n' "$event" >> "$ledger"
+    } 9>"$lock"
+    printf '%s\n' "$event"
+}
+
+export -f materialize_one
+export destination_root ledger lock CARRACK_S3_ENDPOINT CARRACK_R2_BUCKET
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
+
+if ! base64 -w0 "$plan" >/dev/null 2>&1; then
+    printf 'GNU base64 with -w is required\n' >&2
+    exit 1
+fi
+
+set +e
+# The expression is intentionally expanded by the isolated child shell.
+# shellcheck disable=SC2016
+jq -r '@base64' "$plan" | xargs -r -n1 -P "$concurrency" bash -euo pipefail -c \
+    'materialize_one "$1"' _ 2> >(tee -a "$errors" >&2)
+status=$?
+set -e
+[[ $status -eq 0 ]] || {
+    printf 'one or more materialization workers failed; see %s\n' "$errors" >&2
+    exit "$status"
+}
+
+finished_ns=$(date +%s%N)
+finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+jq -n \
+    --arg started_at "$started_at" \
+    --arg finished_at "$finished_at" \
+    --arg endpoint "$CARRACK_S3_ENDPOINT" \
+    --arg bucket "$CARRACK_R2_BUCKET" \
+    --arg destination_root "$destination_root" \
+    --argjson objects "$plan_objects" \
+    --argjson bytes "$plan_bytes" \
+    --argjson concurrency "$concurrency" \
+    --argjson duration_ns "$((finished_ns - started_ns))" \
+    '{schema:"carrack-local-materialization-summary/v1",started_at:$started_at,finished_at:$finished_at,endpoint:$endpoint,bucket:$bucket,destination_root:$destination_root,objects:$objects,bytes:$bytes,concurrency:$concurrency,duration_ns:$duration_ns,mib_per_second:(($bytes*1000000000/$duration_ns)/1048576),completed:true}' \
+    > "$summary"
+cat "$summary"

@@ -1,0 +1,50 @@
+[Unit]
+Description=Carrack low-priority active-context segment relay
+After=network-online.target carrack-hyperliquid-context-recorder.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=carrack-recorder
+Group=carrack-recorder
+EnvironmentFile=/etc/carrack/recorder/context.env
+Environment=_RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:500,metadata_thp:auto
+LoadCredential=r2-access-key-id:/etc/carrack/credentials/r2-access-key-id
+LoadCredential=r2-secret-access-key:/etc/carrack/credentials/r2-secret-access-key
+ExecStart=/usr/local/libexec/carrack-segment-upload \
+  --input-directory /var/lib/carrack-context-recorder \
+  --state-directory /var/lib/carrack-context-segment-upload \
+  --endpoint ${CARRACK_R2_ENDPOINT} \
+  --bucket ${CARRACK_R2_BUCKET} \
+  --prefix ${CARRACK_R2_PREFIX} \
+  --compression-level 1 \
+  --poll-seconds 30 \
+  --prune-uploaded-sources
+Restart=always
+RestartSec=30s
+UMask=0077
+StateDirectory=carrack-context-segment-upload
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/carrack-context-recorder
+CPUWeight=10
+CPUQuota=20%
+IOWeight=10
+MemoryHigh=80M
+MemoryMax=112M
+OOMScoreAdjust=500
+LimitNOFILE=1024
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

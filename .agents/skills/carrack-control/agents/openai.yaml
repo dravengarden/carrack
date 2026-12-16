@@ -1,0 +1,4 @@
+interface:
+  display_name: "Carrack Control"
+  short_description: "Operate Carrack fleet and data control safely"
+  default_prompt: "Use $carrack-control to manage Carrack executors, tasks, enrollment, and retention through the audited control plane."

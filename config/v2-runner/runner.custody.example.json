@@ -1,0 +1,25 @@
+{
+  "schema": "carrack-v2-backup-runner/v1",
+  "enabled": false,
+  "control_url": "https://control.example.invalid/",
+  "executor_id": "custody-gateway-example",
+  "executor_generation": 1,
+  "control_grant_verifier_pubkey_hex": "",
+  "state_dir": "/var/lib/carrack-v2-runner",
+  "nvme0_root": "/var/lib/carrack/nvme0",
+  "fast0_root": "/var/lib/carrack/fast0",
+  "max_read_bps": 157286400,
+  "poll_seconds": 5,
+  "stage": null,
+  "enrollments": {
+    "example-enrollment": {
+      "archive_id": "shadow-example",
+      "snapshot_locator": null,
+      "source_pin_root": null,
+      "custody_evidence": null,
+      "checkpoint_signing_credential": null,
+      "custody_domain": "independent-domain-example",
+      "custody_handoff_root": "/var/lib/carrack-v2-handoff/example"
+    }
+  }
+}

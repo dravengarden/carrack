@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temporary="$(mktemp -d)"
+database="$temporary/control.sqlite"
+trap 'rm -rf -- "$temporary"' EXIT
+
+for migration in "$repo_root"/apps/control-worker/migrations/*.sql; do
+  if [[ "$(basename "$migration")" == 0077_* ]]; then
+    break
+  fi
+  sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" <"$migration"
+done
+
+sqlite3 -bail "$database" <<'SQL'
+PRAGMA foreign_keys = OFF;
+INSERT INTO catalog_raw_transfer_policies (
+  catalog_id, policy_generation, state, destination_storage_pool_id,
+  destination_prefix, maximum_batch_objects, maximum_batch_source_bytes,
+  maximum_batch_manifest_bytes, maximum_input_records,
+  maximum_plan_source_bytes, created_by, audit_reason, created_at_ms
+) VALUES
+  ('catalog-replaced', 1, 'disabled', 'pool-test', 'raw/test',
+   1, 1, 1, 1, 1, 'test', 'Superseded generation', 1),
+  ('catalog-replaced', 2, 'active', 'pool-test', 'raw/test',
+   1, 1, 1, 1, 1, 'test', 'Active generation', 2),
+  ('catalog-stopped', 1, 'disabled', 'pool-test', 'raw/test',
+   1, 1, 1, 1, 1, 'test', 'Explicitly stopped', 1);
+INSERT INTO catalog_raw_transfer_plans (
+  plan_id, catalog_id, generation, sequence, policy_generation,
+  source_artifact_id, source_artifact_kind, source_artifact_sha256_hex,
+  state, created_at_ms
+) VALUES
+  ('plan-replaced', 'catalog-replaced', 1, 1, 1, 'artifact-replaced',
+   'snapshot', printf('%064d', 0), 'dispatched', 1),
+  ('plan-stopped', 'catalog-stopped', 1, 1, 1, 'artifact-stopped',
+   'snapshot', printf('%064d', 0), 'dispatched', 1);
+SQL
+
+sqlite3 -cmd 'PRAGMA foreign_keys=ON' "$database" \
+  <"$repo_root/apps/control-worker/migrations/0077_catalog_raw_transfer_policy_drain.sql"
+
+test "$(sqlite3 "$database" \
+  "SELECT drain_existing FROM catalog_raw_transfer_policies WHERE catalog_id = 'catalog-replaced' AND policy_generation = 1;")" = 1
+test "$(sqlite3 "$database" \
+  "SELECT drain_existing FROM catalog_raw_transfer_policies WHERE catalog_id = 'catalog-replaced' AND policy_generation = 2;")" = 0
+test "$(sqlite3 "$database" \
+  "SELECT drain_existing FROM catalog_raw_transfer_policies WHERE catalog_id = 'catalog-stopped' AND policy_generation = 1;")" = 0
+

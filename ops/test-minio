@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || {
+        printf 'required command not found: %s\n' "$1" >&2
+        exit 1
+    }
+}
+
+require_command aws
+require_command minio
+require_command jq
+
+root=$(mktemp -d)
+mkdir -p "$root/data"
+pid=
+cleanup() {
+    if [[ -n "$pid" ]]; then
+        kill "$pid" >/dev/null 2>&1 || true
+        wait "$pid" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$root"
+}
+trap cleanup EXIT
+
+export MINIO_ROOT_USER=minio-test-access
+export MINIO_ROOT_PASSWORD=minio-test-secret-key-change-me
+export AWS_ACCESS_KEY_ID=$MINIO_ROOT_USER
+export AWS_SECRET_ACCESS_KEY=$MINIO_ROOT_PASSWORD
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_PAGER=
+
+minio server --quiet --address 127.0.0.1:19000 \
+    --console-address 127.0.0.1:19001 "$root/data" >"$root/minio.log" 2>&1 &
+pid=$!
+
+for _ in $(seq 1 100); do
+    if aws --endpoint-url http://127.0.0.1:19000 --region us-east-1 \
+        s3api list-buckets >/dev/null 2>&1; then
+        break
+    fi
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
+        sed -n '1,200p' "$root/minio.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+
+aws --endpoint-url http://127.0.0.1:19000 --region us-east-1 \
+    s3api list-buckets >/dev/null
+"$script_dir/test-s3-compatible" http://127.0.0.1:19000 us-east-1 carrack-conformance

@@ -1,0 +1,29 @@
+[package]
+name = "carrack-backup-contract"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+compiler = ["carrack-backup-index/writer", "carrack-backup-pack/writer"]
+
+[dependencies]
+carrack-backup-index.workspace = true
+carrack-backup-pack.workspace = true
+carrack-transfer-contract.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+carrack-backup-index = { workspace = true, features = ["writer"] }
+carrack-backup-layout.workspace = true
+carrack-backup-pack = { workspace = true, features = ["writer"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+{
+  "schema": "carrack-v2-backup-runner/v1",
+  "enabled": false,
+  "control_url": "https://control.example.invalid/",
+  "executor_id": "hawk",
+  "executor_generation": 1,
+  "control_grant_verifier_pubkey_hex": "",
+  "state_dir": "/var/lib/carrack-v2-runner",
+  "nvme0_root": "/var/lib/carrack/nvme0",
+  "fast0_root": "/var/lib/carrack/fast0",
+  "max_read_bps": 157286400,
+  "poll_seconds": 5,
+  "stage": null,
+  "enrollments": {}
+}

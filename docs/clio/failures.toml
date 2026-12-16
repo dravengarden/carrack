@@ -1,0 +1,20 @@
+version = 1
+select = "kind != 'telemetry_import' && outcome != 'started'"
+group_by = ["lane"]
+max_groups = 128
+
+[fields]
+kind = { attr = "msg", type = "string" }
+lane = { attr = "attributes.lane", type = "string" }
+outcome = { attr = "attributes.outcome", type = "string" }
+
+[track]
+pattern = "consecutive"
+key = "lane"
+max_keys = 128
+ttl_ms = 900000
+start = "outcome == 'failed' || outcome == 'pending'"
+count = 3
+
+[reduce]
+streaks = { op = "count" }

@@ -1,0 +1,125 @@
+{
+  "schema": "carrack-carrenc1-golden-vectors/v1",
+  "codec": "aead-framed/v1",
+  "frame_plaintext_bytes": 1048560,
+  "frame_ciphertext_bytes": 1048576,
+  "master_key_b64": "BxIdKDM+SVRfanWAi5ahrLfCzdjj7vkEDxolMDtGUVw=",
+  "expected_key_id_hex": "404c433158d52668",
+  "vectors": [
+    {
+      "name": "empty_object",
+      "object_kind": "pack",
+      "plaintext": {
+        "kind": "hex",
+        "hex": ""
+      },
+      "plaintext_bytes": 0,
+      "plaintext_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_opaque_name": "2cfa37b0cc0032a4888b34792ccfe0871980a935e309440f3e38ac023336cbb0",
+      "expected_salt_hex": "673861afa225cf04fc82d78b08810ec5",
+      "expected_header_hex": "43415252454e433101000100f0ff0f00404c433158d52668673861afa225cf04fc82d78b08810ec5000000000000000000000000000000000000000000000000",
+      "expected_encoded_bytes": 80,
+      "expected_cipher_sha256": "3da0c9840a9d3ac20cad5720dae7a9f57d426d3e67186ce7e147b554e5c6cb21",
+      "expected_ciphertext_hex": "43415252454e433101000100f0ff0f00404c433158d52668673861afa225cf04fc82d78b08810ec500000000000000000000000000000000000000000000000094a4f13f7c37e3c3066b2e1953f3a45f"
+    },
+    {
+      "name": "small_ascii",
+      "object_kind": "manifest",
+      "plaintext": {
+        "kind": "hex",
+        "hex": "6361727261636b2d76322d63617272656e63312d676f6c64656e2d766563746f722d7061796c6f6164"
+      },
+      "plaintext_bytes": 41,
+      "plaintext_sha256": "7477346b4509adbf7e7c1c0bff0579d1cc2720c9947b29a0b9d6751c8671f6fe",
+      "expected_opaque_name": "9362e820d729a945a087452ecda8a3c5f4f70a741d41b22c8bb27647a7f85f14",
+      "expected_salt_hex": "cd56ff25ea179b6484f5a872dff478e3",
+      "expected_header_hex": "43415252454e433101000100f0ff0f00404c433158d52668cd56ff25ea179b6484f5a872dff478e3290000000000000000000000000000000000000000000000",
+      "expected_encoded_bytes": 121,
+      "expected_cipher_sha256": "8fab28e91003c7a2114a8bc6d38971e4e10cca03a0ab9320a807f12f14c2cd05",
+      "expected_ciphertext_hex": "43415252454e433101000100f0ff0f00404c433158d52668cd56ff25ea179b6484f5a872dff478e3290000000000000000000000000000000000000000000000497c96684ca9576c6f5eeef6a8088f38f4f028866b8cca2df1cc9d351020537cbfae683647bf8f46bd76ff9149d8b8f8a4ba730c8f9941c170",
+      "range_checks": [
+        {
+          "start": 0,
+          "end": 7,
+          "expected_sha256": "b16b7c1ad35ee765c910d755e8f118ce8c93851b66cc56ae1449cdcc96b8b9da"
+        },
+        {
+          "start": 8,
+          "end": 25,
+          "expected_sha256": "4af51a8a1403ced36a57cc2afb67753a268d67e51e92520af34294834c90c149"
+        },
+        {
+          "start": 25,
+          "end": 41,
+          "expected_sha256": "f29843fd2caace2c671ebf452392914bab9af145e444eff91236e7263903bcba"
+        }
+      ]
+    },
+    {
+      "name": "exact_one_frame",
+      "object_kind": "pack",
+      "plaintext": {
+        "kind": "lcg_u8",
+        "length": 1048560,
+        "seed": "42"
+      },
+      "plaintext_bytes": 1048560,
+      "plaintext_sha256": "9cb3f5f6ff75b1abf481a5a22ab14842b6beb84ceea654d4e25063390e3761b8",
+      "expected_opaque_name": "0466017b4720388ace35b9ec9c072c5c592f796dbd4555ba0467e3dbaee0429b",
+      "expected_salt_hex": "4a82bc4214071061e7d9fec27dfb3ea8",
+      "expected_header_hex": "43415252454e433101000100f0ff0f00404c433158d526684a82bc4214071061e7d9fec27dfb3ea8f0ff0f000000000000000000000000000000000000000000",
+      "expected_encoded_bytes": 1048640,
+      "expected_cipher_sha256": "d9f9145101a6b66e012c1d8185b3264fc55b08acd102d3b0c90a6c8a91f828cd",
+      "range_checks": [
+        {
+          "start": 0,
+          "end": 64,
+          "expected_sha256": "2acc9c2ef6564441fa96517c5f519065b8c14948d4bea783c39f33dcf930042b"
+        },
+        {
+          "start": 1048496,
+          "end": 1048560,
+          "expected_sha256": "262fdc2a31a67ad2c9b498bc9617f4d7c925d0b3ef53b1fcb3d1aedd0a4c371a"
+        }
+      ]
+    },
+    {
+      "name": "multi_frame_crossing_boundaries",
+      "object_kind": "pack",
+      "plaintext": {
+        "kind": "lcg_u8",
+        "length": 2109465,
+        "seed": "1337"
+      },
+      "plaintext_bytes": 2109465,
+      "plaintext_sha256": "005ba90af8e293f981072743b9130ce5c6df43fe6b10080e9b97f07ff896792b",
+      "expected_opaque_name": "14510a1cf8a7451591daa948869176bb500e307e1fe77f257ab0526af1febb8f",
+      "expected_salt_hex": "cddd5deacbff4a638977cfd5f40c96d7",
+      "expected_header_hex": "43415252454e433101000100f0ff0f00404c433158d52668cddd5deacbff4a638977cfd5f40c96d7193020000000000000000000000000000000000000000000",
+      "expected_encoded_bytes": 2109577,
+      "expected_cipher_sha256": "9d156779b7d6156565e45f8ecb2eb3322b206e646eca667c88e090c18f7965e2",
+      "range_checks": [
+        {
+          "start": 0,
+          "end": 32,
+          "expected_sha256": "bc1f40f0bf24511120c21194599ee867e1fd7fbc60715347937b1ed3c2cc934d"
+        },
+        {
+          "start": 1048432,
+          "end": 1048688,
+          "expected_sha256": "4470fa93253946a9f702b60e52feffc1c847843568c035a495a5cc04002e7846"
+        },
+        {
+          "start": 2096608,
+          "end": 2098144,
+          "expected_sha256": "7214a5d49f691fa5c7d6eacd3dd7511841eb362dcfa1c54c0b70a42cedca58f5"
+        },
+        {
+          "start": 2109120,
+          "end": 2109465,
+          "expected_sha256": "abace3c1ac605a0e884d1cec23282e38660dd04e5ffde77e72c24c9fbf168b51"
+        }
+      ]
+    }
+  ]
+}

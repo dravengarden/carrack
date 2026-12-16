@@ -1,0 +1,1995 @@
+#!/usr/bin/env python3
+"""Synthetic 0125 -> shadow upgrade and authority contract. No cloud I/O.
+
+Use the existing Phase 1 canary fixture on exactly its frozen migrations,
+first with completed recovery evidence and then with a live canary
+reservation so shared admission is tested through the *old* writer too.
+No historical keyring rows are selected, copied, or exported.
+"""
+from collections import Counter
+from functools import partial
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+MIGRATIONS = sorted((ROOT / "apps/control-worker/migrations").glob("*.sql"))
+POLLING_MIGRATION = "0134_health_and_command_indexes.sql"
+POLLING_INDEXES = {
+    ("telemetry_reconciliation_runs_at", "telemetry_reconciliation_runs"),
+    ("automation_runs_failed_at", "automation_runs"),
+    ("agent_commands_active_expiry", "agent_commands"),
+    ("agent_commands_pending_sequence", "agent_commands"),
+}
+GIB = 1 << 30
+MIB = 1 << 20
+MARKER_ALLOWANCE = 4194416
+DAY = 86_400_000
+STAGING = "carrack-v2-staging-apac-tokyo"
+CIPHER = "carrack-v2-ciphertext-apac-tokyo"
+AUDIT = "Synthetic isolated shadow contract"
+ACTOR = "local-fixture"
+ZERO = "0" * 64
+METERS = (
+    "r2_class_a_ops r2_class_b_ops r2_standard_daily_peak_byte_days worker_cpu_ms "
+    "worker_requests do_requests do_duration_gb_ms d1_rows_read d1_rows_written "
+    "d1_storage_byte_months do_rows_read do_rows_written do_storage_byte_months "
+    "log_ingested_bytes log_retained_byte_days queue_ops r2_egress_bytes"
+).split()
+
+
+def h(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+def encoded(plain):
+    return 64 + plain + 16 * ((plain + 1048559) // 1048560)
+
+
+def canary_fixture(complete):
+    # The existing fixture resolves its migration directory relative to its
+    # own location. Copy only the test source into a temporary fixture root;
+    # symlink the frozen migration files, not any production database.
+    source = (ROOT / "ops/check-v2-phase1-canary-sqlite").read_text()
+    if not complete:
+        checkpoint = 'hold("budget-hold")\n'
+        assert source.count(checkpoint) == 1, "canary admission fixture checkpoint drift"
+        source = source.split(checkpoint)[0] + 'stage=attempt("D0","stage")\n'
+    for variable in (
+        "CARRACK_PHASE1_LOCAL_WIRE_FIXTURE", "CARRACK_PHASE1_TEST_NO_CAPABILITY",
+        "CARRACK_PHASE1_TEST_DEAD_ORPHAN", "CARRACK_PHASE1_TEST_EXPIRED_TOKEN",
+    ):
+        os.environ.pop(variable, None)
+    saved_argv = sys.argv
+    with tempfile.TemporaryDirectory(prefix="shadow-0125-") as path:
+        root = Path(path)
+        migrations = root / "apps/control-worker/migrations"
+        migrations.mkdir(parents=True)
+        (root / "ops").mkdir()
+        for migration in MIGRATIONS:
+            if int(migration.name[:4]) <= 125:
+                (migrations / migration.name).symlink_to(migration)
+        script = root / "ops/canary_fixture.py"
+        script.write_text(source)
+        try:
+            sys.argv = [str(script)]  # no OUT, no file/database export
+            return runpy.run_path(str(script))
+        finally:
+            sys.argv = saved_argv
+
+
+def insert(table, **values):
+    return db.execute(
+        f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",
+        tuple(values.values()),
+    )
+
+
+def one(sql, *args):
+    result = db.execute(sql, args).fetchone()
+    assert result is not None, sql
+    return result
+
+
+def scalar(sql, *args):
+    return one(sql, *args)[0]
+
+
+def record(table, where="1", args=()):
+    cursor = db.execute(f"SELECT * FROM {table} WHERE {where}", args)
+    row = cursor.fetchone()
+    assert row is not None, table
+    return dict(zip((d[0] for d in cursor.description), row))
+
+
+def reject(action, expected=None):
+    db.execute("SAVEPOINT negative")
+    try:
+        action()
+    except sqlite3.IntegrityError as error:
+        if expected:
+            assert expected in str(error), (expected, str(error))
+    else:
+        raise AssertionError("unsafe transition succeeded")
+    finally:
+        db.execute("ROLLBACK TO negative")
+        db.execute("RELEASE negative")
+
+
+def schema():
+    return db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+    ).fetchall()
+
+
+def legacy_snapshot(tables):
+    # Deliberately exclude the historical keyring, even in disposable fixtures.
+    return {table: Counter(db.execute(f'SELECT * FROM "{table}"'))
+            for table in tables if table != "archive_encryption_keys"}
+
+
+def upgrade(through=None):
+    db.commit()
+    old_schema = schema()
+    old_tables = {r[1] for r in old_schema if r[0] == "table" and not r[1].startswith("sqlite_")}
+    old_objects = {r[1] for r in old_schema}
+    key_objects = {r[1] for r in old_schema if r[2] == "archive_encryption_keys"}
+    old_rows = legacy_snapshot(old_tables)
+    violations = []
+
+    def authorizer(filename, action, a, b, database, trigger):
+        if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE,
+                      sqlite3.SQLITE_DELETE, sqlite3.SQLITE_CREATE_TRIGGER,
+                      sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_ALTER_TABLE,
+                      sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_CREATE_INDEX,
+                      sqlite3.SQLITE_DROP_INDEX) and (a in key_objects or b in key_objects):
+            violations.append((action, a, b))
+            return sqlite3.SQLITE_DENY
+        if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) and a in old_tables:
+            return sqlite3.SQLITE_DENY
+        if action in (sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_INDEX,
+                      sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_INDEX) and (
+                a in old_objects or b in old_objects):
+            if (
+                action == sqlite3.SQLITE_CREATE_INDEX
+                and filename == POLLING_MIGRATION
+                and database == "main"
+                and trigger is None
+                and (a, b) in POLLING_INDEXES
+            ):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_CREATE_TRIGGER and b in ("segment_stream_receipts", "task_materialization_receipts"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT,5)
+    db.execute("PRAGMA recursive_triggers=ON")
+    for filename, index, table in [
+        ("0135_other.sql", "agent_commands_active_expiry", "agent_commands"),
+        (POLLING_MIGRATION, "agent_commands_other", "agent_commands"),
+        (POLLING_MIGRATION, "agent_commands_active_expiry", "automation_runs"),
+    ]:
+        assert authorizer(
+            filename, sqlite3.SQLITE_CREATE_INDEX, index, table, "main", None
+        ) == sqlite3.SQLITE_DENY, (filename, index, table)
+    try:
+        for migration in MIGRATIONS:
+            if int(migration.name[:4]) > 125 and (through is None or int(migration.name[:4])<=through):
+                db.set_authorizer(partial(authorizer, migration.name))
+                db.executescript(migration.read_text())
+    finally:
+        db.set_authorizer(None)
+    assert not violations
+    after = {(kind, name): (table, sql) for kind, name, table, sql in schema()}
+    for kind, name, table, sql in old_schema:
+        assert after[(kind, name)] == (table, sql), f"legacy object changed: {name}"
+    assert old_rows == legacy_snapshot(old_tables), "populated legacy rows changed"
+    assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_enrollments") == 0
+    assert scalar("SELECT state FROM v2_shadow_retirement_authority") == "disarmed"
+    assert scalar("SELECT frozen FROM v2_shadow_tuning_freeze") == 1
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_capabilities") == 0
+    assert scalar("SELECT charged_bytes FROM v2_shadow_shared_capacity") == scalar(
+        "SELECT COALESCE(SUM(reserved_bytes),0) FROM v2_occupancy WHERE released_at_ms IS NULL"
+    )
+
+
+def now():
+    return clock[0]
+
+
+def seed_dataset(dataset, source="hl-fixture"):
+    insert("datasets", dataset_id=dataset, source_id=source, name=dataset,
+           source_region="hawk", sync_policy_json="{}", policy_generation=1,
+           status="active", created_at_ms=now(), updated_at_ms=now())
+
+
+def task(task_id, dataset, kind, count, size, observation, state="output_uploaded"):
+    insert("tasks", task_id=task_id, task_kind=kind, task_schema=1,
+           source="segment-stream" if kind == "segment.stream.seal" else "fixture",
+           dataset=dataset, source_region="hawk", observation_id=observation,
+           member_set_root_hex=h(task_id), member_count=count, source_bytes=size,
+           destination_bytes_limit=size, network_bytes_limit=size, runtime_limit_ms=86400000,
+           not_before_ms=now()-DAY, deadline_ms=now()+DAY, state=state,
+           selected_executor_id="hawk", selected_executor_generation=1, attempt_count=1,
+           idempotency_key=task_id, created_by=ACTOR, audit_reason=AUDIT,
+           created_at_ms=now()-DAY, updated_at_ms=now())
+
+
+def source_id(n):
+    return f"hl-raw-{n}"
+
+
+def shadow_id(n):
+    return f"shadow-raw-{n}"
+
+
+def enrollment(n):
+    return f"enrollment-{n}"
+
+
+def stream(n):
+    return f"stream-{n}"
+
+
+def seed_v1(first_source="hyperliquid"):
+    # Exercise the production registration alongside the provider-specific one.
+    if first_source != "hl-fixture":
+        insert("sources", source_id=first_source, name="S3 fixture", provider_kind="s3-compatible",
+               status="active", created_at_ms=now(), updated_at_ms=now())
+    insert("sources", source_id="hl-fixture", name="Hyperliquid fixture", provider_kind="hyperliquid",
+           status="active", created_at_ms=now(), updated_at_ms=now())
+    for n in (1, 2):
+        seed_dataset(source_id(n), first_source if n == 1 else "hl-fixture")
+        seed_dataset(shadow_id(n))
+        insert("dataset_retention_owners", dataset_id=source_id(n), retention_owner="v1_hawk_only",
+               opted_in_at_ms=now(), audit_reason=AUDIT)
+        insert("dataset_identity_reservations", reservation_kind="dataset_archive", scope_id="*",
+               identity_value=shadow_id(n), dataset_id=shadow_id(n), archive_id=shadow_id(n),
+               physical_root_slug=shadow_id(n), v2_alias_eligible=1, origin="v2_dataset_registry",
+               reserved_at_ms=now())
+        insert("segment_stream_sources", stream_id=stream(n), dataset_id=source_id(n), source_region="hawk",
+               controller_executor_id="hawk", controller_executor_generation=1, bucket_name="synthetic-raw",
+               r2_binding="SEGMENT_STREAM_R2_FIXTURE", credential_profile="catalog",
+               receipt_prefix=f"stream-{n}/receipts/", manifest_prefix=f"stream-{n}/manifests/",
+               maximum_batch_members=256, state="active", created_at_ms=now(), updated_at_ms=now())
+    # Nonempty V1 schedule, owner and legacy task_specs at the migration boundary.
+    doc = compact({"schedules":[{"schedule_id":"fixture-v1","program_kind":"catalog.scan","interval_seconds":300}]})
+    insert("automation_presets", preset_id="fixture-v1", revision=1, preset_schema=1,
+           document_json=doc, document_sha256_hex=h(doc), created_by=ACTOR, audit_reason=AUDIT,
+           idempotency_key="v1-preset", created_at_ms=now())
+    insert("automation_active_preset", singleton_id="active", preset_id="fixture-v1", revision=1,
+           activation_sequence=1, last_idempotency_key="v1-active", activated_by=ACTOR,
+           audit_reason=AUDIT, activated_at_ms=now())
+    task("v1-raw-task", source_id(1), "catalog.raw_transfer", 1, 1, h("v1"), "committed")
+    insert("task_specs", task_id="v1-raw-task", spec_kind="catalog.raw_transfer", spec_schema=1,
+           spec_json="{}", spec_sha256_hex=h("v1-spec"))
+
+
+def batch(n, batch_id, keys, accepted):
+    manifest = h(batch_id)
+    reference = f"stream-{n}/manifests/{manifest}.upload-set.json"
+    task(batch_id, source_id(n), "segment.stream.seal", len(keys), len(keys)*10, manifest)
+    insert("task_attempts", task_id=batch_id, attempt=1, executor_id="hawk", executor_generation=1,
+           lease_token_hash_hex=h("lease-"+batch_id), leased_at_ms=now()-1000,
+           lease_expires_at_ms=now()+10000, started_at_ms=now()-1000,
+           finished_at_ms=now(), outcome="succeeded", receipt_digest_hex=manifest)
+    report = compact({"stream_id":stream(n), "upload_set_bucket":"synthetic-raw",
+                      "upload_set_object_key":reference, "upload_set_sha256_hex":manifest,
+                      "upload_set_bytes":120, "upload_receipts":len(keys),
+                      "upload_set_uncompressed_bytes":len(keys)*10})
+    insert("task_attempt_results",task_id=batch_id,attempt=1,executor_id="hawk",executor_generation=1,
+           outcome="succeeded",receipt_digest_hex=manifest,report_schema="carrack-segment-stream-task-result/v1",
+           report_json=report,report_sha256_hex=h("report-"+batch_id),reported_at_ms=now())
+    insert("materialization_obligations",task_id=batch_id,attempt=1,materialization_kind="segment_upload_set",
+           state="pending",bucket_name="synthetic-raw",reference_key=reference,reference_bytes=120,
+           reference_sha256_hex=manifest,member_count=len(keys),materialized_bytes=len(keys)*10,
+           created_at_ms=now(),credential_profile="catalog")
+    for key in keys:
+        insert("segment_stream_receipts",stream_id=stream(n),receipt_key=key,receipt_sha256_hex=h("receipt-"+key),
+               segment_name=key,object_key="object-"+key,uncompressed_sha256_hex=h("raw-"+key),uncompressed_bytes=10,
+               compressed_sha256_hex=h("stored-"+key),compressed_bytes=7,batch_task_id=batch_id,discovered_at_ms=now()+DAY)
+    if accepted:
+        accept_batch(batch_id)
+
+
+def accept_batch(batch_id):
+    obligation = record("materialization_obligations", "task_id=?", (batch_id,))
+    # Deliberately skew acceptance times across activation. Pair membership,
+    # not timestamp order, defines baseline and subsequent intake.
+    accepted_at = now()-DAY
+    insert("task_materialization_receipts",task_id=batch_id,attempt=1,hawk_executor_id="hawk",hawk_executor_generation=1,
+           receipt_schema="carrack-segment-materialization/v1",upload_set_bucket=obligation["bucket_name"],
+           upload_set_object_key=obligation["reference_key"],upload_set_bytes=obligation["reference_bytes"],
+           upload_set_sha256_hex=obligation["reference_sha256_hex"],segment_count=obligation["member_count"],
+           materialized_bytes=obligation["materialized_bytes"],local_logical_path=f"/carrack/tasks/{batch_id}/attempt-1/raw",
+           receipt_sha256_hex=h("materialized-"+batch_id),accepted_at_ms=accepted_at)
+    db.execute("UPDATE materialization_obligations SET state='accepted',accepted_at_ms=? WHERE task_id=?", (accepted_at,batch_id))
+    db.execute("UPDATE tasks SET state='verified' WHERE task_id=?", (batch_id,))
+
+
+def conflicting_attempt(batch_id):
+    # Synthetic V1 inputs for both the SQLite and local Workerd cases.
+    rows = {}
+    for table in ("task_attempts","task_attempt_results","materialization_obligations","task_materialization_receipts"):
+        row = record(table,"task_id=? AND attempt=1",(batch_id,))
+        rows[table] = row | {"attempt":2}
+    rows["task_attempt_results"]["report_sha256_hex"] = h("conflicting-report-"+batch_id)
+    rows["task_materialization_receipts"].update(
+        receipt_sha256_hex=h("conflicting-materialization-"+batch_id),
+        local_logical_path=f"/carrack/tasks/{batch_id}/attempt-2/raw")
+    return rows
+
+
+# Populate real historical canary proof, drill, occupancy and fence rows on
+# exactly 0125, as well as nonempty V1 schedule/owner/specs, then compare all.
+full = canary_fixture(True)
+db, clock = full["db"], full["CLOCK"]
+seed_v1()
+legacy_examples = {
+    table: record(table)
+    for table in ("dataset_policy_activations","dataset_active_policies","archive_generations_v2","replica_proofs_v2")
+}
+legacy_drills = [record("recovery_verification_receipts", "receipt_kind=?", (mode,))
+                 for mode in ("api_clean_restore","local_dir_restore")]
+upgrade()
+assert scalar("SELECT COUNT(*) FROM replica_proofs_v2") > 0
+assert scalar("SELECT COUNT(*) FROM v2_temp_retirement_fence_log") > 0
+db.close()
+print("populated 0125 committed canary + nonempty V1 rows and all legacy schema preserved")
+
+# A live canary reservation gives us legitimate additional legacy admission
+# operations; its existing D0 stage charge cannot disappear at shadow birth.
+live = canary_fixture(False)
+db, clock = live["db"], live["CLOCK"]
+
+
+def seed_history():
+    seed_v1()
+    batch(1,"baseline-256",[f"old-{i:03}" for i in range(256)],True)
+    batch(1,"baseline-tail",["old-tail"],True)
+    batch(1,"inflight",["a-inflight"],False)
+    upgrade()
+
+
+seed_history()
+v1_tables = ("dataset_retention_owners","automation_presets","automation_active_preset","task_specs")
+v1_rows = legacy_snapshot(v1_tables)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_accepted_pairs WHERE stream_id=?",stream(1)) == 257
+
+def enroll(n, maximum):
+    extension = {"extra_pairs":maximum-4096} if maximum>4096 else {}
+    ds, en, sink = shadow_id(n), enrollment(n), f"gdrive-shadow-{n}"
+    insert("v2_shadow_enrollments",enrollment_id=en,dataset_id=ds,archive_id=ds,physical_root_slug=ds,
+           source_dataset_id=source_id(n),stream_id=stream(n),source_archive_id=source_id(n),
+           source_root_slug=source_id(n),replayability="unreplayable_realtime",max_baseline_pairs=min(4096,maximum),**extension,
+           custody_domain_a="offline-a",custody_domain_b="offline-b",custody_signer_a="signer-a",custody_signer_b="signer-b",
+           created_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    tags = compact({"cf_provider_kind":"google_drive","cf_drive_id":f"drive-{n}","cf_root_folder_id":f"root-{n}",
+                    "cf_object_prefix":f"carrack-v2-shadow-{n}-","cf_lookup_verify_datasets":ds,
+                    "cf_policy_allows_lookup_verify":"true","cf_upload_grant_id":f"grant-{n}",
+                    "cf_verifier_pubkey_hex":live["issuer"],"cf_account_max_concurrent_shards":"1"})
+    insert("v2_archive_sink_inventory",sink_id=sink,observed_by_executor_id="hawk",observed_by_executor_generation=1,
+           account_id=f"account-{n}",physical_destination_key=f"gdrive:shadow:{n}",endpoint_generation=f"endpoint-{n}",
+           capability_revision=h(sink),authority_class="authoritative_backup",transport_class="cloud_api",failure_domain="google",
+           is_non_deletable_or_local=0,uses_managed_third_party_issuer=0,carrenc1_supported=1,max_encoded_pack_bytes=GIB,
+           status="observed",tags_json=tags,observed_at_ms=now(),observation_ttl_ms=DAY,updated_at_ms=now())
+    db.execute("UPDATE v2_archive_sink_inventory SET status='active',activated_by=?,activated_at_ms=? WHERE sink_id=?",(ACTOR,now(),sink))
+    insert("credential_health",grant_id=f"grant-{n}",sink_id=sink,observed_by_executor_id="hawk",observed_by_executor_generation=1,
+           grant_revision=1,account_id=f"account-{n}",endpoint_generation=f"endpoint-{n}",auth_state="healthy",last_probe_ok_at_ms=now(),
+           observer_seen_at_ms=now(),probe_max_age_ms=DAY,grant_count_on_client=1,volume_uuid_matched=1,
+           last_observation_request_id=h("probe-"+sink),updated_at_ms=now())
+    # The existing attested escrow lane remains allowed; no historical key
+    # material is supplied, read or written.
+    key_id = f"{n:016x}"
+    keys = compact([key_id])
+    insert("crypto_attested_archive_keys",archive_id=ds,key_id=key_id,status="active",created_at_ms=now(),
+           attested_at_ms=now(),key_origin="crypto_worker_generated",issuer_pubkey_hex=live["issuer"],attestation_signature_hex="ab"*64)
+    insert("recovery_verification_receipts",receipt_id=f"escrow-{n}",receipt_kind="key_backup_verified_receipt",
+           archive_id=ds,key_id_set_digest_hex=h("keyset-"+ds),key_ids_json=keys,export_bundle_sha256=h("export-"+ds),
+           offline_copy_count=2,offline_failure_domains_json=compact(["offline-a","offline-b"]),verified_by=ACTOR,
+           audit_reason=AUDIT,verified_at_ms=now())
+    insert("v2_shadow_keyring_audits",audit_id=f"keyring-{n}",enrollment_id=en,key_backup_receipt_id=f"escrow-{n}",
+           key_id_set_digest_hex=h("keyset-"+ds),key_ids_json=keys,export_sha256_hex=h("export-"+ds),
+           issuer_pubkey_hex=live["issuer"],anchor_sha256_hex=h("key-anchor-"+ds),status="clean",observed_at_ms=now(),
+           recorded_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    destination = dict(sink_id=sink,account_id=f"account-{n}",physical_destination_key=f"gdrive:shadow:{n}",
+                       endpoint_generation=f"endpoint-{n}",capability_revision=h(sink),drive_id=f"drive-{n}",
+                       root_folder_id=f"root-{n}",object_prefix=f"carrack-v2-shadow-{n}-",grant_id=f"grant-{n}")
+    p, envelope, dest = h("policy-"+ds),h("envelope-"+ds),h("dest-"+ds)
+    policy = dict(spec=dict(schema="carrack-shadow-dataset-policy/v1",mode="shadow_only",
+          identity=dict(dataset_id=ds,archive_id=ds,physical_root_slug=ds),
+          source=dict(identity=dict(dataset_id=source_id(n),archive_id=source_id(n),physical_root_slug=source_id(n)),
+                      stream_id=stream(n),replayability="unreplayable_realtime"),
+          packing=dict(pack_format="carrpkv2_member_codecs_v4",member_zstd_level=3,extent_bytes=512*MIB),
+          encryption_mode="carrenc1_required",max_generation_objects=24,max_generation_stored_bytes=2*GIB,
+          layout_spec_ref="hyperliquid-realtime/v1",retention=dict(deletion_protection=False,safety_delay_ms=60000)),
+          destination=destination,effective_max_encoded_pack_bytes=GIB,policy_content_digest_hex=p,
+          allowed_envelope_digest_hex=envelope,approved_destinations_digest_hex=dest)
+    insert("v2_shadow_policy_approvals",approval_id=f"approval-{n}",enrollment_id=en,expected_activation_seq=0,
+           expected_policy_revision=0,policy_content_digest_hex=p,allowed_envelope_digest_hex=envelope,
+           approved_destinations_digest_hex=dest,max_baseline_pairs=min(4096,maximum),**extension,request_sha256_hex=h("preview-"+ds),
+           actor=ACTOR,audit_reason=AUDIT,approved_at_ms=now(),expires_at_ms=now()+DAY)
+    return dict(enrollment_id=en,activation_seq=1,predecessor_seq=0,expected_policy_revision=0,
+                approval_id=f"approval-{n}",operation_id=f"activate-{n}",request_sha256_hex=h("activate-"+ds),
+                policy_content_digest_hex=p,allowed_envelope_digest_hex=envelope,approved_destinations_digest_hex=dest,
+                compiled_policy_json=compact(policy),**destination,max_generation_objects=24,max_generation_stored_bytes=2*GIB,
+                max_encoded_object_bytes=GIB,activated_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+
+
+def capability(n, wave=1):
+    en = enrollment(n)
+    if not scalar("SELECT COUNT(*) FROM v2_shadow_capabilities WHERE enrollment_id=?",en):
+        insert("v2_shadow_capabilities",enrollment_id=en,revision=1,activation_seq=1,wave=wave,
+               admission_enabled=1,repair_enabled=int(wave==2),early_retirement_enabled=0,tuning_enabled=0,
+               actor=ACTOR,audit_reason=AUDIT,updated_at_ms=now())
+    else:
+        db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,wave=?,repair_enabled=?,updated_at_ms=? WHERE enrollment_id=?",
+                   (wave,int(wave==2),now(),en))
+
+
+def intake(n, key):
+    fields = record("v2_shadow_accepted_pairs","stream_id=? AND receipt_key=?",(stream(n),key))
+    insert("v2_shadow_intake",enrollment_id=enrollment(n),**fields,admitted_at_ms=now())
+    return scalar("SELECT intake_seq FROM v2_shadow_intake WHERE enrollment_id=? AND receipt_key=?",enrollment(n),key)
+
+
+if __name__ == "__main__":
+    # Preserve a sealed enrollment, intake, and a partially sealed snapshot
+    # across the production predecessor, including the immutable digests.
+    saved = live, db, clock
+    live = canary_fixture(False)
+    db, clock = live["db"], live["CLOCK"]
+    seed_v1("hl-fixture")
+    batch(1,"predecessor",["old"],True)
+    upgrade(130)
+    for n in (1,2):
+        insert("v2_shadow_policy_activations",**enroll(n,10))
+        capability(n)
+    insert("v2_shadow_baseline_seals",enrollment_id=enrollment(2),member_count=0,page_count=0,
+           ordered_root_sha256_hex=h("empty"),sealed_at_ms=now())
+    batch(2,"pre-intake",["new"],True)
+    intake(2,"new")
+    insert("v2_shadow_baseline_pages",enrollment_id=enrollment(1),page_seq=1,first_member_ordinal=1,
+           member_count=1,page_sha256_hex=h("pre-page"),sealed_at_ms=now())
+    tables = [r[1] for r in schema() if r[0]=="table" and r[1].startswith("v2_shadow_")]
+    previous = legacy_snapshot(tables)
+    db.executescript(next(m for m in MIGRATIONS if m.name.startswith("0131_")).read_text())
+    for table,rows in previous.items():
+        if table in ("v2_shadow_enrollments","v2_shadow_policy_approvals","v2_shadow_baseline_captures","v2_shadow_baseline_seals"):
+            rows = Counter({(*row,0):n for row,n in rows.items()})
+        assert rows==legacy_snapshot([table])[table],table
+    assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    assert not db.execute("SELECT * FROM v2_shadow_next_capture").fetchall()
+    # The sole schema difference must be the expanded source predicate.
+    before = schema()
+    previous = legacy_snapshot([name for kind,name,_,_ in before if kind=="table"])
+    db.executescript(next(m for m in MIGRATIONS if m.name.startswith("0132_")).read_text())
+    expected = []
+    for kind,name,table,sql in before:
+        if name=="v2_shadow_enrollment_identity_guard":
+            sql = sql.replace("p.provider_kind='hyperliquid'",
+                              "(p.provider_kind='hyperliquid' OR (p.source_id='hyperliquid' AND p.provider_kind='s3-compatible'))")
+        expected.append((kind,name,table,sql))
+    assert schema()==expected
+    assert previous==legacy_snapshot(previous)
+    assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    insert("v2_shadow_baseline_seals",enrollment_id=enrollment(1),member_count=1,page_count=1,
+           ordered_root_sha256_hex=h("pre-root"),sealed_at_ms=now())
+    db.close()
+    live = canary_fixture(False)
+    db, clock = live["db"], live["CLOCK"]
+    seed_v1("hydromancer-other")
+    upgrade()
+    reject(lambda:enroll(1,10),"registered raw source")
+    db.close()
+    live, db, clock = saved
+    print("populated 0130 -> 0131 -> 0132 preserved sealed and in-progress baselines and intake")
+
+
+def worker_sql(module, name):
+    import re
+    source = (ROOT / f"apps/control-worker/src/{module}.rs").read_text()
+    match = re.search(r"const\s+"+name+r'\s*:\s*&str\s*=\s*"([^"]+)";',source)
+    assert match, name
+    return match.group(1)
+
+
+def check_pair_gates(en, scan):
+    # Use the production statements, with satisfied predicates on both
+    # sides of each hold check. A short circuit on missing authority would
+    # conceal the old full-enrollment join.
+    module = "cf_v2_generation_reservation"
+    prepare = worker_sql("cf_v2_orchestrator","PREPARE_NEXT_SQL")
+    ordinary = worker_sql(module,"RESERVE_SCOPE_SQL")
+    original = worker_sql(module,"ORIGINAL_WINDOW_SQL")
+    successor = f"WITH original_window AS ({original}) "+worker_sql(module,"SUCCESSOR_SCOPE_SQL")
+    commit_cas = worker_sql("cf_v2_phase1_generation","COMMIT_CAS_SQL")
+    hold = worker_sql("cf_v2_dual_run_enrollment","OPEN_PAIR_HOLD_SQL")
+    def bounded(query, args, expected):
+        # One VM budget per execution, including the successful commit's
+        # publication triggers. The former conflict probe alone exceeded 2M.
+        db.set_progress_handler(lambda:1, 100_000)
+        try:
+            result = db.execute(query,args)
+            if query==commit_cas:
+                assert result.rowcount==int(expected)
+            else:
+                rows = result.fetchall()
+                assert len(rows)==int(expected),query
+                if expected and query in (ordinary,successor):
+                    columns = [d[0] for d in result.description]
+                    assert rows[0][columns.index("maximum_batch_members")]==256
+        finally:
+            db.set_progress_handler(None,0)
+
+    def blocked(query, args):
+        db.execute("SAVEPOINT pair_hold")
+        # Simulate a conflicting accepted attempt in the disposable fixture.
+        for table,row in conflicting_attempt("large-0").items():
+            insert(table,**row)
+        db.execute("UPDATE tasks SET attempt_count=2 WHERE task_id='large-0'")
+        pair = next(r for r in db.execute(scan,(en,None,256)) if r[-1]==2)
+        args_hold = (en,h(compact(pair)),now())
+        assert db.execute(hold,args_hold).rowcount==1
+        assert db.execute(hold,args_hold).rowcount==0
+        assert scalar("SELECT count(*) FROM v2_shadow_open_pair_holds WHERE enrollment_id=?",en)==1
+        # Even after the input reverts, the persisted hold must fence the CAS.
+        db.execute("UPDATE tasks SET attempt_count=1 WHERE task_id='large-0'")
+        bounded(query,args,False)
+        db.execute("ROLLBACK TO pair_hold")
+        db.execute("RELEASE pair_hold")
+        bounded(query,args,True)
+
+    def scope():
+        return (1,1,h("policy-"+shadow_id(1)),
+                scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en),
+                scalar("SELECT revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en),
+                "keyring-1",1)
+
+    seed_campaign([1])
+    blocked(prepare,(en,0,now()))
+    gate = worker_sql("cf_v2_dual_run_enrollment","INTAKE_GATE_SQL")
+    preview = worker_sql("dataset_policy_support","SHADOW_PREVIEW_SQL")
+    # Simulate source reassignment after enrollment without writing V1 rows.
+    reassigned = """WITH datasets AS (
+        SELECT dataset_id,status,'hydromancer-other' AS source_id FROM main.datasets
+    ), sources(source_id,status,provider_kind) AS (
+        VALUES ('hydromancer-other','active','s3-compatible')
+    ) """
+    for query,args in ((preview,(en,)), (gate,(en,1,1,scope()[3])), (ordinary,(en,*scope()))):
+        bounded(query,args,True)
+        bounded(reassigned+query,args,False)
+    blocked(ordinary,(en,*scope()))
+    res = "pair-window"
+    sizes = {"D0":32*MIB,"R0":MIB}
+    g = reserve(1,res,sizes,1)
+    for ordinal in sizes:
+        final_copy(1,res,ordinal)
+    prove(res,1)
+    attest(res)
+    blocked(commit_cas,(en,res,1,now(),AUDIT,1,*scope()[-3:],h("frozen-"+res),None,None,None))
+    assert scalar("SELECT reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))==res
+    insert("v2_shadow_loss_incidents",incident_id="pair-loss",enrollment_id=en,affected_reservation_id=res,
+           affected_proof_id="proof-"+res,kind="committed_loss",lost_before_qualification=1,
+           evidence_sha256_hex=h("pair-loss"),confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    insert("v2_shadow_repair_source_pins",pin_id="pair-pin",incident_id="pair-loss",affected_reservation_id=res,
+           source_manifest_sha256_hex=h("source-"+res),source_pin_sha256_hex=h("pair-pin"),
+           logical_membership_root_sha256=g["logical_membership_root_sha256"],namespace_root_sha256=g["namespace_root_sha256"],
+           verification_sha256_hex=h("pair-check"),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+    capability(1,2)
+    insert("v2_shadow_holds",hold_id="unrelated-source",enrollment_id=en,kind="source",
+           scope_digest_hex=h("source"),opened_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+    blocked(successor,(en,"pair-loss",res,1,"proof-"+res,res,*scope(),"pair-pin",2,res,g["reserved_checkpoint_sha256"]))
+    print("40257-member prepare, ordinary and successor reserve, and commit bounded and fenced by durable pairing holds")
+
+
+def check_large_capture():
+    # Exercise the actual Worker keyset query through a complete scan cycle.
+    scan = worker_sql("cf_v2_dual_run_enrollment","INTAKE_PAGE_SQL")
+    plan = [r[3] for r in db.execute("EXPLAIN QUERY PLAN "+scan,(enrollment(1),None,256))]
+    assert any("stream_id=? AND receipt_key>?" in r for r in plan),plan
+    assert any("SEARCH r " in r and "stream_id=? AND receipt_key=?" in r for r in plan),plan
+    assert any("SEARCH t " in r and "task_id=?" in r for r in plan),plan
+    # A bound exceeded on a later page must never install a partial capture.
+    db.execute("SAVEPOINT late_overflow")
+    insert("v2_shadow_policy_activations",**enroll(1,256))
+    reject(lambda:db.execute("INSERT INTO v2_shadow_capture_steps SELECT * FROM v2_shadow_next_capture"),"overflow")
+    assert scalar("SELECT count(*) FROM v2_shadow_capture_steps")==1
+    assert scalar("SELECT count(*) FROM v2_shadow_baseline_captures")==0
+    db.execute("ROLLBACK TO late_overflow")
+    db.execute("RELEASE late_overflow")
+    en = enrollment(1)
+    for j in range(625):
+        batch(1,f"large-{j}",[f"large-{j:04}-{i:02}" for i in range(64)],True)
+    batch(1,"late-in-range",["large-0500-late"],False)
+    activation = enroll(1,65536)
+    insert("v2_shadow_policy_activations",**activation)
+    capability(1)
+    assert scalar("SELECT max(member_ordinal) FROM v2_shadow_baseline_members")==255
+    accept_batch("late-in-range")
+    accept_batch("inflight")
+    reject(lambda:intake(1,"large-0500-late"),"sealed baseline")
+    reject(lambda:db.execute("INSERT OR REPLACE INTO v2_shadow_capture_steps SELECT * FROM v2_shadow_capture_steps"),"stale")
+    reject(lambda:insert("v2_shadow_baseline_captures",enrollment_id=en,member_count=255,captured_at_ms=now()),"complete activation")
+    # Interrupt any page that degenerates into a scan of the prior 40k
+    # members per insert. The VM budget includes the batch membership sums.
+    def page_budget():
+        nonlocal blocks
+        blocks += 1
+        return blocks > 50
+    db.set_progress_handler(page_budget, 100_000)
+    steps = 1
+    while scalar("SELECT count(*) FROM v2_shadow_next_capture"):
+        blocks = 0
+        before = scalar("SELECT max(member_ordinal) FROM v2_shadow_baseline_members WHERE enrollment_id=?",en)
+        db.execute("INSERT INTO v2_shadow_capture_steps SELECT * FROM v2_shadow_next_capture")
+        assert scalar("SELECT max(member_ordinal) FROM v2_shadow_baseline_members WHERE enrollment_id=?",en)-before<=256
+        steps += 1
+    db.set_progress_handler(None,0)
+    assert steps==158
+    assert scalar("SELECT member_count+extra_pairs FROM v2_shadow_baseline_captures")==40257
+    assert scalar("SELECT count(*) FROM v2_shadow_baseline_members")==40257
+    for page in range(158):
+        first = 1+page*256
+        rows = db.execute("SELECT * FROM v2_shadow_baseline_members WHERE enrollment_id=? AND member_ordinal>=? ORDER BY member_ordinal LIMIT 256",(en,first)).fetchall()
+        insert("v2_shadow_baseline_pages",enrollment_id=en,page_seq=page+1,first_member_ordinal=first,
+               member_count=len(rows),page_sha256_hex=h(compact(rows)),sealed_at_ms=now())
+    seal = dict(enrollment_id=en,member_count=4096,page_count=158,ordered_root_sha256_hex=h("root"),sealed_at_ms=now())
+    reject(lambda:insert("v2_shadow_baseline_seals",**seal),"complete ordered")
+    insert("v2_shadow_baseline_seals",**seal,extra_pairs=40257-4096)
+    cursor = None
+    admitted = []
+    seen = 0
+    while True:
+        rows = db.execute(scan,(en,cursor,256)).fetchall()
+        seen += len(rows)
+        for row in rows:
+            assert row[-1] in (0,1)
+            if row[-1]:
+                admitted.append(row[1])
+                intake(1,row[1])
+        if len(rows)<256:
+            break
+        cursor = rows[-1][1]
+    assert seen==40259 and admitted==["a-inflight","large-0500-late"]
+    batch(1,"below",["00-below"],True)
+    assert [r[1] for r in db.execute(scan,(en,None,256)) if r[-1]]==["00-below"]
+    assert intake(1,"00-below")==3
+    check_pair_gates(en, scan)
+    print("40257 historical pairs excluded across 158 capture and seal pages, late acceptance and restart passed")
+
+act1 = enroll(1,257)
+act2 = enroll(2,0)
+# An overflow aborts the complete first-activation mutation.
+db.execute("SAVEPOINT overflow")
+batch(2,"would-overflow",["already-accepted"],True)
+reject(lambda:insert("v2_shadow_policy_activations",**act2),"overflow")
+assert scalar("SELECT COUNT(*) FROM v2_shadow_baseline_members WHERE enrollment_id=?",enrollment(2)) == 0
+assert scalar("SELECT COUNT(*) FROM v2_shadow_current_policies WHERE enrollment_id=?",enrollment(2)) == 0
+db.execute("ROLLBACK TO overflow")
+db.execute("RELEASE overflow")
+insert("v2_shadow_policy_activations",**act1)
+insert("v2_shadow_policy_activations",**act2)
+db.execute("INSERT INTO v2_shadow_capture_steps SELECT * FROM v2_shadow_next_capture")
+assert scalar("SELECT member_count FROM v2_shadow_baseline_captures WHERE enrollment_id=?",enrollment(1)) == 257
+assert scalar("SELECT member_count FROM v2_shadow_baseline_captures WHERE enrollment_id=?",enrollment(2)) == 0
+capability(1)
+capability(2)
+accept_batch("inflight")
+reject(lambda:intake(1,"a-inflight"),"sealed baseline")
+reject(lambda:insert("v2_shadow_baseline_seals",enrollment_id=enrollment(1),member_count=257,page_count=0,
+                     ordered_root_sha256_hex=h("partial"),sealed_at_ms=now()),"complete ordered")
+for page,first,count in [(1,1,256),(2,257,1)]:
+    rows = db.execute("SELECT receipt_key,receipt_sha256_hex,materialization_receipt_sha256_hex FROM v2_shadow_baseline_members "
+                      "WHERE enrollment_id=? AND member_ordinal>=? ORDER BY member_ordinal LIMIT 256",(enrollment(1),first)).fetchall()
+    assert len(rows)==count
+    fields = dict(enrollment_id=enrollment(1),page_seq=page,first_member_ordinal=first,member_count=count,
+                  page_sha256_hex=h(compact(rows)),sealed_at_ms=now())
+    if page==2:
+        reject(lambda:insert("v2_shadow_baseline_pages",**(fields|{"first_member_ordinal":258})),"cover captured")
+    insert("v2_shadow_baseline_pages",**fields)
+    reject(lambda:db.execute("INSERT OR REPLACE INTO v2_shadow_baseline_pages VALUES(?,?,?,?,?,?)",tuple(fields.values())),"replacement")
+for n,count,pages in [(1,257,2),(2,0,0)]:
+    insert("v2_shadow_baseline_seals",enrollment_id=enrollment(n),member_count=count,page_count=pages,
+           ordered_root_sha256_hex=h(f"baseline-root-{n}"),sealed_at_ms=now())
+reject(lambda:intake(1,"old-000"),"anti-join")
+i1=intake(1,"a-inflight")
+reject(lambda:intake(1,"a-inflight"),"replacement")
+# A late pair below the prior scan cursor remains eligible on a new cycle.
+batch(1,"later",["0-below-cursor","b-next","c-next"],True)
+i2=intake(1,"0-below-cursor")
+i3=intake(1,"b-next")
+i4=intake(1,"c-next")
+assert i1<i2<i3<i4
+batch(2,"second-stream",["second-raw"],True)
+j1=intake(2,"second-raw")
+assert j1>i4
+assert scalar("SELECT COUNT(*) FROM v2_shadow_baseline_members WHERE enrollment_id=?",enrollment(1))==257
+
+# Real valid legacy shapes copied from the isolated canary, not failing
+# merely because a NOT NULL or foreign key field was omitted.
+ds=shadow_id(1)
+for table, fields in legacy_examples.items():
+    fields = fields | {"dataset_id":ds}
+    for key in ("archive_id","physical_root_slug"):
+        if key in fields: fields[key]=ds
+    if "generation_id" in fields: fields["generation_id"]="manufactured-legacy"
+    if "proof_id" in fields: fields["proof_id"]="manufactured-legacy"
+    reject(lambda table=table,fields=fields:insert(table,**fields),"shadow identity")
+for fields in legacy_drills:
+    fields = fields | {"receipt_id":"legacy-"+fields["receipt_kind"],"archive_id":ds,
+                       "key_ids_json":compact(["0000000000000001"]),"key_id_set_digest_hex":h("keyset-"+ds),"verified_at_ms":now()}
+    reject(lambda fields=fields:insert("recovery_verification_receipts",**fields),"shadow identity")
+reject(lambda:insert("dataset_retention_owners",dataset_id=ds,retention_owner="v2_quorum_controller",opted_in_at_ms=now(),audit_reason=AUDIT),"shadow identity")
+reject(lambda:insert("dataset_tunable_configs",dataset_id=ds,activation_seq=1,allowed_envelope_digest_hex=h("envelope-"+ds),
+                     config_revision=1,tunables_json="{}",updated_by=ACTOR,audit_reason=AUDIT,updated_at_ms=now()),"shadow identity")
+reject(lambda:insert("tier1_tuning_scopes",scope_kind="dataset",scope_id=ds,config_revision=1,active_tunables_json="{}",
+                     active_digest_hex=h("tune"),lkg_revision=1,lkg_tunables_json="{}",lkg_digest_hex=h("tune"),
+                     baseline_tunables_json="{}",baseline_digest_hex=h("tune"),policy_activation_seq=1,
+                     policy_envelope_digest_hex=h("env"),lkg_policy_activation_seq=1,lkg_policy_envelope_digest_hex=h("env"),
+                     baseline_policy_activation_seq=1,baseline_policy_envelope_digest_hex=h("env"),synced_tunable_revision=0,
+                     observation_started_at_ms=now(),last_applied_at_ms=now(),last_applied_by=ACTOR,last_bundle_id="bundle",
+                     updated_at_ms=now()),"shadow identity")
+assert v1_rows == legacy_snapshot(v1_tables)
+print("atomic populated/paged and empty baseline boundaries, monotonic anti-join and legacy authority isolation passed")
+
+def seed_campaign(enrollments):
+    insert("v2_shadow_campaigns",campaign_id="campaign",start_at_ms=now()-1000,end_at_ms=now()+29*DAY,
+           soft_ceiling_nano_usd=1000000000,admission_stop_nano_usd=800000000,baseline_sha256_hex=h("baseline"),
+           actor=ACTOR,audit_reason=AUDIT)
+    for n in enrollments:
+        insert("v2_shadow_campaign_enrollments",enrollment_id=enrollment(n),campaign_id="campaign",subcap_nano_usd=350000000,
+               approval_sha256_hex=h(f"budget-{n}"))
+    insert("v2_shadow_headroom_observations",observation_id="known",campaign_id="campaign",sample_sha256_hex=h("headroom"),
+           status="known",observed_at_ms=now(),expires_at_ms=now()+DAY)
+
+
+seed_campaign([1,2])
+
+def capacity():
+    return one("SELECT charged_bytes,headroom_bytes,successor_bytes,protected_total_bytes,revision FROM v2_shadow_shared_capacity")
+
+
+capacity_samples = []
+
+
+def observe_capacity():
+    c,H,S,total,revision=capacity()
+    assert 0<=S<=min(c,H) and total==c+max(0,H-S)<=8*GIB
+    capacity_samples.append((c,H,S))
+    return c,H,S,total,revision
+
+
+def estimate(n,reservation):
+    cost=10000
+    own = scalar("SELECT cost_nano_usd FROM v2_shadow_enrollment_exposure WHERE enrollment_id=?",enrollment(n))
+    total = scalar("SELECT cost_nano_usd FROM v2_shadow_legacy_exposure")+scalar("SELECT SUM(cost_nano_usd) FROM v2_shadow_enrollment_exposure")
+    insert("v2_shadow_spend_ledger",entry_id="estimate-"+reservation,enrollment_id=enrollment(n),
+           reservation_id=reservation,operation_id="estimate-"+reservation,utc_day="2027-01-15",entry_kind="generation_estimate",
+           meters_json=compact(dict.fromkeys(METERS,1)),tariff_id="synthetic",cost_nano_usd=cost,baseline_sha256_hex=h("baseline"),
+           observed_at_ms=now(),legacy_ledger_count=scalar("SELECT COUNT(*) FROM v2_spend_ledger"),
+           shadow_ledger_count=scalar("SELECT COUNT(*) FROM v2_shadow_spend_ledger"),
+           projected_exposure_nano_usd=total+cost,projected_enrollment_nano_usd=own+cost)
+
+
+def reservation_fields(n,reservation,sizes,repair=None):
+    seq,pred,checkpoint=one("SELECT generation_seq,reservation_id,checkpoint_sha256 FROM v2_shadow_heads WHERE archive_id=?",shadow_id(n))
+    original=record("v2_shadow_generations","reservation_id=?",(repair[1],)) if repair else None
+    return dict(reservation_id=reservation,enrollment_id=enrollment(n),archive_id=shadow_id(n),generation_seq=seq+1,
+         activation_seq=1,predecessor_reservation_id=pred,predecessor_checkpoint_sha256=checkpoint,
+         kind="successor_repair" if repair else "ordinary",repair_incident_id=repair[0] if repair else None,state="reserved",
+         reserved_checkpoint_sha256=h("checkpoint-"+reservation),namespace_root_sha256=original["namespace_root_sha256"] if repair else h("namespace-"+reservation),
+         logical_membership_root_sha256=original["logical_membership_root_sha256"] if repair else h("members-"+reservation),
+         planned_stored_bytes=sum(sizes.values()),planned_r2_footprint_bytes=sum(p+encoded(p) for p in sizes.values())+MARKER_ALLOWANCE,
+         expected_capacity_revision=capacity()[-1],planned_object_count=len(sizes),max_ordinal_bytes=max(map(encoded,sizes.values())),
+         reserved_at_ms=now(),operation_id="reserve-"+reservation,request_sha256_hex=h("reserve-"+reservation),
+         actor=ACTOR,audit_reason=AUDIT)
+
+
+def bind_escrow(n,reservation):
+    insert("v2_shadow_generation_escrow_bindings",reservation_id=reservation,audit_id=f"keyring-{n}",
+           key_backup_receipt_id=f"escrow-{n}",key_id_set_digest_hex=h("keyset-"+shadow_id(n)),grant_revision=1)
+
+
+def reserve(n,reservation,sizes,intake_seq=None,repair=None,escrow=True):
+    estimate(n,reservation)
+    values=reservation_fields(n,reservation,sizes,repair)
+    insert("v2_shadow_generations",**values)
+    if escrow:
+        bind_escrow(n,reservation)
+    original=repair[1] if repair else reservation
+    if repair:
+        insert("v2_shadow_repair_authorities",reservation_id=reservation,incident_id=repair[0],
+               affected_reservation_id=repair[1],affected_proof_id="proof-"+repair[1],original_window_reservation_id=repair[1],
+               source_pin_id="pin-"+repair[0],authority_sha256_hex=h("repair-"+reservation),created_at_ms=now())
+    insert("v2_shadow_windows",reservation_id=reservation,source_manifest_sha256_hex=h("source-"+original),
+           source_pin_sha256_hex=h("pin-"+(repair[0] if repair else reservation)),member_count=1,
+           layout_spec_ref="hyperliquid-realtime/v1",encoder_revision="encoder-v4",
+           retained_until_ms=now()+120*DAY,frozen_at_ms=now())
+    if not repair:
+        insert("v2_shadow_window_members",reservation_id=reservation,intake_seq=intake_seq,member_ordinal=1,source_pin_sha256_hex=h("member-pin-"+reservation))
+    for ordinal,size in sizes.items():
+        data=ordinal.startswith("D")
+        tag=original if data else reservation
+        insert("v2_shadow_object_plan",reservation_id=reservation,ordinal=ordinal,role="data" if data else "recovery",
+               ordinal_index=int(ordinal[1:]),wire_version=4,plaintext_bytes=size,ciphertext_bytes=encoded(size),
+               plaintext_sha256_hex=h("plain-"+tag+ordinal),frozen_manifest_sha256_hex=h("manifest-"+tag+ordinal),
+               frame_manifest_digest_hex=h("frames-"+tag+ordinal),plan_binding_digest_hex=h("plan-"+tag+ordinal),
+               first_member_ordinal=0 if data else None,member_count=1 if data else None)
+    insert("v2_shadow_generation_signing_keys",reservation_id=reservation,signer_key_id="signer",
+           verifying_key_b64="a"*44,signed_checkpoint_b64="signed-fixture",checkpoint_sha256_hex=values["reserved_checkpoint_sha256"],
+           physical_plan_root_sha256_hex=h("physical-"+reservation),frozen_plan_digest_hex=h("frozen-"+reservation),frozen_at_ms=now())
+    return values
+
+
+def attempt(n,reservation,ordinal,kind,revision=1,suffix="",finish=True):
+    g=record("v2_shadow_generations","reservation_id=?",(reservation,))
+    p=record("v2_shadow_marker_plans" if ordinal=="marker" else "v2_shadow_object_plan",
+             "reservation_id=?"+("" if ordinal=="marker" else " AND ordinal=?"),
+             (reservation,) if ordinal=="marker" else (reservation,ordinal))
+    name=f"{reservation}-{ordinal}-{kind}-{revision}{suffix}"
+    binding=p["marker_sha256_hex"] if ordinal=="marker" else p["plan_binding_digest_hex"]
+    if kind in ("staging","marker_stage"):
+        bucket,size=STAGING,p["plaintext_bytes"]
+    elif kind in ("seal","marker_seal"):
+        bucket,size=CIPHER,p["ciphertext_bytes"]
+    else:
+        bucket,size=f"gdrive-shadow-{n}",0
+    if size:
+        key=f"v2/datasets/{shadow_id(n)}/{'ingest' if bucket==STAGING else 'packs'}/attempts/{name}/payload"
+    elif ordinal=="marker":
+        key=f"carrack-v2-shadow-{n}-gen-{g['generation_seq']}-{g['reserved_checkpoint_sha256']}-att-{name}.committed.enc"
+    else:
+        key=f"carrack-v2-shadow-{n}-{name}.enc"
+    insert("v2_shadow_attempts",attempt_id=name,archive_id=shadow_id(n),reservation_id=reservation,generation_seq=g["generation_seq"],
+           ordinal=ordinal,attempt_set_revision=revision,kind=kind,plan_binding_digest_hex=binding,bucket=bucket,physical_key=key,
+           incarnation_id="inc-"+name,reserved_bytes=size,expected_capacity_revision=capacity()[-1],state="live",
+           created_at_ms=now(),deadline_ms=now()+60000,late_write_ends_at_ms=now()+60000)
+    grant=dict(grant_id="grant-"+name,attempt_id=name,reservation_id=reservation,attempt_set_revision=revision,grant_revision=1,
+               grant_kind="stage" if kind=="staging" else kind,binding_sha256_hex=h("grant-"+name),issued_at_ms=now(),expires_at_ms=now()+30000)
+    insert("v2_shadow_attempt_grants",**grant)
+    if finish:
+        finish_attempt(name)
+    return name
+
+
+def finish_attempt(name,outcome="verified"):
+    a=record("v2_shadow_attempts","attempt_id=?",(name,))
+    insert("v2_shadow_grant_reconciliations",grant_id="grant-"+name,reconciled_at_ms=now(),evidence_sha256_hex=h("grant-reconcile-"+name))
+    if outcome=="verified" and a["reserved_bytes"]:
+        if a["kind"]=="staging":
+            sha=scalar("SELECT plaintext_sha256_hex FROM v2_shadow_object_plan WHERE reservation_id=? AND ordinal=?",a["reservation_id"],a["ordinal"])
+        elif a["kind"]=="marker_stage":
+            sha=scalar("SELECT marker_sha256_hex FROM v2_shadow_marker_plans WHERE reservation_id=?",a["reservation_id"])
+        else:
+            sha=h("cipher-"+name)
+        insert("v2_shadow_r2_evidence",attempt_id=name,bucket=a["bucket"],physical_key=a["physical_key"],incarnation_id=a["incarnation_id"],
+               r2_etag=h("etag-"+name)[:32],encoded_bytes=a["reserved_bytes"],sha256_hex=sha,receipt_sha256_hex=h("receipt-"+name),verified_at_ms=now())
+    insert("v2_shadow_attempt_reconciliations",attempt_id=name,reconciled_at_ms=now(),outcome=outcome,evidence_sha256_hex=h("reconcile-"+name))
+    db.execute("UPDATE v2_shadow_attempts SET state=?,terminal_at_ms=? WHERE attempt_id=?",("verified" if outcome=="verified" else "dead",now(),name))
+
+
+def final_copy(n,reservation,ordinal,revision=1,reuse=None):
+    if reuse is None:
+        attempt(n,reservation,ordinal,"staging",revision)
+        reuse=attempt(n,reservation,ordinal,"seal",revision)
+    source=record("v2_shadow_r2_evidence","attempt_id=?",(reuse,))
+    name=attempt(n,reservation,ordinal,"sink_copy",revision)
+    a=record("v2_shadow_attempts","attempt_id=?",(name,))
+    insert("v2_shadow_sink_evidence",attempt_id=name,reservation_id=reservation,ordinal=ordinal,revision=revision,
+           source_cipher_attempt_id=reuse,sink_id=f"gdrive-shadow-{n}",account_id=f"account-{n}",endpoint_generation=f"endpoint-{n}",
+           grant_revision=1,provider_file_id="file-"+name,head_revision_id="rev-"+name,parent_id=f"root-{n}",
+           object_name=a["physical_key"],encoded_bytes=source["encoded_bytes"],cipher_sha256_hex=source["sha256_hex"],
+           verification_mode="full_readback",receipt_sha256_hex=h("sink-"+name),verified_at_ms=now())
+    return reuse
+
+
+def prove(reservation,n):
+    g=record("v2_shadow_generations","reservation_id=?",(reservation,))
+    insert("v2_shadow_proofs",proof_id="proof-"+reservation,reservation_id=reservation,checkpoint_sha256_hex=g["reserved_checkpoint_sha256"],
+           namespace_root_sha256_hex=g["namespace_root_sha256"],replica_root_sha256_hex=h("replicas-"+reservation),
+           authority_digest_hex=h("authority-"+reservation),sink_id=f"gdrive-shadow-{n}",account_id=f"account-{n}",
+           endpoint_generation=f"endpoint-{n}",codec="carrenc1",verified_at_ms=now())
+
+
+def attest(reservation):
+    insert("v2_shadow_commit_attestations",reservation_id=reservation,proof_id="proof-"+reservation,signer_key_id="signer",
+           replica_manifest_b64="manifest",commit_attestation_b64="attestation",commit_attestation_sha256_hex=h("commit-"+reservation),
+           signature_b64="a"*88,committed_at_ms=now())
+
+
+def link_successor(reservation,repair):
+    insert("v2_shadow_supersession_links",successor_reservation_id=reservation,incident_id=repair[0],affected_reservation_id=repair[1],
+           affected_proof_id="proof-"+repair[1],successor_proof_id="proof-"+reservation,signed_link_sha256_hex=h("link-"+reservation),
+           signed_link_b64="signed-link",created_at_ms=now())
+
+
+def mark_committed(reservation):
+    db.execute("UPDATE v2_shadow_generations SET state='committed',terminal_reason='committed',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id=?",(now(),AUDIT,reservation))
+
+
+def commit(reservation,n,repair=None):
+    prove(reservation,n)
+    attest(reservation)
+    if repair:
+        link_successor(reservation,repair)
+    mark_committed(reservation)
+    assert scalar("SELECT reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(n))==reservation
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_marker_intents WHERE reservation_id=?",reservation)==1
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_scrub_intents WHERE reservation_id=?",reservation)==scalar(
+        "SELECT planned_object_count+1 FROM v2_shadow_generations WHERE reservation_id=?",reservation)
+
+
+def freeze_marker(n,reservation,marker_bytes):
+    insert("v2_shadow_marker_plans",reservation_id=reservation,schema_id="carrack-v2-shadow-commit-marker/v1",marker_sha256_hex=h("marker-"+reservation),
+           plaintext_bytes=marker_bytes,ciphertext_bytes=encoded(marker_bytes),key_id=f"{n:016x}",signer_key_id="signer",signature_b64="a"*88,frozen_at_ms=now())
+
+
+def marker_anchor(n,reservation,marker_bytes=1024):
+    g=record("v2_shadow_generations","reservation_id=?",(reservation,))
+    before=observe_capacity()
+    assert scalar("SELECT marker_bytes FROM v2_shadow_initial_unallocated WHERE reservation_id=?",reservation)==MARKER_ALLOWANCE
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_fresh_heads WHERE reservation_id=?",reservation)==0
+    freeze_marker(n,reservation,marker_bytes)
+    attempt(n,reservation,"marker","marker_stage")
+    assert observe_capacity()[:4]==before[:4]
+    seal=attempt(n,reservation,"marker","marker_seal")
+    assert observe_capacity()[:4]==before[:4]
+    name=attempt(n,reservation,"marker","marker_copy")
+    a=record("v2_shadow_attempts","attempt_id=?",(name,))
+    e=record("v2_shadow_r2_evidence","attempt_id=?",(seal,))
+    fields=dict(reservation_id=reservation,copy_attempt_id=name,sink_id=f"gdrive-shadow-{n}",account_id=f"account-{n}",
+          endpoint_generation=f"endpoint-{n}",grant_revision=1,provider_file_id="file-"+name,head_revision_id="rev-"+name,
+          parent_id=f"root-{n}",object_name=a["physical_key"],encoded_bytes=e["encoded_bytes"],cipher_sha256_hex=e["sha256_hex"],
+          receipt_sha256_hex=h("marker-receipt-"+name),verified_at_ms=now())
+    reject(lambda:insert("v2_shadow_marker_evidence",**(fields|{"object_name":"legacy-committed.enc"})),"exact verified")
+    revision=capacity()[-1]
+    insert("v2_shadow_marker_evidence",**fields)
+    unused=MARKER_ALLOWANCE-marker_bytes-encoded(marker_bytes)
+    after=observe_capacity()
+    assert after[0]==before[0]-unused and after[-1]==revision+1
+    assert scalar("SELECT marker_bytes FROM v2_shadow_initial_unallocated WHERE reservation_id=?",reservation)==0
+    verify="marker-verify-"+reservation
+    insert("v2_shadow_marker_verifications",verification_id=verify,reservation_id=reservation,
+           provider_file_id=fields["provider_file_id"],head_revision_id=fields["head_revision_id"],encoded_bytes=fields["encoded_bytes"],
+           cipher_sha256_hex=fields["cipher_sha256_hex"],grant_revision=1,verified_at_ms=now(),receipt_sha256_hex=h(verify))
+    last=db.execute("SELECT anchor_revision,anchor_sha256_hex FROM v2_shadow_head_anchors WHERE enrollment_id=? ORDER BY anchor_revision DESC LIMIT 1",(enrollment(n),)).fetchone() or (0,ZERO)
+    rev=last[0]+1
+    anchor=dict(enrollment_id=enrollment(n),anchor_revision=rev,previous_anchor_sha256_hex=last[1],
+                anchor_sha256_hex=h("anchor-"+reservation),schema_id="carrack-v2-shadow-head-anchor/v1",
+                reservation_id=reservation,generation_seq=g["generation_seq"],checkpoint_sha256_hex=g["reserved_checkpoint_sha256"],
+                commit_attestation_sha256_hex=h("commit-"+reservation),marker_verification_id=verify,activation_seq=1,
+                policy_content_digest_hex=h("policy-"+shadow_id(n)),signer_key_id="signer",signed_anchor_b64="signed-anchor",
+                retained_metadata_sha256_hex=h("metadata-"+reservation),issued_at_ms=now())
+    insert("v2_shadow_head_anchors",**anchor)
+    for domain,signer in [("offline-a","signer-a"),("offline-b","signer-b")]:
+        if domain=="offline-b":
+            assert scalar("SELECT COUNT(*) FROM v2_shadow_fresh_heads WHERE reservation_id=?",reservation)==0
+        insert("v2_shadow_anchor_receipts",enrollment_id=enrollment(n),anchor_revision=rev,custody_domain=domain,custody_signer=signer,
+               anchor_sha256_hex=anchor["anchor_sha256_hex"],retained_metadata_sha256_hex=anchor["retained_metadata_sha256_hex"],
+               receipt_sha256_hex=h("receipt-"+reservation+domain),stored_at_ms=now())
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_fresh_heads WHERE reservation_id=?",reservation)==1
+    return rev
+
+
+def drill_batch(n,anchor_rev,batch_id,targets,reason="capacity"):
+    insert("v2_shadow_drill_batches",batch_id=batch_id,enrollment_id=enrollment(n),anchor_revision=anchor_rev,target_count=len(targets),
+           target_set_sha256_hex=h(compact(targets)),captured_at_ms=now(),reason=reason)
+    for target in targets:
+        insert("v2_shadow_drill_targets",batch_id=batch_id,reservation_id=target,proof_id="proof-"+target)
+    insert("v2_shadow_drill_batch_seals",batch_id=batch_id,sealed_at_ms=now())
+
+
+def drill_mode(n,batch_id,mode,domain,targets,excluded=None,negative=False):
+    b=record("v2_shadow_drill_batches","batch_id=?",(batch_id,))
+    a=record("v2_shadow_head_anchors","enrollment_id=? AND anchor_revision=?",(enrollment(n),b["anchor_revision"]))
+    rid=f"drill-{batch_id}-{mode}-{domain}"
+    fields=dict(receipt_id=rid,batch_id=batch_id,mode=mode,custody_domain=domain,custody_signer="signer-"+domain[-1],
+                anchor_sha256_hex=a["anchor_sha256_hex"],target_set_sha256_hex=b["target_set_sha256_hex"],
+                signed_result_sha256_hex=h(rid),chain_metadata_sha256_hex=a["retained_metadata_sha256_hex"],
+                verified_at_ms=now(),expires_at_ms=now()+90*DAY)
+    reject(lambda:insert("v2_shadow_drill_receipts",**(fields|{"expires_at_ms":now()+90*DAY+1})))
+    insert("v2_shadow_drill_receipts",**fields)
+    for g in db.execute("SELECT reservation_id,generation_seq FROM v2_shadow_generations WHERE enrollment_id=? AND state='committed' AND generation_seq<=? ORDER BY generation_seq",
+                        (enrollment(n),a["generation_seq"])).fetchall():
+        reservation,seq=g
+        p=record("v2_shadow_proofs","reservation_id=?",(reservation,))
+        incident=excluded[1] if excluded and reservation==excluded[0] else None
+        evidence=dict(receipt_id=rid,reservation_id=reservation,generation_seq=seq,proof_id=p["proof_id"],checkpoint_sha256_hex=p["checkpoint_sha256_hex"],
+               authority_digest_hex=p["authority_digest_hex"],replica_root_sha256_hex=p["replica_root_sha256_hex"],namespace_root_sha256_hex=p["namespace_root_sha256_hex"],
+               disposition="excluded_confirmed_loss" if incident else ("qualified" if reservation in targets else "metadata_only"),
+               incident_id=incident,evidence_sha256_hex=h(rid+reservation))
+        if incident and negative:
+            reject(lambda:insert("v2_shadow_drill_generation_evidence",**(evidence|{"incident_id":"wrong-loss"})),"snapshot incident")
+            reject(lambda:insert("v2_shadow_drill_generation_evidence",**(evidence|{"incident_id":None,"disposition":"metadata_only"})),"snapshot incident")
+        insert("v2_shadow_drill_generation_evidence",**evidence)
+    insert("v2_shadow_drill_seals",receipt_id=rid,sealed_at_ms=now())
+
+
+def qualify(n,anchor_rev,batch_id,targets,excluded=None,reason="capacity"):
+    drill_batch(n,anchor_rev,batch_id,targets,reason=reason)
+    drill_mode(n,batch_id,"api_clean_restore","offline-a",targets,excluded,True)
+    drill_mode(n,batch_id,"local_dir_restore","offline-a",targets,excluded)
+    for target in targets:
+        assert scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id=?",target)==0
+    drill_mode(n,batch_id,"local_dir_restore","offline-b",targets,excluded)
+    for target in targets:
+        assert scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id=?",target)>0
+    if excluded:
+        assert scalar("SELECT COUNT(*) FROM v2_shadow_drill_qualification WHERE reservation_id=?",excluded[0])==0
+    insert("v2_shadow_drill_batch_completions",batch_id=batch_id,completed_at_ms=now(),evidence_sha256_hex=h("complete-"+batch_id),audit_reason=AUDIT)
+
+
+# Arm only the exact enrollment with durable external acknowledgement.
+def arm_retirement(n):
+    # The separate fence begins disarmed: durable intent, exact external
+    # acknowledgement and new epoch are required before a live decision.
+    caprev=scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",enrollment(n))
+    nonce=h("shadow-fence-nonce")
+    insert("v2_shadow_retirement_allowlist",enrollment_id=enrollment(n),epoch=1,nonce_sha256_hex=nonce,capability_revision=caprev,audit_reason=AUDIT)
+    def arm():
+        db.execute("UPDATE v2_shadow_retirement_authority SET epoch=1,nonce_sha256_hex=?,state='armed',external_fence_sha256_hex=?,updated_at_ms=?,audit_reason=?",
+                   (nonce,h("external-fence"),now(),AUDIT))
+    reject(arm,"externally acknowledged")
+    insert("v2_shadow_fence_transitions",transition_id="arm-shadow",from_epoch=0,from_nonce_sha256_hex=ZERO,from_external_sha256_hex=ZERO,
+           to_epoch=1,to_nonce_sha256_hex=nonce,to_state="armed",to_external_sha256_hex=h("external-fence"),
+           allowlist_sha256_hex=h("allowlist"),request_sha256_hex=h("arm"),actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+    reject(lambda:db.execute("UPDATE v2_shadow_retirement_lock SET lease_id='unsafe',lease_expires_at_ms=?,free_since_ms=0",(now()+90000,)),"pending")
+    insert("v2_shadow_fence_transition_acks",transition_id="arm-shadow",external_etag="fixture-etag",
+           external_sha256_hex=h("external-fence"),acknowledged_at_ms=now())
+    arm()
+
+
+def retire_copy(attempt_id,klass,incident=None,inspection=None,capacity_release=None):
+    o=record("v2_shadow_occupancy","attempt_id=?",(attempt_id,))
+    e=record("v2_shadow_r2_evidence","attempt_id=?",(attempt_id,)) if inspection is None else {"r2_etag":None}
+    en=scalar("SELECT enrollment_id FROM v2_shadow_generations WHERE reservation_id=?",o["reservation_id"])
+    caprev=scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en)
+    policyrev=scalar("SELECT revision FROM v2_shadow_current_policies WHERE enrollment_id=?",en)
+    epoch,nonce=one("SELECT epoch,nonce_sha256_hex FROM v2_shadow_retirement_authority")
+    target=scalar("SELECT replacement_reservation_id FROM v2_shadow_incident_resolutions WHERE incident_id=?",incident) if incident else o["reservation_id"] if klass=="recovery_proven" else None
+    lookup=None
+    if target:
+        lookup="lookup-"+attempt_id
+        insert("v2_shadow_retirement_lookups",lookup_id=lookup,attempt_id=attempt_id,reservation_id=target,grant_revision=1,
+               target_set_sha256_hex=h("exact-target-set-"+target),authority_digest_hex=h("authority-"+target),
+               receipt_sha256_hex=h(lookup),verified_at_ms=now())
+    holdrev=scalar("SELECT revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en)
+    he,pe=one("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1")
+    decision="retire-"+attempt_id
+    fields=dict(decision_id=decision,attempt_id=attempt_id,**{"class":klass},incident_id=incident,bucket=o["bucket"],physical_key=o["physical_key"],
+                incarnation_id=o["incarnation_id"],r2_etag=e["r2_etag"],encoded_bytes=0 if inspection else o["reserved_bytes"],inspection_id=inspection,epoch=epoch,nonce_sha256_hex=nonce,
+                hold_revision=holdrev,control_hold_epoch=he,control_policy_epoch=pe,policy_revision=policyrev,capability_revision=caprev,
+                token_grant_revision=1 if target else None,token_expires_at_ms=now()+3600000 if target else None,token_observed_at_ms=now() if target else None,
+                lookup_id=lookup,decision_sha256_hex=h(decision),decided_at_ms=now(),audit_reason=AUDIT)
+    insert("v2_shadow_retirement_decisions",**fields)
+    lease="lease-"+attempt_id
+    db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=?,lease_expires_at_ms=?,free_since_ms=0",(lease,now()+90000))
+    seq,prev=db.execute("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone() or (0,ZERO)
+    seq+=1
+    chain=h(prev+fields["decision_sha256_hex"])
+    insert("v2_shadow_retirement_fence_log",fence_seq=seq,decision_id=decision,previous_chain_sha256_hex=prev,chain_sha256_hex=chain,
+           lease_id=lease,started_at_ms=now())
+    insert("v2_shadow_fence_acknowledgements",fence_seq=seq,chain_sha256_hex=chain,epoch=epoch,nonce_sha256_hex=nonce,external_etag="ack-etag",acknowledged_at_ms=now())
+    absence=dict(attempt_id=attempt_id,fence_seq=seq,bucket=o["bucket"],physical_key=o["physical_key"],incarnation_id=o["incarnation_id"],
+                 absent_head=1,multipart_empty_complete=int(o["bucket"]==STAGING),completed_session_provenance=int(o["bucket"]==CIPHER),
+                 confirmed_at_ms=now(),absence_evidence_sha256_hex=h("absent-"+attempt_id))
+    required="multipart_empty_complete" if o["bucket"]==STAGING else "completed_session_provenance"
+    reject(lambda:insert("v2_shadow_absence_receipts",**(absence|{required:0})),"exact fenced absence")
+    c0=capacity()[0]
+    reject(lambda:db.execute("UPDATE v2_shadow_occupancy SET released_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",
+                             (now(),absence["absence_evidence_sha256_hex"],attempt_id)),"confirmed absence")
+    insert("v2_shadow_absence_receipts",**absence)
+    db.execute("UPDATE v2_shadow_occupancy SET released_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",
+               (now(),absence["absence_evidence_sha256_hex"],attempt_id))
+    assert capacity()[0]==c0-(o["reserved_bytes"] if capacity_release is None else capacity_release)
+    db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=NULL,lease_expires_at_ms=0,free_since_ms=?",(now(),))
+
+def full_scrub(reservation):
+    for ordinal,copy_id,file,revision,schedule_revision in db.execute("SELECT ordinal,copy_attempt_id,provider_file_id,head_revision_id,revision FROM v2_shadow_scrub_schedule WHERE reservation_id=?",(reservation,)).fetchall():
+        sid=f"full-{reservation}-{ordinal}-{schedule_revision}"
+        insert("v2_shadow_scrub_executions",scrub_id=sid,reservation_id=reservation,ordinal=ordinal,copy_attempt_id=copy_id,
+               schedule_revision=schedule_revision,provider_file_id=file,head_revision_id=revision,grant_revision=1,mode="full",
+               grant_sha256_hex=h("scrub-"+sid),issued_at_ms=now(),expires_at_ms=now()+60000)
+        insert("v2_shadow_scrub_results",scrub_id=sid,outcome="verified",receipt_sha256_hex=h("scrub-result-"+sid),recorded_at_ms=now())
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_full_scrub_qualified WHERE reservation_id=?",reservation)==1
+
+
+def precommit_loss(incident,reservation,ordinal="D0"):
+    en=scalar("SELECT enrollment_id FROM v2_shadow_generations WHERE reservation_id=?",reservation)
+    insert("v2_shadow_loss_incidents",incident_id=incident,enrollment_id=en,affected_reservation_id=reservation,
+           ordinal=ordinal,kind="precommit_loss",lost_before_qualification=0,evidence_sha256_hex=h(incident),
+           confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+
+
+def resolve_loss(incident,reservation):
+    insert("v2_shadow_incident_resolutions",incident_id=incident,replacement_reservation_id=reservation,
+           evidence_sha256_hex=h("resolved-"+incident),resolved_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+
+
+def pending_occupancy(reservation):
+    return scalar("SELECT COALESCE(SUM(reserved_bytes),0) FROM v2_shadow_occupancy WHERE reservation_id=? AND released_at_ms IS NULL",reservation)
+
+
+def retire_generation(reservation,klass,incident=None):
+    for bucket in (STAGING,CIPHER):
+        for (aid,) in db.execute("SELECT attempt_id FROM v2_shadow_occupancy WHERE reservation_id=? AND bucket=? AND released_at_ms IS NULL ORDER BY attempt_id",(reservation,bucket)).fetchall():
+            retire_copy(aid,klass,incident)
+
+
+def refresh_sink(n):
+    db.execute("UPDATE v2_archive_sink_inventory SET observed_at_ms=?,updated_at_ms=? WHERE sink_id=?",
+               (now(),now(),f"gdrive-shadow-{n}"))
+    db.execute("UPDATE credential_health SET last_probe_ok_at_ms=?,observer_seen_at_ms=?,updated_at_ms=?,last_observation_request_id=? WHERE grant_id=?",
+               (now(),now(),now(),h(f"fresh-probe-{n}-{now()}"),f"grant-{n}"))
+
+
+def orphan_inspection(attempt_id,inspection_id):
+    o=record("v2_shadow_occupancy","attempt_id=?",(attempt_id,))
+    return dict(inspection_id=inspection_id,attempt_id=attempt_id,bucket=o["bucket"],physical_key=o["physical_key"],
+                incarnation_id=o["incarnation_id"],head_state="absent",r2_etag=None,observed_bytes=0,
+                observation_sha256_hex=h(inspection_id),observed_at_ms=now())
+
+
+small={"D0":32*MIB,"R0":MIB}
+large={"D0":GIB-2*MIB,"R0":2*MIB}
+
+# An audited pause and the independent admission capability stop new intake
+# and reservation birth, not already-admitted work. Exercise both while
+# there is a real reserved generation; probe a second reservation after
+# the first commits and fully qualifies, so no one-live or anchor guard
+# can mask an admission failure.
+for mode in ("paused-escrow","paused-attempt","admission-off"):
+    db.execute("SAVEPOINT pause_admission")
+    reservation="in-flight-"+mode
+    reserve(1,reservation,small,i1,escrow=(mode!="paused-escrow"))
+    if mode!="paused-escrow":
+        stage=attempt(1,reservation,"D0","staging",finish=False)
+    estimate(1,"blocked-"+mode)
+    batch(1,"pause-receipt",["pause-receipt"],True)
+    if mode.startswith("paused"):
+        insert("v2_shadow_policy_state_events",enrollment_id=enrollment(1),revision=2,activation_seq=1,state="paused",
+               operation_id="pause",request_sha256_hex=h("pause"),actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+        reject(lambda:estimate(1,"paused-estimate"),"exact combined ledger")
+        if mode=="paused-escrow":
+            bind_escrow(1,reservation)
+            stage=attempt(1,reservation,"D0","staging",finish=False)
+    else:
+        db.execute("UPDATE v2_shadow_capabilities SET admission_enabled=0,revision=revision+1,updated_at_ms=? WHERE enrollment_id=?",(now(),enrollment(1)))
+    reject(lambda:intake(1,"pause-receipt"),"sealed baseline")
+    finish_attempt(stage)
+    final_copy(1,reservation,"D0",reuse=attempt(1,reservation,"D0","seal"))
+    final_copy(1,reservation,"R0")
+    commit(reservation,1)
+    rev=marker_anchor(1,reservation)
+    qualify(1,rev,"in-flight-drill",[reservation])
+    reject(lambda:insert("v2_shadow_generations",**reservation_fields(1,"blocked-"+mode,small)),"live capability")
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_generations WHERE reservation_id=?","blocked-"+mode)==0
+    assert scalar("SELECT state FROM v2_shadow_generations WHERE reservation_id=?",reservation)=="committed"
+    db.execute("ROLLBACK TO pause_admission")
+    db.execute("RELEASE pause_admission")
+print("regression: pause/admission-disabled reject new work but preserve admitted escrow, attempts and commit")
+
+# Migration 0133: routine monotonic Google OAuth token refreshes advance
+# credential_health.grant_revision on the exact same enrolled sink without
+# deadlocking an in-flight reserved generation; rollback below the frozen
+# reservation grant_revision and stale per-attempt evidence remain rejected.
+db.execute("SAVEPOINT monotonic_grant_revision")
+mono_clock=clock[0]
+clock[0]+=10
+db.execute("UPDATE credential_health SET grant_revision=2,last_probe_ok_at_ms=?,observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(now(),now(),now()))
+res_mono="res-monotonic-grant"
+reserve(1,res_mono,small,intake_seq=i1,escrow=False)
+insert("v2_shadow_generation_escrow_bindings",reservation_id=res_mono,audit_id="keyring-1",
+       key_backup_receipt_id="escrow-1",key_id_set_digest_hex=h("keyset-"+shadow_id(1)),grant_revision=2)
+# Simulate routine hourly Google OAuth refreshes advancing grant_revision 2 -> 3 (D0) -> 4 (R0).
+for ord_name,rev_now in (("D0",3),("R0",4)):
+    clock[0]+=10
+    db.execute("UPDATE credential_health SET grant_revision=?,last_probe_ok_at_ms=?,observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(rev_now,now(),now(),now()))
+    attempt(1,res_mono,ord_name,"staging",1)
+    seal_att=attempt(1,res_mono,ord_name,"seal",1)
+    src_ev=record("v2_shadow_r2_evidence","attempt_id=?",(seal_att,))
+    cp_att=attempt(1,res_mono,ord_name,"sink_copy",1)
+    cp_row=record("v2_shadow_attempts","attempt_id=?",(cp_att,))
+    ev_fields=dict(attempt_id=cp_att,reservation_id=res_mono,ordinal=ord_name,revision=1,source_cipher_attempt_id=seal_att,
+                   sink_id="gdrive-shadow-1",account_id="account-1",endpoint_generation="endpoint-1",grant_revision=rev_now-1,
+                   provider_file_id="file-"+cp_att,head_revision_id="rev-"+cp_att,parent_id="root-1",object_name=cp_row["physical_key"],
+                   encoded_bytes=src_ev["encoded_bytes"],cipher_sha256_hex=src_ev["sha256_hex"],verification_mode="full_readback",
+                   receipt_sha256_hex=h("sink-"+cp_att),verified_at_ms=now())
+    reject(lambda:insert("v2_shadow_sink_evidence",**ev_fields),"exact current verified sink attempt")
+    insert("v2_shadow_sink_evidence",**(ev_fields|{"grant_revision":rev_now}))
+# Rollback of credential_health.grant_revision remains blocked by anti-replay monotonicity.
+clock[0]+=10
+reject(lambda:db.execute("UPDATE credential_health SET grant_revision=1,observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(now(),now())),"anti-replay monotonicity")
+# Unhealthy auth_state still blocks proof and commit even with monotonic grant_revision >= 2.
+clock[0]+=10
+db.execute("UPDATE credential_health SET auth_state='reauthorization_required',observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(now(),now()))
+reject(lambda:prove(res_mono,1),"live exact escrow and sink health")
+clock[0]+=10
+db.execute("UPDATE credential_health SET auth_state='healthy',last_probe_ok_at_ms=?,observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(now(),now(),now()))
+prove(res_mono,1)
+att_ts=now()
+attest(res_mono)
+clock[0]+=10
+db.execute("UPDATE credential_health SET auth_state='reauthorization_required',observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(now(),now()))
+reject(lambda:db.execute("UPDATE v2_shadow_generations SET state='committed',terminal_reason='committed',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id=?",(att_ts,AUDIT,res_mono)),"live escrow")
+clock[0]+=10
+db.execute("UPDATE credential_health SET auth_state='healthy',last_probe_ok_at_ms=?,observer_seen_at_ms=?,updated_at_ms=? WHERE grant_id='grant-1'",(now(),now(),now()))
+db.execute("UPDATE v2_shadow_generations SET state='committed',terminal_reason='committed',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id=?",(att_ts,AUDIT,res_mono))
+clock[0]=mono_clock
+db.execute("ROLLBACK TO monotonic_grant_revision")
+db.execute("RELEASE monotonic_grant_revision")
+print("migration 0133 monotonic grant_revision across hourly OAuth refresh passed")
+
+# Reserve two ordinary windows simultaneously. Their sizes are selected so
+# the existing, unmodified canary writer's next D0 seal fills the protected
+# cap exactly. No phantom occupancy, relaxed guards, or injected reserves.
+db.execute("SAVEPOINT exact_pressure")
+pressure_clock=now()
+sizes_a={"D0":GIB-8*MIB+1,"R0":8*MIB}
+sizes_b={"D0":GIB-8*MIB,"R0":90_166_978}
+a="pressure-a"
+b="pressure-b"
+before=observe_capacity()
+ga=reserve(1,a,sizes_a,i1)
+assert capacity()[0]==before[0]+ga["planned_r2_footprint_bytes"]
+estimate(2,"oversubscribed")
+before=capacity()
+reject(lambda:insert("v2_shadow_generations",**reservation_fields(2,"oversubscribed",sizes_b|{"R0":sizes_b["R0"]+100*MIB})),"shared/protected")
+assert capacity()==before
+gb=reserve(2,b,sizes_b,j1)
+assert capacity()[0]==before[0]+gb["planned_r2_footprint_bytes"]
+step=encoded(live["sizes"]["D0"])
+assert capacity()[3]==8*GIB-step
+live["attempt"]("D0","seal","-two-planned")
+at_cap=observe_capacity()
+assert at_cap[3]==8*GIB
+reject(lambda:live["attempt"]("R0","stage","-steal-planned"),"legacy reservation exceeds shared")
+assert capacity()==at_cap
+for n,reservation,sizes in ((1,a,sizes_a),(2,b,sizes_b)):
+    for ordinal in sizes:
+        final_copy(n,reservation,ordinal)
+        assert observe_capacity()[:4]==at_cap[:4]
+    commit(reservation,n)
+    assert observe_capacity()[:4]==at_cap[:4]
+    assert one("SELECT non_marker_bytes,marker_bytes FROM v2_shadow_ordinary_unallocated WHERE reservation_id=?",reservation)==(0,MARKER_ALLOWANCE)
+    reject(lambda:live["attempt"]("R0","stage","-steal-marker-"+reservation),"legacy reservation exceeds shared")
+    if n==1:
+        # An absent failed marker returns bytes to its *reserved* allowance,
+        # not to a competing writer, even before independent publication.
+        db.execute("SAVEPOINT marker_retry")
+        freeze_marker(n,reservation,2*MIB)
+        dead_marker=attempt(n,reservation,"marker","marker_stage",finish=False)
+        finish_attempt(dead_marker,"dead_uncertain")
+        assert observe_capacity()[:4]==at_cap[:4]
+        reject(lambda:attempt(n,reservation,"marker","marker_stage",suffix="-early-retry"),"shared capacity/protected slot")
+        arm_retirement(n)
+        clock[0]+=DAY+60001
+        inspection=orphan_inspection(dead_marker,"marker-unqueued-absence")
+        insert("v2_shadow_retirement_inspections",**inspection)
+        retire_copy(dead_marker,"dead_orphan",inspection=inspection["inspection_id"],capacity_release=0)
+        assert observe_capacity()[:4]==at_cap[:4]
+        assert scalar("SELECT marker_bytes FROM v2_shadow_ordinary_unallocated WHERE reservation_id=?",reservation)==MARKER_ALLOWANCE
+        refresh_sink(n)
+        attempt(n,reservation,"marker","marker_stage",suffix="-retry")
+        attempt(n,reservation,"marker","marker_seal")
+        assert observe_capacity()[:4]==at_cap[:4]
+        db.execute("ROLLBACK TO marker_retry")
+        db.execute("RELEASE marker_retry")
+        clock[0]=pressure_clock
+    rev=marker_anchor(n,reservation,marker_bytes=2*MIB)
+    assert observe_capacity()[:4]==at_cap[:4]
+    if n==1:
+        pressure_anchor=rev
+print("regression: simultaneous ordinary footprints and maximum post-commit markers survive a canary writer at exactly 8 GiB")
+
+# This window qualified before its single committed sink was confirmed lost.
+# Keep all of its stage, seal and marker charges until a Wave 2 successor
+# has closed the incident, regardless of the historical qualification bit.
+qualify(1,pressure_anchor,"pressure-before-loss",[a])
+full_scrub(a)
+assert pending_occupancy(a)==ga["planned_r2_footprint_bytes"]
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates c JOIN v2_shadow_occupancy o USING(attempt_id) WHERE o.reservation_id=? AND c.class='recovery_proven'",a)==6
+insert("v2_shadow_loss_incidents",incident_id="qualified-loss",enrollment_id=enrollment(1),affected_reservation_id=a,
+       affected_proof_id="proof-"+a,kind="committed_loss",lost_before_qualification=0,evidence_sha256_hex=h("qualified-loss"),
+       confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert scalar("SELECT lost_before_qualification FROM v2_shadow_loss_incidents WHERE incident_id='qualified-loss'")==0
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates c JOIN v2_shadow_occupancy o USING(attempt_id) WHERE o.reservation_id=?",a)==0
+assert pending_occupancy(a)==ga["planned_r2_footprint_bytes"] and capacity()[:4]==at_cap[:4]
+insert("v2_shadow_repair_source_pins",pin_id="pin-qualified-loss",incident_id="qualified-loss",affected_reservation_id=a,
+       source_manifest_sha256_hex=h("source-"+a),source_pin_sha256_hex=h("pin-qualified-loss"),
+       logical_membership_root_sha256=h("members-"+a),namespace_root_sha256=h("namespace-"+a),
+       verification_sha256_hex=h("recheck-"+a),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+repair=("qualified-loss",a)
+estimate(1,"w1-pressure-successor")
+reject(lambda:insert("v2_shadow_generations",**reservation_fields(1,"w1-pressure-successor",sizes_a,repair)),"capability")
+capability(1,2)
+successor="pressure-successor"
+gs=reserve(1,successor,sizes_a,repair=repair)
+slot_ceiling=scalar("SELECT slot_ceiling_bytes FROM v2_shadow_successor_claims WHERE reservation_id=?",successor)
+assert gs["planned_r2_footprint_bytes"]+sizes_a["D0"]<=slot_ceiling<gs["planned_r2_footprint_bytes"]+2*sizes_a["D0"]
+assert observe_capacity()[2:4]==(gs["planned_r2_footprint_bytes"],8*GIB)
+
+# The first attempt may leave an unknown physical object. Count it exactly
+# once, preserve every untouched planned ordinal and the marker allowance,
+# and allow a retry within the frozen successor slot (not the pilot plan).
+dead=attempt(1,successor,"D0","staging",finish=False)
+finish_attempt(dead,"dead_uncertain")
+assert observe_capacity()[2:4]==(gs["planned_r2_footprint_bytes"],8*GIB)
+db.execute("SAVEPOINT retry_limit")
+second_dead=attempt(1,successor,"D0","staging",suffix="-second-dead",finish=False)
+finish_attempt(second_dead,"dead_uncertain")
+retry_cap=observe_capacity()
+assert retry_cap[2]==gs["planned_r2_footprint_bytes"]+sizes_a["D0"]
+reject(lambda:attempt(1,successor,"D0","staging",suffix="-too-many"),"shared capacity/protected slot")
+assert capacity()==retry_cap
+db.execute("ROLLBACK TO retry_limit")
+db.execute("RELEASE retry_limit")
+attempt(1,successor,"D0","staging",suffix="-retry")
+after_retry=observe_capacity()
+assert after_retry[2]==gs["planned_r2_footprint_bytes"]+sizes_a["D0"]<=slot_ceiling
+assert after_retry[3]==8*GIB
+cipher=final_copy(1,successor,"D0",reuse=attempt(1,successor,"D0","seal"))
+final_copy(1,successor,"R0")
+assert observe_capacity()[:4]==after_retry[:4]
+
+# Test all three commit boundaries with the otherwise-valid prerequisites
+# already in place. Roll back the artificial split transactions: production
+# proof, attestation, repair link and head CAS form one atomic commit.
+for transition in ("proof","attestation","commit"):
+    db.execute("SAVEPOINT successor_loss_guard")
+    if transition!="proof":
+        prove(successor,1)
+    if transition=="commit":
+        attest(successor)
+        link_successor(successor,repair)
+    precommit_loss("successor-guard-loss",successor)
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_current_sink_winners WHERE reservation_id=?",successor)==1
+    assert scalar("SELECT COUNT(*) FROM v2_shadow_open_precommit_losses WHERE reservation_id=?",successor)==1
+    if transition=="proof":
+        reject(lambda:prove(successor,1),"shadow proof")
+    elif transition=="attestation":
+        reject(lambda:attest(successor),"shadow commit attestation")
+    else:
+        reject(lambda:mark_committed(successor),"shadow commit")
+    db.execute("ROLLBACK TO successor_loss_guard")
+    db.execute("RELEASE successor_loss_guard")
+precommit_loss("successor-own-loss",successor)
+reject(lambda:prove(successor,1),"shadow proof")
+reject(lambda:resolve_loss("successor-own-loss",successor),"precommit replacement")
+base_set=record("v2_shadow_attempt_sets","reservation_id=? AND ordinal='D0' AND revision=1",(successor,))
+insert("v2_shadow_attempt_sets",**(base_set|dict(revision=2,kind="sink_only",incident_id="successor-own-loss",retained_cipher_attempt_id=cipher,created_at_ms=now())))
+final_copy(1,successor,"D0",2,reuse=cipher)
+assert observe_capacity()[:4]==after_retry[:4]
+assert scalar("SELECT COUNT(*) FROM v2_shadow_current_sink_winners WHERE reservation_id=? AND ordinal='D0'",successor)==0
+reject(lambda:prove(successor,1),"shadow proof")
+resolve_loss("successor-own-loss",successor)
+assert scalar("SELECT revision FROM v2_shadow_current_sink_winners WHERE reservation_id=? AND ordinal='D0'",successor)==2
+assert scalar("SELECT open_incidents FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(1))==1
+commit(successor,1,repair=repair)
+db.execute("UPDATE v2_shadow_copy_references SET released_at_ms=? WHERE holder_reservation_id=? AND kind='retained_ciphertext'",(now(),successor))
+print("regression: successor precommit loss fences stale proof, attestation and commit until exact replacement/resolution")
+
+assert observe_capacity()[:4]==after_retry[:4]
+assert scalar("SELECT marker_bytes FROM v2_shadow_successor_unallocated WHERE reservation_id=?",successor)==MARKER_ALLOWANCE
+sr=marker_anchor(1,successor,marker_bytes=2*MIB)
+assert observe_capacity()[:4]==after_retry[:4]
+reject(lambda:resolve_loss("qualified-loss",successor),"qualified successor")
+qualify(1,sr,"pressure-repaired",[successor],(a,"qualified-loss"))
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates c JOIN v2_shadow_occupancy o USING(attempt_id) WHERE o.reservation_id=?",a)==0
+resolve_loss("qualified-loss",successor)
+assert scalar("SELECT open_incidents FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(1))==0
+capability(1,1)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates c JOIN v2_shadow_occupancy o USING(attempt_id) WHERE o.reservation_id=?",a)==0
+assert pending_occupancy(a)==ga["planned_r2_footprint_bytes"]
+capability(1,2)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates c JOIN v2_shadow_occupancy o USING(attempt_id) WHERE o.reservation_id=? AND c.class='incident_superseded' AND c.incident_id='qualified-loss'",a)==6
+arm_retirement(1)
+clock[0]+=780001
+reject(lambda:retire_copy(a+"-D0-seal-1","incident_superseded","qualified-loss"),"typed eligibility")
+before_drain=observe_capacity()
+retire_generation(a,"incident_superseded","qualified-loss")
+assert pending_occupancy(a)==0 and observe_capacity()[0]==before_drain[0]-ga["planned_r2_footprint_bytes"]
+assert pending_occupancy(b)==gb["planned_r2_footprint_bytes"]
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_decisions d JOIN v2_shadow_occupancy o USING(attempt_id) WHERE o.reservation_id=? AND d.class='incident_superseded'",a)==6
+print("regression: qualified-then-lost committed stage, seal and marker retire only after resolved Wave 2 successor qualification")
+
+# The slot remains owned while its unknown first attempt is still charged.
+# Advance the test clock through the one-day drain; refresh the exact
+# observed sink health before freshly scrubbing and retiring verified copies.
+reject(lambda:db.execute("UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1"),"terminal exact drain")
+inspection=orphan_inspection(dead,"retry-absence")
+reject(lambda:insert("v2_shadow_retirement_inspections",**inspection),"abandoned-session drain")
+clock[0]+=DAY
+inspection["observed_at_ms"]=now()
+insert("v2_shadow_retirement_inspections",**inspection)
+slot_protected=observe_capacity()[3]
+retire_copy(dead,"dead_orphan",inspection="retry-absence")
+assert observe_capacity()[3]==slot_protected
+refresh_sink(1)
+full_scrub(successor)
+clock[0]+=60001
+retire_generation(successor,"recovery_proven")
+assert pending_occupancy(successor)==0
+assert observe_capacity()[2:4]==(0,slot_protected)
+db.execute("UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1")
+assert scalar("SELECT reservation_id FROM v2_shadow_successor_capacity") is None
+assert observe_capacity()[3]==slot_protected
+assert not db.execute("PRAGMA foreign_key_check").fetchall()
+db.execute("ROLLBACK TO exact_pressure")
+db.execute("RELEASE exact_pressure")
+clock[0]=pressure_clock
+print("regression: successor retains retry and marker headroom at cap, exact dead/verified absence restores the slot")
+
+reserve(1,"g1",small,i1)
+for ordinal in small: final_copy(1,"g1",ordinal)
+commit("g1",1)
+# The next ordinary reservation is forbidden until marker, dual anchor and
+# initial qualification. Reserved/abandoned IDs never become predecessors.
+estimate(1,"premature")
+reject(lambda:insert("v2_shadow_generations",**reservation_fields(1,"premature",small)),"continuation")
+r1=marker_anchor(1,"g1")
+qualify(1,r1,"initial",["g1"])
+# Confirmed precommit loss is a revision of the same frozen ordinal,
+# not a peer repair or a new reservation; test actual zero-byte reuse.
+db.execute("SAVEPOINT precommit_repair")
+capability(1,2)
+reserve(1,"precommit-repair",large,i2)
+cipher=final_copy(1,"precommit-repair","D0")
+precommit_loss("precommit-sink-loss","precommit-repair")
+base_set=record("v2_shadow_attempt_sets","reservation_id=? AND ordinal='D0' AND revision=1",("precommit-repair",))
+set2=base_set|dict(revision=2,kind="sink_only",incident_id="precommit-sink-loss",retained_cipher_attempt_id=cipher,created_at_ms=now())
+c0=capacity()[0]
+insert("v2_shadow_attempt_sets",**set2)
+assert capacity()[0]==c0
+reject(lambda:attempt(1,"precommit-repair","D0","staging",2),"current slot")
+reject(lambda:attempt(1,"precommit-repair","D0","sink_copy",1,suffix="-stale"),"current slot")
+reject(lambda:db.execute("UPDATE v2_shadow_copy_references SET released_at_ms=? WHERE attempt_id=?",(now(),cipher)),"remains pinned")
+final_copy(1,"precommit-repair","D0",2,reuse=cipher)
+assert capacity()[0]==c0
+# Full precommit verification is a typed exact TTL-bound receipt, not
+# a new generation proof or authority inherited from the old sink winner.
+plan=record("v2_shadow_object_plan","reservation_id=? AND ordinal='D0'",("precommit-repair",))
+sink_e=record("v2_shadow_current_sink_candidates","reservation_id=? AND ordinal='D0'",("precommit-repair",))
+pin=h("ordinal-source-pin")
+insert("v2_shadow_ordinal_source_pins",pin_sha256_hex=pin,reservation_id="precommit-repair",ordinal="D0",
+       plan_binding_digest_hex=plan["plan_binding_digest_hex"],plaintext_sha256_hex=plan["plaintext_sha256_hex"],
+       plaintext_bytes=plan["plaintext_bytes"],immutable_locator_digest_hex=h("immutable-locator"),
+       verification_sha256_hex=h("pin-verify"),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+execution=dict(verification_id="precommit-verify",reservation_id="precommit-repair",ordinal="D0",revision=2,
+          sink_attempt_id=sink_e["attempt_id"],provider_file_id=sink_e["provider_file_id"],head_revision_id=sink_e["head_revision_id"],
+          grant_revision=1,grant_sha256_hex=h("precommit-grant"),source_pin_sha256_hex=pin,issued_at_ms=now(),expires_at_ms=now()+60000)
+reject(lambda:insert("v2_shadow_precommit_executions",**(execution|{"revision":1})),"current verified")
+reject(lambda:insert("v2_shadow_precommit_executions",**execution),"current verified")
+resolve_loss("precommit-sink-loss","precommit-repair")
+insert("v2_shadow_precommit_executions",**execution)
+result={k:v for k,v in execution.items() if k not in ("grant_sha256_hex","issued_at_ms","expires_at_ms")}
+result.update(source_retained_until_ms=now()+120*DAY,receipt_sha256_hex=h("precommit-receipt"),verified_at_ms=now())
+reject(lambda:insert("v2_shadow_precommit_verifications",**(result|{"head_revision_id":"stale"})),"exact ordinal")
+insert("v2_shadow_precommit_verifications",**result)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_proofs WHERE reservation_id='precommit-repair'")==0
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='early'")==0
+assert scalar("SELECT revision FROM v2_shadow_current_sink_winners WHERE reservation_id='precommit-repair' AND ordinal='D0'")==2
+precommit_loss("precommit-reconstruction-loss","precommit-repair")
+p=record("v2_shadow_object_plan","reservation_id=? AND ordinal='D0'",("precommit-repair",))
+insert("v2_shadow_repair_source_pins",pin_id="reconstruction-pin",incident_id="precommit-reconstruction-loss",
+       affected_reservation_id="precommit-repair",ordinal="D0",source_manifest_sha256_hex=h("source-precommit-repair"),
+       source_pin_sha256_hex=h("source-reconstruction"),plan_binding_digest_hex=p["plan_binding_digest_hex"],
+       logical_membership_root_sha256=h("members-precommit-repair"),namespace_root_sha256=h("namespace-precommit-repair"),
+       verification_sha256_hex=h("source-recheck"),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+insert("v2_shadow_attempt_sets",**(base_set|dict(revision=3,kind="reconstruction",incident_id="precommit-reconstruction-loss",
+       source_pin_id="reconstruction-pin",created_at_ms=now())))
+reject(lambda:attempt(1,"precommit-repair","D0","staging",3),"preallocated")
+allocation=dict(reservation_id="precommit-repair",ordinal="D0",revision=3,planned_bytes=p["plaintext_bytes"]+p["ciphertext_bytes"],
+                expected_capacity_revision=capacity()[-1],allocated_at_ms=now())
+reject(lambda:insert("v2_shadow_replacement_capacity",**(allocation|{"planned_bytes":p["plaintext_bytes"]})),"full exact")
+# Capacity exhaustion after superseded-copy absence: reconciled_failure
+# abandonment resolves only the abandoned reservation's own precommit_loss
+# incident without fabricating a source hold, while missing_source without a
+# source hold still fails closed and same-sequence re-reservation succeeds once
+# capacity permits.
+db.execute("SAVEPOINT precommit_capacity_abandon")
+saved_clock=clock[0]
+db.execute("UPDATE v2_shadow_copy_references SET released_at_ms=? WHERE holder_reservation_id='precommit-repair' AND kind='retained_ciphertext' AND released_at_ms IS NULL",(now(),))
+arm_retirement(1)
+clock[0]+=780001
+retire_generation("precommit-repair","superseded_revision")
+assert scalar("SELECT COUNT(*) FROM v2_shadow_occupancy WHERE reservation_id='precommit-repair' AND ordinal='D0' AND attempt_set_revision<3 AND released_at_ms IS NULL")==0
+db.execute("SAVEPOINT cap_pressure")
+step=encoded(live["sizes"]["D0"])
+pcount=0
+while capacity()[3]+step<=8*GIB:
+    live["attempt"]("D0","seal",f"-precommit-cap-{pcount}")
+    pcount+=1
+assert pcount>0
+cap_alloc=allocation|{"expected_capacity_revision":capacity()[-1],"allocated_at_ms":now()}
+reject(lambda:insert("v2_shadow_replacement_capacity",**cap_alloc),"shared protected")
+insert("v2_shadow_abandonment_intents",reservation_id="precommit-repair",reason="reconciled_failure",fenced_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+insert("v2_shadow_abandonment_reconciliations",reservation_id="precommit-repair",reconciliation_sha256_hex=h("precommit-cap-drain"),reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='reconciled_failure',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id='precommit-repair'",(now(),AUDIT))
+assert scalar("SELECT COUNT(*) FROM v2_shadow_open_holds WHERE enrollment_id=? AND kind='source'",enrollment(1))==0
+resolve_loss("precommit-reconstruction-loss","precommit-repair")
+assert scalar("SELECT open_incidents FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(1))==0
+db.execute("ROLLBACK TO cap_pressure")
+db.execute("RELEASE cap_pressure")
+# Negative guard: missing_source abandonment without an open source hold still rejects resolution.
+db.execute("SAVEPOINT missing_source_no_hold")
+insert("v2_shadow_abandonment_intents",reservation_id="precommit-repair",reason="missing_source",fenced_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+insert("v2_shadow_abandonment_reconciliations",reservation_id="precommit-repair",reconciliation_sha256_hex=h("ms-drain"),reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='missing_source',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id='precommit-repair'",(now(),AUDIT))
+reject(lambda:resolve_loss("precommit-reconstruction-loss","precommit-repair"),"shadow loss resolution")
+db.execute("ROLLBACK TO missing_source_no_hold")
+db.execute("RELEASE missing_source_no_hold")
+# After reconciled_failure abandonment and restored capacity, same-sequence re-reservation succeeds cleanly.
+insert("v2_shadow_abandonment_intents",reservation_id="precommit-repair",reason="reconciled_failure",fenced_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+insert("v2_shadow_abandonment_reconciliations",reservation_id="precommit-repair",reconciliation_sha256_hex=h("precommit-cap-drain-2"),reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='reconciled_failure',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id='precommit-repair'",(now(),AUDIT))
+resolve_loss("precommit-reconstruction-loss","precommit-repair")
+assert scalar("SELECT open_incidents FROM v2_shadow_integrity_holds WHERE enrollment_id=?",enrollment(1))==0
+reserve(1,"precommit-retry-same-seq",large,i2)
+assert scalar("SELECT generation_seq FROM v2_shadow_generations WHERE reservation_id='precommit-retry-same-seq'")==2
+db.execute("ROLLBACK TO precommit_capacity_abandon")
+db.execute("RELEASE precommit_capacity_abandon")
+clock[0]=saved_clock
+# At this pressure, the full replacement can only be allocated if the
+# shared slot margin remains intact. A rejection cannot allocate any bytes.
+before_replacement=capacity()
+if before_replacement[3]+allocation["planned_bytes"]<=8*GIB:
+    insert("v2_shadow_replacement_capacity",**allocation)
+    assert capacity()[0]==before_replacement[0]+allocation["planned_bytes"]
+    before_conversion=capacity()[0]
+    attempt(1,"precommit-repair","D0","staging",3)
+    assert capacity()[0]==before_conversion
+else:
+    reject(lambda:insert("v2_shadow_replacement_capacity",**allocation),"shared protected")
+    assert capacity()==before_replacement
+db.execute("ROLLBACK TO precommit_repair")
+db.execute("RELEASE precommit_repair")
+print("precommit exact stale-slot fencing, zero-byte retained ciphertext and full replacement footprint passed")
+
+reserve(1,"lost-window",large,i2)
+for ordinal in large: final_copy(1,"lost-window",ordinal)
+commit("lost-window",1)
+r2=marker_anchor(1,"lost-window")
+assert capacity()[1] == 3*GIB
+# Actual canary writer retries count as physical reservations even when
+# no winner is published. Fill to the shared margin, reject its next valid
+# legacy attempt, and reject an ordinary second-enrollment footprint.
+db.execute("SAVEPOINT shared_pressure")
+step=encoded(live["sizes"]["D0"])
+count=0
+while capacity()[3]+step<=8*GIB:
+    live["attempt"]("D0","seal",f"-pressure-{count}")
+    count+=1
+assert count>0
+at_cap=capacity()
+assert at_cap[0]+at_cap[1]==at_cap[3] and 0<=8*GIB-at_cap[3]<step
+reject(lambda:live["attempt"]("D0","seal","-blocked-pressure"),"legacy reservation exceeds shared")
+assert capacity()==at_cap
+estimate(2,"blocked-ordinary")
+reject(lambda:insert("v2_shadow_generations",**reservation_fields(2,"blocked-ordinary",large)),"shared/protected")
+assert capacity()==at_cap
+db.execute("ROLLBACK TO shared_pressure")
+db.execute("RELEASE shared_pressure")
+print("shared capacity blocks the valid old canary writer and new ordinary reservation while preserving H")
+# W1 alternative: a healthy newer target qualifies with earlier K excluded,
+# while K remains retained. Roll back only this synthetic scenario.
+db.execute("SAVEPOINT healthy_drain")
+reserve(1,"healthy-newer",small,i3)
+for ordinal in small: final_copy(1,"healthy-newer",ordinal)
+commit("healthy-newer",1)
+rn=marker_anchor(1,"healthy-newer")
+# Regression: a 2-target drill batch targeting both earlier committed K and head N
+# must bind each target's own proof (not the head anchor's reservation_id).
+db.execute("SAVEPOINT two_window_drill")
+insert("v2_shadow_drill_batches",batch_id="two-window-wrong-proof",enrollment_id=enrollment(1),anchor_revision=rn,target_count=2,
+       target_set_sha256_hex=h(compact(["lost-window","healthy-newer"])),captured_at_ms=now(),reason="two_windows")
+reject(lambda:insert("v2_shadow_drill_targets",batch_id="two-window-wrong-proof",reservation_id="lost-window",proof_id="proof-healthy-newer"),
+       "exact committed member")
+db.execute("ROLLBACK TO two_window_drill")
+qualify(1,rn,"two-window-batch",["lost-window","healthy-newer"],reason="two_windows")
+db.execute("ROLLBACK TO two_window_drill")
+db.execute("RELEASE two_window_drill")
+insert("v2_shadow_loss_incidents",incident_id="loss-alt",enrollment_id=enrollment(1),affected_reservation_id="lost-window",
+       affected_proof_id="proof-lost-window",kind="committed_loss",lost_before_qualification=1,evidence_sha256_hex=h("loss-alt"),
+       confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+qualify(1,rn,"earlier-loss-exclusion",["healthy-newer"],("lost-window","loss-alt"))
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded'")==0
+db.execute("ROLLBACK TO healthy_drain")
+db.execute("RELEASE healthy_drain")
+
+# W1 live N+1 reservation preempted by confirmed K loss even during a frozen
+# drill batch. All claims return to pending; all occupied bytes stay charged.
+reserve(1,"preempted",small,i3)
+stage=attempt(1,"preempted","D0","staging")
+live_attempt=attempt(1,"preempted","R0","staging",finish=False)
+drill_batch(1,r2,"frozen",["lost-window"])
+insert("v2_shadow_loss_incidents",incident_id="loss",enrollment_id=enrollment(1),affected_reservation_id="lost-window",
+       affected_proof_id="proof-lost-window",kind="committed_loss",lost_before_qualification=1,evidence_sha256_hex=h("loss"),
+       confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert one("SELECT reason,incident_id FROM v2_shadow_abandonment_intents WHERE reservation_id='preempted'")==("repair_preemption","loss")
+reject(lambda:attempt(1,"preempted","D0","seal"),"current slot")
+reject(lambda:insert("v2_shadow_abandonment_reconciliations",reservation_id="preempted",reconciliation_sha256_hex=h("drain"),
+                     reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT),"every attempt and grant")
+reject(lambda:db.execute("UPDATE v2_shadow_generations SET state='committed',terminal_reason='committed',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id='preempted'",(now(),AUDIT)),"commit")
+insert("v2_shadow_grant_reconciliations",grant_id="grant-"+live_attempt,reconciled_at_ms=now(),evidence_sha256_hex=h("drain-grant"))
+insert("v2_shadow_attempt_reconciliations",attempt_id=live_attempt,reconciled_at_ms=now(),outcome="dead_uncertain",evidence_sha256_hex=h("drain-attempt"))
+db.execute("UPDATE v2_shadow_attempts SET state='dead',terminal_at_ms=? WHERE attempt_id=?",(now(),live_attempt))
+insert("v2_shadow_abandonment_reconciliations",reservation_id="preempted",reconciliation_sha256_hex=h("drain"),
+       reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+reject(lambda:db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='repair_preemption',terminal_incident_id='wrong-loss',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id='preempted'",(now(),AUDIT)),"reconciled abandonment")
+charged_before=capacity()[0]
+unused_before=scalar("SELECT bytes FROM v2_shadow_ordinary_unallocated WHERE reservation_id='preempted'")
+physical_before=pending_occupancy("preempted")
+db.execute("UPDATE v2_shadow_generations SET state='abandoned',terminal_reason='repair_preemption',terminal_incident_id='loss',terminal_at_ms=?,terminal_audit_reason=? WHERE reservation_id='preempted'",(now(),AUDIT))
+assert capacity()[0]==charged_before-unused_before
+assert pending_occupancy("preempted")==physical_before
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",i3)==("pending",None)
+assert scalar("SELECT reservation_id FROM v2_shadow_heads WHERE archive_id=?",shadow_id(1))=="lost-window"
+reject(lambda:db.execute("UPDATE v2_shadow_generations SET state='reserved' WHERE reservation_id='preempted'"),"only audited")
+reject(lambda:db.execute("UPDATE v2_shadow_occupancy SET released_at_ms=?,absence_evidence_sha256_hex=? WHERE attempt_id=?",(now(),h("fake-absence"),stage)),"confirmed absence")
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded'")==0
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE attempt_id=? AND class='abandoned'",stage)==1
+insert("v2_shadow_repair_source_pins",pin_id="pin-loss",incident_id="loss",affected_reservation_id="lost-window",
+       source_manifest_sha256_hex=h("source-lost-window"),source_pin_sha256_hex=h("pin-loss"),
+       logical_membership_root_sha256=h("members-lost-window"),namespace_root_sha256=h("namespace-lost-window"),
+       verification_sha256_hex=h("source-verification"),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+estimate(1,"w1-successor")
+reject(lambda:insert("v2_shadow_generations",**reservation_fields(1,"w1-successor",large,("loss","lost-window"))),"capability")
+capability(1,2)
+succ=reserve(1,"successor",large,repair=("loss","lost-window"))
+assert succ["generation_seq"]==3 and succ["predecessor_reservation_id"]=="lost-window"
+assert scalar("SELECT reservation_id FROM v2_shadow_successor_capacity")=="successor"
+c,H,S,total,_=capacity()
+assert H==3*GIB and S==succ["planned_r2_footprint_bytes"] and total==c+max(0,H-S)<=8*GIB
+reject(lambda:db.execute("UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1"),"terminal exact drain")
+# Other enrollment can still admit a bounded ordinary window, but cannot
+# take a second protected slot; ordinary footprint must preserve H-S.
+reserve(2,"other-enrollment",small,j1)
+for ordinal in small: final_copy(2,"other-enrollment",ordinal)
+commit("other-enrollment",2)
+# A second independently eligible loss cannot steal the one live slot.
+db.execute("SAVEPOINT second_slot")
+capability(2,2)
+insert("v2_shadow_loss_incidents",incident_id="other-loss",enrollment_id=enrollment(2),affected_reservation_id="other-enrollment",
+       affected_proof_id="proof-other-enrollment",kind="committed_loss",lost_before_qualification=1,evidence_sha256_hex=h("other-loss"),
+       confirmed_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+insert("v2_shadow_repair_source_pins",pin_id="pin-other-loss",incident_id="other-loss",affected_reservation_id="other-enrollment",
+       source_manifest_sha256_hex=h("source-other-enrollment"),source_pin_sha256_hex=h("pin-other-loss"),
+       logical_membership_root_sha256=h("members-other-enrollment"),namespace_root_sha256=h("namespace-other-enrollment"),
+       verification_sha256_hex=h("other-recheck"),verified_at_ms=now(),retained_until_ms=now()+120*DAY)
+estimate(2,"second-slot")
+reject(lambda:insert("v2_shadow_generations",**reservation_fields(2,"second-slot",small,("other-loss","other-enrollment"))),"shared/protected")
+assert scalar("SELECT reservation_id FROM v2_shadow_successor_capacity")=="successor"
+db.execute("ROLLBACK TO second_slot")
+db.execute("RELEASE second_slot")
+# Reuse the actual legacy canary seal admission (no manufactured occupancy
+# row). At a cap boundary the old writer must respect the shadow H margin.
+before_legacy=capacity()
+live["attempt"]("R0","stage","-shared")
+assert capacity()[0]==before_legacy[0]+live["sizes"]["R0"]
+for ordinal in large: final_copy(1,"successor",ordinal)
+commit("successor",1,repair=("loss","lost-window"))
+rs=marker_anchor(1,"successor")
+reject(lambda:insert("v2_shadow_incident_resolutions",incident_id="loss",replacement_reservation_id="successor",
+                     evidence_sha256_hex=h("resolved"),resolved_at_ms=now(),actor=ACTOR,audit_reason=AUDIT),"qualified successor")
+qualify(1,rs,"successor-drill",["successor"],("lost-window","loss"))
+insert("v2_shadow_incident_resolutions",incident_id="loss",replacement_reservation_id="successor",
+       evidence_sha256_hex=h("resolved"),resolved_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded' AND incident_id='loss'")>0
+capability(1,1)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded'")==0
+capability(1,2)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_retirement_class_candidates WHERE class='incident_superseded' AND incident_id='loss'")>0
+assert one("SELECT state,reservation_id FROM v2_shadow_current_claims WHERE intake_seq=?",i3)==("pending",None)
+arm_retirement(1)
+clock[0]+=780001
+
+retire_copy(stage,"abandoned")
+# A lost-before-qualification residue retires only against the closed,
+# committed, anchored and dual-qualified successor (never the lost copy).
+retire_copy("lost-window-D0-staging-1","incident_superseded","loss")
+assert capacity()[1]==3*GIB and scalar("SELECT reservation_id FROM v2_shadow_successor_capacity")=="successor"
+print("exact typed shadow retirement fence and absence release retained abandoned/incident residues")
+# Fresh full scrub of every successor ordinal and its marker creates
+# eligibility for exact stage-before-cipher retirement. Slot ownership
+# persists until its final charged copy is confirmed absent.
+full_scrub("successor")
+clock[0]+=60001
+slot_total=capacity()[3]
+for bucket in (STAGING,CIPHER):
+    ids=db.execute("SELECT attempt_id FROM v2_shadow_occupancy WHERE reservation_id='successor' AND bucket=? AND released_at_ms IS NULL ORDER BY attempt_id",(bucket,)).fetchall()
+    for (attempt_id,) in ids:
+        retire_copy(attempt_id,"recovery_proven")
+        assert capacity()[3]==slot_total
+        assert scalar("SELECT reservation_id FROM v2_shadow_successor_capacity")=="successor"
+before_slot_release=capacity()
+db.execute("UPDATE v2_shadow_successor_capacity SET reservation_id=NULL,revision=revision+1")
+assert capacity()[0]==before_slot_release[0]-before_slot_release[2]
+assert capacity()[1]==3*GIB and capacity()[2]==0 and capacity()[3]==before_slot_release[3]
+print("protected successor claim retains charges through exact absence and replenishes unused headroom")
+
+# Incomplete/uncertain multipart copies are never released by abandonment.
+# A fresh exact absence inspection after the one-day drain is sufficient
+# for never-winning dead-orphan cleanup even with stale sink health.
+db.execute("SAVEPOINT orphan_absence")
+o=record("v2_shadow_occupancy","attempt_id=?",(live_attempt,))
+inspection=dict(inspection_id="dead-absence",attempt_id=live_attempt,bucket=o["bucket"],physical_key=o["physical_key"],
+                incarnation_id=o["incarnation_id"],head_state="absent",r2_etag=None,observed_bytes=0,
+                observation_sha256_hex=h("dead-absence"),observed_at_ms=now())
+reject(lambda:insert("v2_shadow_retirement_inspections",**inspection),"abandoned-session drain")
+saved=clock[0]
+clock[0]+=DAY
+inspection["observed_at_ms"]=now()
+insert("v2_shadow_retirement_inspections",**inspection)
+
+# Bounded Class A inspection cursor advances monotonically and rejects
+# replacement, downgrade or delete.
+insert("v2_shadow_retirement_cursors",attempt_id=live_attempt,last_inspected_at_ms=now())
+reject(lambda:insert("v2_shadow_retirement_cursors",attempt_id=live_attempt,last_inspected_at_ms=now()+1),"rejects replacement")
+reject(lambda:db.execute("UPDATE v2_shadow_retirement_cursors SET last_inspected_at_ms=? WHERE attempt_id=?",(now()-1,live_attempt)),"monotonically")
+db.execute("UPDATE v2_shadow_retirement_cursors SET last_inspected_at_ms=? WHERE attempt_id=?",(now()+10,live_attempt))
+reject(lambda:db.execute("DELETE FROM v2_shadow_retirement_cursors WHERE attempt_id=?",(live_attempt,)),"durable")
+
+# Unacknowledged absent dead_orphan fence start interrupted by an epoch bump
+# before ack must reconcile cleanly after 90s + new lease instead of wedging
+# v2_shadow_started_retirements forever; acknowledged absent starts cannot use
+# start abandonment and must settle via exact absence receipt.
+db.execute("SAVEPOINT orphan_start_reconcile")
+en=scalar("SELECT enrollment_id FROM v2_shadow_generations WHERE reservation_id=?",o["reservation_id"])
+epoch,nonce=one("SELECT epoch,nonce_sha256_hex FROM v2_shadow_retirement_authority WHERE singleton=1")
+policyrev=scalar("SELECT revision FROM v2_shadow_current_policies WHERE enrollment_id=?",en)
+caprev=scalar("SELECT revision FROM v2_shadow_capabilities WHERE enrollment_id=?",en)
+holdrev=scalar("SELECT revision FROM v2_shadow_integrity_holds WHERE enrollment_id=?",en)
+he,pe=one("SELECT hold_epoch,policy_epoch FROM control_hold_state WHERE singleton=1")
+orphan_dec="retire-orphan-unack-"+live_attempt
+insert("v2_shadow_retirement_decisions",decision_id=orphan_dec,attempt_id=live_attempt,**{"class":"dead_orphan"},incident_id=None,
+       bucket=o["bucket"],physical_key=o["physical_key"],incarnation_id=o["incarnation_id"],r2_etag=None,encoded_bytes=0,
+       inspection_id="dead-absence",epoch=epoch,nonce_sha256_hex=nonce,hold_revision=holdrev,control_hold_epoch=he,control_policy_epoch=pe,
+       policy_revision=policyrev,capability_revision=caprev,token_grant_revision=None,token_expires_at_ms=None,token_observed_at_ms=None,
+       lookup_id=None,decision_sha256_hex=h(orphan_dec),decided_at_ms=now(),audit_reason=AUDIT)
+db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=?,lease_expires_at_ms=?,free_since_ms=0",("lease-orphan-1",now()+90000))
+seq,prev=db.execute("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone() or (0,ZERO)
+seq+=1
+chain=h(prev+h(orphan_dec))
+insert("v2_shadow_retirement_fence_log",fence_seq=seq,decision_id=orphan_dec,previous_chain_sha256_hex=prev,chain_sha256_hex=chain,
+       lease_id="lease-orphan-1",started_at_ms=now())
+# Bump control_hold_state epoch before ack so live view stops matching.
+db.execute("UPDATE control_hold_state SET hold_epoch=hold_epoch+1,updated_at_ms=? WHERE singleton=1",(now(),))
+reject(lambda:insert("v2_shadow_fence_acknowledgements",fence_seq=seq,chain_sha256_hex=chain,epoch=epoch,nonce_sha256_hex=nonce,
+                     external_etag="ack-stale",acknowledged_at_ms=now()),"exact live start")
+clock[0]+=95000
+db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=?,lease_expires_at_ms=?,free_since_ms=0",("lease-orphan-2",now()+90000))
+reject(lambda:insert("v2_shadow_fence_start_reconciliations",fence_seq=seq,attempt_id=live_attempt,r2_etag="forged-etag",encoded_bytes=1,
+                     present_evidence_sha256_hex=h("orphan-reconcile"),external_abandonment_sha256_hex=h("orphan-abandon"),
+                     lease_id="lease-orphan-2",reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT),"exact retained or unacknowledged absent")
+insert("v2_shadow_fence_start_reconciliations",fence_seq=seq,attempt_id=live_attempt,r2_etag=None,encoded_bytes=0,
+       present_evidence_sha256_hex=h("orphan-reconcile"),external_abandonment_sha256_hex=h("orphan-abandon"),
+       lease_id="lease-orphan-2",reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_started_retirements WHERE fence_seq=?",seq)==0
+db.execute("ROLLBACK TO orphan_start_reconcile")
+db.execute("RELEASE orphan_start_reconcile")
+
+# Once an absent dead_orphan start IS acknowledged, start abandonment must be
+# rejected so the start settles only through an exact absence receipt.
+db.execute("SAVEPOINT orphan_ack_no_abandon")
+orphan_dec2="retire-orphan-ack-"+live_attempt
+insert("v2_shadow_retirement_decisions",decision_id=orphan_dec2,attempt_id=live_attempt,**{"class":"dead_orphan"},incident_id=None,
+       bucket=o["bucket"],physical_key=o["physical_key"],incarnation_id=o["incarnation_id"],r2_etag=None,encoded_bytes=0,
+       inspection_id="dead-absence",epoch=epoch,nonce_sha256_hex=nonce,hold_revision=holdrev,control_hold_epoch=he,control_policy_epoch=pe,
+       policy_revision=policyrev,capability_revision=caprev,token_grant_revision=None,token_expires_at_ms=None,token_observed_at_ms=None,
+       lookup_id=None,decision_sha256_hex=h(orphan_dec2),decided_at_ms=now(),audit_reason=AUDIT)
+db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=?,lease_expires_at_ms=?,free_since_ms=0",("lease-orphan-ack-1",now()+90000))
+seq2,prev2=db.execute("SELECT fence_seq,chain_sha256_hex FROM v2_shadow_retirement_fence_log ORDER BY fence_seq DESC LIMIT 1").fetchone() or (0,ZERO)
+seq2+=1
+chain2=h(prev2+h(orphan_dec2))
+insert("v2_shadow_retirement_fence_log",fence_seq=seq2,decision_id=orphan_dec2,previous_chain_sha256_hex=prev2,chain_sha256_hex=chain2,
+       lease_id="lease-orphan-ack-1",started_at_ms=now())
+insert("v2_shadow_fence_acknowledgements",fence_seq=seq2,chain_sha256_hex=chain2,epoch=epoch,nonce_sha256_hex=nonce,
+       external_etag="ack-live",acknowledged_at_ms=now())
+clock[0]+=95000
+db.execute("UPDATE v2_shadow_retirement_lock SET lease_id=?,lease_expires_at_ms=?,free_since_ms=0",("lease-orphan-ack-2",now()+90000))
+reject(lambda:insert("v2_shadow_fence_start_reconciliations",fence_seq=seq2,attempt_id=live_attempt,r2_etag=None,encoded_bytes=0,
+                     present_evidence_sha256_hex=h("orphan-ack-reconcile"),external_abandonment_sha256_hex=h("orphan-ack-abandon"),
+                     lease_id="lease-orphan-ack-2",reconciled_at_ms=now(),actor=ACTOR,audit_reason=AUDIT),"exact retained or unacknowledged absent")
+db.execute("ROLLBACK TO orphan_ack_no_abandon")
+db.execute("RELEASE orphan_ack_no_abandon")
+
+retire_copy(live_attempt,"dead_orphan",inspection="dead-absence")
+clock[0]=saved
+db.execute("ROLLBACK TO orphan_absence")
+db.execute("RELEASE orphan_absence")
+print("uncertain never-winning residue stays charged through one-day drain and exact multipart absence")
+assert v1_rows==legacy_snapshot(v1_tables)
+assert not db.execute("PRAGMA foreign_key_check").fetchall()
+print("W1 incident exclusion/preemption and W2 same-sequence protected successor, live canary accounting, exact incident_superseded isolation passed")
+
+# A separate Wave-2 tuning scope cannot be born against legacy identity,
+# unapproved envelope or shared sink; an accepted audit changes the config
+# and LKG revision atomically. Incomplete samples and forged denominators
+# cannot supply tuning authority.
+db.execute("SAVEPOINT tuning")
+scope=dict(scope_kind="shadow_dataset",scope_id=shadow_id(1),enrollment_id=enrollment(1),activation_seq=1,
+           allowed_envelope_digest_hex=h("envelope-"+shadow_id(1)),config_revision=0,active_tunables_json="{}",active_digest_hex=h("tuning-config"),
+           lkg_revision=0,lkg_tunables_json="{}",lkg_digest_hex=h("tuning-config"),baseline_digest_hex=h("baseline"),
+           observation_started_at_ms=now()-DAY,last_applied_at_ms=now()-DAY)
+reject(lambda:insert("v2_shadow_tuning_scopes",**(scope|{"scope_id":source_id(1)})),"current exact")
+reject(lambda:insert("v2_shadow_tuning_scopes",**(scope|{"allowed_envelope_digest_hex":h("wrong")})),"current exact")
+insert("v2_shadow_tuning_scopes",**scope)
+reject(lambda:insert("v2_shadow_tuning_scopes",**(scope|{"scope_kind":"dedicated_sink","scope_id":"gdrive-canary"})),"dedicated sink")
+insert("v2_shadow_tuning_scopes",**(scope|{"scope_kind":"dedicated_sink","scope_id":"gdrive-shadow-1"}))
+event=dict(event_id="tune-event",operation_id="tune-op",request_sha256_hex=h("tune-op"),scope_kind="shadow_dataset",scope_id=shadow_id(1),
+           enrollment_id=enrollment(1),activation_seq=1,allowed_envelope_digest_hex=scope["allowed_envelope_digest_hex"],
+           expected_config_revision=0,expected_freeze_epoch=0,action="rollback",new_tunables_json="{}",new_active_digest_hex=scope["active_digest_hex"],
+           new_lkg_revision=0,new_lkg_tunables_json="{}",new_lkg_digest_hex=scope["lkg_digest_hex"],actor=ACTOR,audit_reason=AUDIT,created_at_ms=now())
+reject(lambda:insert("v2_shadow_tuning_audit_events",**event),"live scope")
+db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,tuning_enabled=1,updated_at_ms=? WHERE enrollment_id=?",(now(),enrollment(1)))
+reject(lambda:insert("v2_shadow_tuning_audit_events",**(event|{"expected_freeze_epoch":1})),"freeze")
+insert("v2_shadow_tuning_audit_events",**event)
+assert scalar("SELECT config_revision FROM v2_shadow_tuning_scopes WHERE scope_kind='shadow_dataset'")==1
+reject(lambda:insert("v2_shadow_tuning_audit_events",**(event|{"event_id":"stale-tune","operation_id":"stale-tune"})),"live scope")
+obs=dict(observation_id="sample",enrollment_id=enrollment(1),activation_seq=1,sample_sha256_hex=h("sample"),
+         release_digest_hex=h("release"),policy_content_digest_hex=h("policy-"+shadow_id(1)),profile_digest_hex=h("profile"),
+         baseline_sha256_hex=h("baseline"),window_start_ms=now()-DAY,window_end_ms=now(),meters_json=compact({"worker_cpu_ms":1}),
+         availability_json=compact({"worker_cpu_ms":"known"}),complete=1,cost_nano_usd=10,observed_at_ms=now(),expires_at_ms=now()+DAY)
+reject(lambda:insert("v2_shadow_meter_observations",**obs),"complete attributable")
+insert("v2_shadow_meter_observations",**(obs|{"complete":0}))
+useful=scalar("SELECT COALESCE(SUM(encoded_bytes),0) FROM v2_shadow_useful_final_copy_bytes WHERE enrollment_id=? AND committed_at_ms>=? AND committed_at_ms<?",
+              enrollment(1),obs["window_start_ms"],obs["window_end_ms"])
+assert useful==sum(encoded(p) for p in small.values())+sum(encoded(p) for p in large.values())
+roll=dict(rollup_id="rollup",observation_id="sample",enrollment_id=enrollment(1),period="daily",window_start_ms=obs["window_start_ms"],
+          window_end_ms=obs["window_end_ms"],useful_verified_encoded_bytes=useful,stage_bytes=0,marker_bytes=0,repair_bytes=0,abandoned_retry_bytes=0,
+          cost_nano_usd=10,complete=0,rollup_sha256_hex=h("rollup"),evaluated_at_ms=now(),expires_at_ms=now()+DAY)
+reject(lambda:insert("v2_shadow_cost_rollups",**(roll|{"useful_verified_encoded_bytes":useful+1})),"denominator")
+insert("v2_shadow_cost_rollups",**roll)
+reject(lambda:insert("v2_shadow_tuning_audit_events",**(event|{"event_id":"bad-sample","operation_id":"bad-sample","expected_config_revision":1,
+       "action":"apply","rollup_id":"rollup","rollup_sha256_hex":h("rollup")})),"complete nonzero")
+db.execute("ROLLBACK TO tuning")
+db.execute("RELEASE tuning")
+print("isolated exact tuning/freeze/LKG CAS and deduplicated final-copy observations passed")
+
+# Pre-reservation prepare/sign/repair_prepare side specs bind the exact
+# enrollment, proposed reservation identity, committed head predecessor and
+# selected member root before v2_shadow_generations exists, and are fenced on
+# head change, integrity hold, admission pause or reservation creation.
+db.execute("SAVEPOINT prereservation_work")
+en2=enrollment(2)
+db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,wave=1,admission_enabled=1,repair_enabled=0,updated_at_ms=? WHERE enrollment_id=?",(now(),en2))
+head_seq,head_res,head_ckpt=one("SELECT generation_seq,reservation_id,checkpoint_sha256 FROM v2_shadow_heads WHERE archive_id=?",shadow_id(2))
+proposed="pre-res-next-gen"
+side_prep=compact({"proposed_reservation_id":proposed,"phase":"prepare"})
+side_sign=compact({"proposed_reservation_id":proposed,"phase":"sign"})
+task("pre-stage-bad",shadow_id(2),"v2.shadow.stage",1,1024,"pre-stage-bad",state="pending")
+t_bad=record("tasks","task_id=?",("pre-stage-bad",))
+reject(lambda:insert("v2_shadow_task_specs",task_id="pre-stage-bad",operation_id="op-pre-stage-bad",request_sha256_hex=h("op-pre-stage-bad"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="stage",member_root_sha256_hex=t_bad["member_set_root_hex"],plan_binding_digest_hex=h("plan-bad"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_bad["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_prep,side_spec_sha256_hex=h(side_prep),proposed_reservation_id=proposed,
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=head_ckpt),"exact finite Control-selected")
+task("pre-prep",shadow_id(2),"v2.shadow.prepare",1,1024,"pre-prep",state="pending")
+t_prep=record("tasks","task_id=?",("pre-prep",))
+reject(lambda:insert("v2_shadow_task_specs",task_id="pre-prep",operation_id="op-pre-prep-wrong-head",request_sha256_hex=h("op-pre-prep-wrong-head"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="prepare",member_root_sha256_hex=t_prep["member_set_root_hex"],plan_binding_digest_hex=h("plan-prep"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_prep["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_prep,side_spec_sha256_hex=h(side_prep),proposed_reservation_id=proposed,
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=h("wrong-ckpt")),"exact finite Control-selected")
+existing_res=scalar("SELECT reservation_id FROM v2_shadow_generations LIMIT 1")
+reject(lambda:insert("v2_shadow_task_specs",task_id="pre-prep",operation_id="op-pre-prep-reuse",request_sha256_hex=h("op-pre-prep-reuse"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="prepare",member_root_sha256_hex=t_prep["member_set_root_hex"],plan_binding_digest_hex=h("plan-prep"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_prep["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_prep,side_spec_sha256_hex=h(side_prep),proposed_reservation_id=existing_res,
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=head_ckpt),"exact finite Control-selected")
+insert("v2_shadow_task_specs",task_id="pre-prep",operation_id="op-pre-prep",request_sha256_hex=h("op-pre-prep"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="prepare",member_root_sha256_hex=t_prep["member_set_root_hex"],plan_binding_digest_hex=h("plan-prep"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_prep["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_prep,side_spec_sha256_hex=h(side_prep),proposed_reservation_id=proposed,
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=head_ckpt)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_live_work_specs WHERE task_id='pre-prep'")==1
+prep_lease=h("pre-prep-lease")
+insert("task_attempts",task_id="pre-prep",attempt=1,executor_id="hawk",executor_generation=1,lease_token_hash_hex=prep_lease,
+       leased_at_ms=now(),lease_expires_at_ms=now()+30000)
+insert("v2_shadow_task_lease_bindings",task_id="pre-prep",attempt=1,reservation_id=None,attempt_set_revision=None,
+       side_spec_sha256_hex=h(side_prep),lease_token_hash_hex=prep_lease,leased_at_ms=now(),proposed_reservation_id=proposed)
+db.execute("UPDATE tasks SET state='running',lease_token_hash_hex=?,lease_expires_at_ms=? WHERE task_id='pre-prep'",(prep_lease,now()+30000))
+insert("v2_shadow_work_results",task_id="pre-prep",attempt=1,result_digest_hex=h("prep-result"),disposition="accepted",recorded_at_ms=now())
+task("pre-sign",shadow_id(2),"v2.shadow.sign",1,1024,"pre-sign",state="pending")
+t_sign=record("tasks","task_id=?",("pre-sign",))
+insert("v2_shadow_task_specs",task_id="pre-sign",operation_id="op-pre-sign",request_sha256_hex=h("op-pre-sign"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="sign",member_root_sha256_hex=t_sign["member_set_root_hex"],plan_binding_digest_hex=h("plan-sign"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_sign["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_sign,side_spec_sha256_hex=h(side_sign),proposed_reservation_id=proposed,
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=head_ckpt)
+sign_lease=h("pre-sign-lease")
+insert("task_attempts",task_id="pre-sign",attempt=1,executor_id="hawk",executor_generation=1,lease_token_hash_hex=sign_lease,
+       leased_at_ms=now(),lease_expires_at_ms=now()+30000)
+insert("v2_shadow_task_lease_bindings",task_id="pre-sign",attempt=1,reservation_id=None,attempt_set_revision=None,
+       side_spec_sha256_hex=h(side_sign),lease_token_hash_hex=sign_lease,leased_at_ms=now(),proposed_reservation_id=proposed)
+# Drill hold fences pre-reservation ordinary sign acceptance while allowing reconciliation_only.
+db.execute("UPDATE v2_shadow_integrity_holds SET revision=revision+1,drill_hold=1,updated_at_ms=?,audit_reason=? WHERE enrollment_id=?",(now(),AUDIT,en2))
+assert scalar("SELECT COUNT(*) FROM v2_shadow_live_work_specs WHERE task_id='pre-sign'")==0
+reject(lambda:insert("v2_shadow_work_results",task_id="pre-sign",attempt=1,result_digest_hex=h("sign-result"),disposition="accepted",recorded_at_ms=now()),"reconciliation evidence")
+insert("v2_shadow_work_results",task_id="pre-sign",attempt=1,result_digest_hex=h("sign-result"),disposition="reconciliation_only",recorded_at_ms=now())
+# Pre-reservation repair_prepare is rejected in Wave 1 and admitted only when Wave 2 repair is enabled.
+task("pre-repair",shadow_id(2),"v2.shadow.repair-prepare",1,1024,"pre-repair",state="pending")
+t_rep=record("tasks","task_id=?",("pre-repair",))
+reject(lambda:insert("v2_shadow_task_specs",task_id="pre-repair",operation_id="op-pre-repair",request_sha256_hex=h("op-pre-repair"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="repair_prepare",member_root_sha256_hex=t_rep["member_set_root_hex"],plan_binding_digest_hex=h("plan-rep"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_rep["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_prep,side_spec_sha256_hex=h(side_prep),proposed_reservation_id="pre-res-repair",
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=head_ckpt),"exact finite Control-selected")
+db.execute("UPDATE v2_shadow_capabilities SET revision=revision+1,wave=2,repair_enabled=1,updated_at_ms=? WHERE enrollment_id=?",(now(),en2))
+insert("v2_shadow_task_specs",task_id="pre-repair",operation_id="op-pre-repair",request_sha256_hex=h("op-pre-repair"),
+       enrollment_id=en2,archive_id=shadow_id(2),reservation_id=None,generation_seq=head_seq+1,ordinal=None,attempt_set_revision=None,
+       kind="repair_prepare",member_root_sha256_hex=t_rep["member_set_root_hex"],plan_binding_digest_hex=h("plan-rep"),
+       member_count=1,source_bytes=1024,destination_bytes_limit=1024,network_bytes_limit=1024,runtime_limit_ms=86400000,
+       deadline_ms=t_rep["deadline_ms"],selected_executor_id="hawk",selected_executor_generation=1,
+       side_spec_json=side_prep,side_spec_sha256_hex=h(side_prep),proposed_reservation_id="pre-res-repair",
+       predecessor_reservation_id=head_res,predecessor_checkpoint_sha256=head_ckpt)
+assert scalar("SELECT COUNT(*) FROM v2_shadow_live_work_specs WHERE task_id='pre-repair'")==1
+db.execute("ROLLBACK TO prereservation_work")
+db.execute("RELEASE prereservation_work")
+print("pre-reservation prepare/sign/repair_prepare side specs, lease bindings and fencing passed")
+
+# Evaluate the same production arithmetic module as native Rust and as a
+# real Wasm executable. No duplicated JS implementation or unchecked cast.
+cases=[
+    (0,0,0),(5*GIB,3*GIB,0),(5*GIB+1,3*GIB,0),
+    (8*GIB,3*GIB,3*GIB),(8*GIB+1,3*GIB,3*GIB),
+    (6*GIB,3*GIB,GIB),(6*GIB+1,3*GIB,GIB),(2*GIB,3*GIB,3*GIB),
+    (4*GIB,3*GIB,4*GIB),(2*GIB,5*GIB,0),(2*GIB,5*GIB+1,0),
+    capacity()[:3],
+]+capacity_samples
+arithmetic=ROOT/"crates/carrack-backup-contract/src/dataset_policy/shadow_capacity.rs"
+with tempfile.TemporaryDirectory(prefix="shadow-arithmetic-") as path:
+    path=Path(path)
+    source=path/"main.rs"
+    assertions=["assert_eq!(shadow_capacity::SHADOW_MAX_GENERATION_OBJECTS,24);"]
+    for c,H,S in cases:
+        fits=bool(scalar("SELECT ?<=? AND ?<=? AND ?<=? AND ?+max(0,?-?)<=?",H,5*GIB,S,H,S,c,c,H,S,8*GIB))
+        assertions.append(f"assert_eq!(shadow_capacity::shadow_shared_capacity_fits({c},{H},{S}),{str(fits).lower()});")
+    for stored,replacement in [(0,0),(GIB,0),(2*GIB,GIB),(2*GIB+1,0),(GIB,GIB+1),(1,0)]:
+        expected=scalar("SELECT CASE WHEN ? BETWEEN 1 AND 2147483648 AND ? BETWEEN 0 AND 1073741824 THEN min(8589934592,2*?+2*?+1073741824) END",stored,replacement,stored,replacement)
+        option="None" if expected is None else f"Some({expected})"
+        assertions.append(f"assert_eq!(shadow_capacity::shadow_generation_ceiling({stored},{replacement}),{option});")
+    assertions.append("assert!(!shadow_capacity::shadow_shared_capacity_fits(u64::MAX,1,0));")
+    source.write_text(f'#![forbid(unsafe_code)]\n#[path={json.dumps(str(arithmetic))}] mod shadow_capacity;\nfn main(){{\n'+"\n".join(assertions)+"\n}")
+    subprocess.run(["rustc","--edition=2024",str(source),"-o",str(path/"native")],check=True)
+    subprocess.run([str(path/"native")],check=True)
+    subprocess.run(["rustc","--edition=2024","--target","wasm32-unknown-unknown",str(source),"-o",str(path/"capacity.wasm")],check=True)
+    subprocess.run(["node","-e",'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1])); const i=new WebAssembly.Instance(m,{}); if(i.exports.main(0,0)!==0) process.exit(1);',str(path/"capacity.wasm")],check=True)
+print("native/Wasm/SQLite checked admission arithmetic parity passed")
+
+
+if __name__ == "__main__":
+    # A separate live database exercises the same real campaign, commit
+    # and repair helpers without changing the small shared Worker fixtures.
+    db.close()
+    live = canary_fixture(False)
+    db, clock = live["db"], live["CLOCK"]
+    seed_history()
+    check_large_capture()
+    db.close()

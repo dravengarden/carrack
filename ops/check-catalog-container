@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image="carrack/catalog-scan:local"
+maximum_image_bytes=$((16 * 1024 * 1024))
+
+compressed_image_bytes="$(docker image inspect "${image}" --format '{{.Size}}')"
+image_user="$(docker image inspect "${image}" --format '{{.Config.User}}')"
+image_entrypoint="$(docker image inspect "${image}" --format '{{join .Config.Entrypoint " "}}')"
+
+if [[ "${image_user}" != "10001:10001" ]]; then
+  echo "Catalog image must run as the exact non-root identity 10001:10001." >&2
+  exit 1
+fi
+if [[ "${image_entrypoint}" != "/usr/local/bin/carrack-container-idle" ]]; then
+  echo "Catalog image has an unexpected entrypoint." >&2
+  exit 1
+fi
+
+container_id="$(docker create "${image}")"
+rootfs_archive="$(mktemp)"
+cleanup() {
+  docker rm --force "${container_id}" >/dev/null
+  rm --force "${rootfs_archive}"
+}
+trap cleanup EXIT
+
+docker export "${container_id}" >"${rootfs_archive}"
+rootfs_bytes="$(tar --list --verbose --file "${rootfs_archive}" | awk '{ total += $3 } END { print total }')"
+if (( rootfs_bytes > maximum_image_bytes )); then
+  echo "Catalog rootfs exceeds the 16 MiB uncompressed ceiling: ${rootfs_bytes} bytes." >&2
+  exit 1
+fi
+if tar --list --file "${rootfs_archive}" |
+  grep --extended-regexp --quiet '(^|/)(bin/(ba)?sh|usr/bin|usr/sbin|sbin)(/|$)'; then
+  echo "Catalog scratch image contains a forbidden shell or system binary tree." >&2
+  exit 1
+fi
+
+docker run --rm --entrypoint /usr/local/bin/carrack-catalog-run "${image}" --help >/dev/null
+
+printf 'Catalog image accepted: rootfs_bytes=%s compressed_bytes=%s maximum_rootfs_bytes=%s user=%s\n' \
+  "${rootfs_bytes}" "${compressed_image_bytes}" "${maximum_image_bytes}" "${image_user}"

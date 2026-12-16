@@ -1,0 +1,47 @@
+[Unit]
+Description=Execute exact Carrack catalog raw-transfer tasks
+After=network-online.target carrack-agent-enroll.service
+Wants=network-online.target
+ConditionPathExists=/etc/carrack/carrack-agent.env
+ConditionPathExists=/etc/carrack/credentials/catalog-source.env
+ConditionPathExists=/var/lib/carrack-agent/identity/key.pem
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/carrack/carrack-agent.env
+EnvironmentFile=/etc/carrack/credentials/catalog-source.env
+StateDirectory=carrack-agent
+StateDirectoryMode=0700
+RuntimeDirectory=carrack-transfer
+RuntimeDirectoryMode=0755
+UMask=0077
+ExecStart=/usr/local/libexec/carrack-agent run-raw-transfer \
+  --control-endpoint ${CARRACK_CONTROL_ENDPOINT} \
+  --executor-id ${CARRACK_EXECUTOR_ID} \
+  --executor-generation ${CARRACK_EXECUTOR_GENERATION} \
+  --private-key-file /var/lib/carrack-agent/identity/key.pem \
+  --r2-endpoint ${CARRACK_R2_ENDPOINT} \
+  --state-root /var/lib/carrack-agent/raw-transfer
+Restart=always
+RestartSec=30s
+Nice=0
+CPUWeight=100
+MemoryHigh=256M
+MemoryMax=384M
+IOWeight=100
+OOMScoreAdjust=0
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/etc/carrack/jobs /var/lib/carrack/jobs /var/lib/carrack-agent/raw-transfer
+
+[Install]
+WantedBy=multi-user.target

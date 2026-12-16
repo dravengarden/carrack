@@ -1,0 +1,31 @@
+{
+  "schema": "carrack-transfer-driver/v1",
+  "driver_kind": "local-posix-snapshot",
+  "driver_version": "carrack-agent-posix/v1",
+  "protocol_family": "posix",
+  "capability_generation": "verified-zfs-snapshot/v1",
+  "activation": "active",
+  "payload_route": "local_only",
+  "capabilities": {
+    "stat": "supported",
+    "list": "unsupported",
+    "read": "supported",
+    "exact_range_read": "unsupported",
+    "write": "unsupported",
+    "conditional_create": "unsupported",
+    "delete": "unsupported",
+    "multipart_write": "unsupported",
+    "resumable_multipart": "unsupported",
+    "authoritative_part_listing": "unsupported",
+    "stable_version_identity": "supported",
+    "server_sha256": "unsupported"
+  },
+  "limits": {
+    "maximum_object_bytes": 9007199254740991,
+    "maximum_range_bytes": 0,
+    "minimum_part_bytes": 0,
+    "maximum_part_bytes": 0,
+    "maximum_parts": 0,
+    "maximum_concurrency": 16
+  }
+}

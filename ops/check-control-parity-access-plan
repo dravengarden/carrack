@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ $# -eq 2 ]] ||
+  { echo "usage: check-control-parity-access-plan PLAN_JSON SAVED_PLAN" >&2; exit 1; }
+plan_json=$1
+saved_plan=$2
+: "${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}"
+: "${CARRACK_PARITY_DOMAIN:?CARRACK_PARITY_DOMAIN is required}"
+: "${CARRACK_PARITY_ALLOWED_EMAIL:?CARRACK_PARITY_ALLOWED_EMAIL is required}"
+
+[[ -f $plan_json ]] || { echo "Access plan JSON is missing" >&2; exit 1; }
+[[ -f $saved_plan ]] || { echo "saved Access plan is missing" >&2; exit 1; }
+[[ $CLOUDFLARE_ACCOUNT_ID =~ ^[0-9a-f]{32}$ ]] ||
+  { echo "invalid Cloudflare account ID" >&2; exit 1; }
+[[ $CARRACK_PARITY_DOMAIN =~ ^[a-z0-9.-]+$ ]] ||
+  { echo "invalid parity application domain" >&2; exit 1; }
+[[ $CARRACK_PARITY_ALLOWED_EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+$ ]] ||
+  { echo "invalid parity viewer email" >&2; exit 1; }
+
+jq -e \
+  --arg account_id "$CLOUDFLARE_ACCOUNT_ID" \
+  --arg domain "$CARRACK_PARITY_DOMAIN" \
+  --arg email "$CARRACK_PARITY_ALLOWED_EMAIL" '
+  . as $plan |
+  ($plan.resource_changes[] |
+    select(.address == "cloudflare_zero_trust_access_policy.viewer")) as $policy |
+  ($plan.resource_changes[] |
+    select(.address == "cloudflare_zero_trust_access_application.control")) as $application |
+  ($plan.resource_drift // []) == [] and
+  ($plan.resource_changes | type == "array" and length == 2) and
+  ([$plan.resource_changes[].address] | sort) == [
+    "cloudflare_zero_trust_access_application.control",
+    "cloudflare_zero_trust_access_policy.viewer"
+  ] and
+  all($plan.resource_changes[];
+    .change.actions == ["create"] and
+    .change.before == null and
+    .change.after_unknown != true
+  ) and
+  $policy.type == "cloudflare_zero_trust_access_policy" and
+  $policy.name == "viewer" and
+  $policy.change.after.account_id == $account_id and
+  $policy.change.after.name == "carrack-control-rust-parity-viewers" and
+  $policy.change.after.decision == "allow" and
+  ($policy.change.after.include | length == 1) and
+  $policy.change.after.include[0].email == [$email] and
+  $application.type == "cloudflare_zero_trust_access_application" and
+  $application.name == "control" and
+  $application.change.after.account_id == $account_id and
+  $application.change.after.name == "Carrack Control Rust Parity" and
+  $application.change.after.domain == $domain and
+  $application.change.after.type == "self_hosted" and
+  $application.change.after.app_launcher_visible == false and
+  $application.change.after.auto_redirect_to_identity == false
+' "$plan_json" >/dev/null ||
+  { echo "Access plan is not the exact isolated parity create plan" >&2; exit 1; }
+
+json_digest="$(sha256sum -- "$plan_json" | cut -d ' ' -f 1)"
+saved_plan_digest="$(sha256sum -- "$saved_plan" | cut -d ' ' -f 1)"
+jq -n -c \
+  --arg json_digest "$json_digest" \
+  --arg saved_plan_digest "$saved_plan_digest" \
+  '{
+    plan_json_sha256: $json_digest,
+    saved_plan_sha256: $saved_plan_digest,
+    action: "create",
+    resources: 2,
+    scope: "control-rust-parity-access"
+  }'

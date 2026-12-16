@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${CARRACK_PARITY_URL:?CARRACK_PARITY_URL is required}"
+: "${CARRACK_PARITY_ACCESS_HEADER_FILE:?CARRACK_PARITY_ACCESS_HEADER_FILE is required}"
+: "${CARRACK_PARITY_EXPECTED_EMAIL:?CARRACK_PARITY_EXPECTED_EMAIL is required}"
+: "${CARRACK_PARITY_EXPECTED_CAN_MUTATE:?CARRACK_PARITY_EXPECTED_CAN_MUTATE is required}"
+
+[[ $CARRACK_PARITY_URL =~ ^https://[a-z0-9.-]+$ ]] ||
+  { echo "invalid parity URL" >&2; exit 1; }
+[[ $CARRACK_PARITY_EXPECTED_CAN_MUTATE == true ||
+  $CARRACK_PARITY_EXPECTED_CAN_MUTATE == false ]] ||
+  { echo "expected mutation capability must be true or false" >&2; exit 1; }
+[[ -f $CARRACK_PARITY_ACCESS_HEADER_FILE ]] ||
+  { echo "Access header file is missing" >&2; exit 1; }
+mode="$(stat -c '%a' "$CARRACK_PARITY_ACCESS_HEADER_FILE")"
+owner="$(stat -c '%u' "$CARRACK_PARITY_ACCESS_HEADER_FILE")"
+[[ $mode == 600 && $owner == "$(id -u)" ]] ||
+  { echo "Access header file must be owned by the caller with mode 0600" >&2; exit 1; }
+
+temporary="$(mktemp -d)"
+trap 'rm -rf -- "$temporary"' EXIT
+status="$(
+  curl --silent --show-error --max-time 30 \
+    --dump-header "$temporary/headers" \
+    --output "$temporary/body" \
+    --write-out '%{http_code}' \
+    --header "@$CARRACK_PARITY_ACCESS_HEADER_FILE" \
+    "$CARRACK_PARITY_URL/api/v1/browser/snapshot"
+)"
+[[ $status == 200 ]] || {
+  echo "parity snapshot returned HTTP $status" >&2
+  jq -c . "$temporary/body" 2>/dev/null >&2 || true
+  exit 1
+}
+awk 'BEGIN { found = 0 }
+  tolower($0) ~ /^cache-control:[[:space:]]*no-store\r?$/ { found = 1 }
+  END { exit(found ? 0 : 1) }' "$temporary/headers" ||
+  { echo "parity snapshot did not return Cache-Control: no-store" >&2; exit 1; }
+
+jq -e \
+  --arg email "$CARRACK_PARITY_EXPECTED_EMAIL" \
+  --argjson can_mutate "$CARRACK_PARITY_EXPECTED_CAN_MUTATE" '
+  .actor.email == $email and
+  (.actor.subject | type == "string" and length >= 1 and length <= 256) and
+  .can_mutate == $can_mutate and
+  (.observed_at_ms | type == "number") and
+  (.policy | type == "object") and
+  (.health_policy | type == "object") and
+  ([.alerts, .lifecycles, .executor_health, .executors, .executor_pools,
+    .data_catalogs, .tasks, .task_state_counts, .storage_pools,
+    .allowance_pools, .retention_evidence, .provider_operations,
+    .executor_identities, .telemetry_deliveries, .operator_intents,
+    .schedule_cursors, .automation_runs, .audit_events] |
+    all(type == "array")) and
+  ([.. | objects | keys[]] |
+    all(. != "object_key" and
+        . != "public_key" and
+        . != "credential_digest" and
+        . != "bootstrap_secret" and
+        . != "otlp_body" and
+        . != "payload_json" and
+        . != "decision_json"))
+' "$temporary/body" >/dev/null
+
+jq -c '{
+  actor: .actor.email,
+  can_mutate,
+  observed_at_ms,
+  alerts: (.alerts | length),
+  executors: (.executors | length),
+  tasks: (.tasks | length)
+}' "$temporary/body"

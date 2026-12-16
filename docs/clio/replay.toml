@@ -1,0 +1,41 @@
+machine = "offline"
+[storage]
+data_dir = "./offline"
+
+[[compute.rules]]
+version = 1
+id = "repeated-failure"
+input = "log"
+service = "carrack"
+fields = { kind = { attr = "msg", type = "string" }, lane = { attr = "attributes.lane", type = "string" }, outcome = { attr = "attributes.outcome", type = "string" } }
+select = "kind != 'telemetry_import' && outcome != 'started'"
+group_by = "lane"
+max_groups = 128
+step_ms = 60000
+lateness_ms = 5000
+windows = { recent = { width_ms = 300000 } }
+reduce = { bad = { op = "count_if", expr = "outcome == 'failed' || outcome == 'pending'" }, good = { op = "count_if", expr = "outcome == 'succeeded' || outcome == 'verified'" } }
+when = "recent_bad >= 3 && recent_good == 0"
+clear_when = "recent_good > 0"
+episode_key = "failures"
+severity = "error"
+actions = []
+
+[[compute.rules]]
+version = 1
+id = "assignment-stall"
+input = "log"
+service = "carrack"
+fields = { kind = { attr = "msg", type = "string" }, job = { attr = "attributes.job", type = "string" }, outcome = { attr = "attributes.outcome", type = "string" } }
+select = "kind == 'v2_assignment'"
+group_by = "job"
+max_groups = 128
+step_ms = 60000
+lateness_ms = 5000
+track = { pattern = "without", key = "job", ttl_ms = 900000, max_keys = 128, start = "outcome == 'started'", end = "kind != 'telemetry_import' && outcome != 'started'", duration_ms = 300000 }
+windows = { recent = { width_ms = 60000 } }
+reduce = { stalls = { op = "count" } }
+when = "recent_stalls > 0"
+episode_key = "stall"
+severity = "error"
+actions = []

@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ $# -ge 3 && $# -le 4 ]] || {
+    printf 'usage: %s ENDPOINT_URL REGION BUCKET [KEY_PREFIX]\n' "$0" >&2
+    exit 2
+}
+
+endpoint_url=$1
+region=$2
+bucket=$3
+key_prefix=${4:-conformance}
+work_dir=$(mktemp -d)
+multipart_upload_id=
+
+cleanup() {
+    if [[ -n "$multipart_upload_id" ]]; then
+        aws --endpoint-url "$endpoint_url" --region "$region" s3api abort-multipart-upload \
+            --bucket "$bucket" --key "$key_prefix/multipart.bin" \
+            --upload-id "$multipart_upload_id" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+aws_s3() {
+    aws --endpoint-url "$endpoint_url" --region "$region" s3api "$@"
+}
+
+record_transfer() {
+    local operation=$1
+    local bytes=$2
+    local started_ns=$3
+    local finished_ns=$4
+    jq -cn \
+        --arg operation "$operation" \
+        --argjson bytes "$bytes" \
+        --argjson started_ns "$started_ns" \
+        --argjson finished_ns "$finished_ns" \
+        '{schema:"carrack-transfer-benchmark/v1",operation:$operation,bytes:$bytes,started_ns:$started_ns,finished_ns:$finished_ns,duration_ns:($finished_ns-$started_ns),bytes_per_second:(if $finished_ns == $started_ns then 0 else ($bytes*1000000000/($finished_ns-$started_ns)) end)}'
+}
+
+if ! aws_s3 head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+    [[ ${S3_CONFORMANCE_CREATE_BUCKET:-true} == true ]] || {
+        printf 'bucket is unavailable and creation is disabled: %s\n' "$bucket" >&2
+        exit 1
+    }
+    aws_s3 create-bucket --bucket "$bucket" >/dev/null
+fi
+
+truncate -s 0 "$work_dir/zero.bin"
+printf 'x' > "$work_dir/one.bin"
+truncate -s $((5 * 1024 * 1024 - 1)) "$work_dir/before-5m.bin"
+truncate -s $((5 * 1024 * 1024)) "$work_dir/at-5m.bin"
+truncate -s $((5 * 1024 * 1024 + 1)) "$work_dir/after-5m.bin"
+truncate -s $((64 * 1024 * 1024)) "$work_dir/64m.bin"
+
+for name in zero one before-5m at-5m after-5m 64m; do
+    file="$work_dir/$name.bin"
+    bytes=$(stat -c %s "$file")
+    expected=$(sha256sum "$file" | cut -d' ' -f1)
+    started_ns=$(date +%s%N)
+    aws_s3 put-object \
+        --bucket "$bucket" \
+        --key "$key_prefix/$name.bin" \
+        --body "$file" \
+        --metadata "source-sha256=$expected" >/dev/null
+    finished_ns=$(date +%s%N)
+    record_transfer "put-object" "$bytes" "$started_ns" "$finished_ns"
+
+    aws_s3 head-object --bucket "$bucket" --key "$key_prefix/$name.bin" \
+        | jq -e --argjson bytes "$bytes" --arg expected "$expected" \
+            '.ContentLength == $bytes and .Metadata["source-sha256"] == $expected' >/dev/null
+
+    started_ns=$(date +%s%N)
+    aws_s3 get-object --bucket "$bucket" --key "$key_prefix/$name.bin" \
+        "$work_dir/$name.downloaded.bin" >/dev/null
+    finished_ns=$(date +%s%N)
+    record_transfer "get-object" "$bytes" "$started_ns" "$finished_ns"
+    cmp "$file" "$work_dir/$name.downloaded.bin"
+done
+
+special_key="$key_prefix/space and unicode/数据.bin"
+aws_s3 put-object --bucket "$bucket" --key "$special_key" \
+    --body "$work_dir/one.bin" >/dev/null
+aws_s3 get-object --bucket "$bucket" --key "$special_key" \
+    "$work_dir/special.downloaded.bin" >/dev/null
+cmp "$work_dir/one.bin" "$work_dir/special.downloaded.bin"
+
+aws_s3 get-object --bucket "$bucket" --key "$key_prefix/64m.bin" \
+    --range bytes=1048576-2097151 "$work_dir/range.bin" >/dev/null
+[[ $(stat -c %s "$work_dir/range.bin") -eq 1048576 ]]
+
+multipart_upload_id=$(aws_s3 create-multipart-upload \
+    --bucket "$bucket" --key "$key_prefix/multipart.bin" \
+    --metadata source-sha256="$(sha256sum "$work_dir/64m.bin" | cut -d' ' -f1)" \
+    | jq -er '.UploadId')
+
+parts_file="$work_dir/parts.json"
+printf '{"Parts":[' > "$parts_file"
+for part_number in 1 2; do
+    offset=$(((part_number - 1) * 32 * 1024 * 1024))
+    dd if="$work_dir/64m.bin" of="$work_dir/part-$part_number.bin" \
+        bs=1M skip=$((offset / 1024 / 1024)) count=32 status=none
+    etag=$(aws_s3 upload-part \
+        --bucket "$bucket" --key "$key_prefix/multipart.bin" \
+        --upload-id "$multipart_upload_id" --part-number "$part_number" \
+        --body "$work_dir/part-$part_number.bin" | jq -er '.ETag')
+    [[ $part_number -eq 1 ]] || printf ',' >> "$parts_file"
+    jq -cn --argjson part "$part_number" --arg etag "$etag" \
+        '{PartNumber:$part,ETag:$etag}' >> "$parts_file"
+done
+printf ']}' >> "$parts_file"
+
+aws_s3 list-parts --bucket "$bucket" --key "$key_prefix/multipart.bin" \
+    --upload-id "$multipart_upload_id" | jq -e '.Parts | length == 2' >/dev/null
+aws_s3 complete-multipart-upload \
+    --bucket "$bucket" --key "$key_prefix/multipart.bin" \
+    --upload-id "$multipart_upload_id" \
+    --multipart-upload "file://$parts_file" >/dev/null
+multipart_upload_id=
+aws_s3 get-object --bucket "$bucket" --key "$key_prefix/multipart.bin" \
+    "$work_dir/multipart.downloaded.bin" >/dev/null
+cmp "$work_dir/64m.bin" "$work_dir/multipart.downloaded.bin"
+
+abort_id=$(aws_s3 create-multipart-upload \
+    --bucket "$bucket" --key "$key_prefix/aborted.bin" | jq -er '.UploadId')
+aws_s3 abort-multipart-upload --bucket "$bucket" --key "$key_prefix/aborted.bin" \
+    --upload-id "$abort_id"
+aws_s3 list-multipart-uploads --bucket "$bucket" \
+    | jq -e --arg key "$key_prefix/aborted.bin" '([.Uploads[]? | select(.Key == $key)] | length) == 0' >/dev/null
+
+listing=$(aws_s3 list-objects-v2 --bucket "$bucket" --prefix "$key_prefix/")
+if ! jq -e '(.Contents | length) >= 8' <<<"$listing" >/dev/null; then
+    jq '{KeyCount, keys: [.Contents[]?.Key]}' <<<"$listing" >&2
+    exit 1
+fi
+if ! jq -e '.KeyCount == (.Contents | length)' <<<"$listing" >/dev/null; then
+    printf 'warning: endpoint omits or misreports ListObjectsV2 KeyCount; using Contents length\n' >&2
+fi
+
+printf 'S3 compatibility checks passed for %s/%s\n' "$endpoint_url" "$bucket"

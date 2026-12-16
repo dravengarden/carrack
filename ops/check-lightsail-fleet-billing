@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ops/lib.sh
+source "$script_dir/lib.sh"
+
+[[ $# -eq 1 ]] || die "usage: $0 CAMPAIGN_JSON"
+campaign=$(realpath "$1")
+require_command aws
+require_command jq
+[[ -f $campaign ]] || die "campaign file not found: $campaign"
+jq -e '.schema == "carrack-lightsail-fleet/v1"
+  and .hard_cost_ceiling_usd > 0 and (.workers | length) > 0' "$campaign" >/dev/null \
+    || die "invalid fleet campaign"
+
+campaign_id=$(jq -er '.campaign_id' "$campaign")
+ceiling=$(jq -er '.hard_cost_ceiling_usd' "$campaign")
+extension_receipts=$(mktemp)
+while IFS= read -r run_id; do
+    binding="$repo_root/runs/$run_id/campaign-extension.json"
+    if [[ -f $binding ]]; then
+        jq -er '.receipt' "$binding" >>"$extension_receipts"
+    fi
+done < <(jq -r '.workers[].run_id' "$campaign")
+if (( $(wc -l <"$extension_receipts") == $(jq -er '.workers | length' "$campaign") )) \
+    && (( $(sort -u "$extension_receipts" | wc -l) == 1 )); then
+    extension_receipt=$(head -n 1 "$extension_receipts")
+    extension_plan="$(dirname "$extension_receipt")/plan.json"
+    [[ $extension_receipt == "$repo_root"/runs/* \
+      && -f $extension_receipt && -f $extension_plan ]] \
+        || die "fleet campaign extension evidence is outside the run tree"
+    extension_plan_sha256=$(sha256_file "$extension_plan")
+    jq -e --arg plan_sha256 "$extension_plan_sha256" '
+      .schema == "carrack-lightsail-campaign-extension-receipt/v1"
+      and .plan_sha256 == $plan_sha256' "$extension_receipt" >/dev/null \
+        || die "fleet campaign extension receipt is invalid"
+    while IFS= read -r run_id; do
+        binding="$repo_root/runs/$run_id/campaign-extension.json"
+        resource_arn=$(jq -er '.instance.value.arn' "$repo_root/runs/$run_id/resource.json")
+        jq -e --arg receipt "$extension_receipt" --arg arn "$resource_arn" \
+            --arg receipt_sha256 "$(sha256_file "$extension_receipt")" '
+          .schema == "carrack-lightsail-campaign-extension-binding/v1"
+          and .receipt == $receipt and .receipt_sha256 == $receipt_sha256
+          and .instance_arn == $arn' "$binding" >/dev/null \
+            || die "fleet campaign extension binding is invalid: $run_id"
+        jq -e --arg arn "$resource_arn" 'any(.workers[]; .instance_arn == $arn)' \
+            "$extension_receipt" >/dev/null \
+            || die "fleet campaign extension omits worker: $run_id"
+    done < <(jq -r '.workers[].run_id' "$campaign")
+    ceiling=$(jq -er '.maximum_total_cost_usd' "$extension_plan")
+fi
+rm -f "$extension_receipts"
+planned_maximum=$(jq -er '[.workers[].maximum_cost_usd] | add' "$campaign")
+jq -en --argjson planned "$planned_maximum" --argjson ceiling "$ceiling" \
+    '$planned <= $ceiling' | grep -qx true \
+    || die "fleet maximum cost exceeds campaign ceiling"
+
+start=$(date -u +%Y-%m-01)
+end=$(date -u -d tomorrow +%Y-%m-%d)
+response=$(mktemp)
+trap 'rm -f "$response"' EXIT
+aws ce get-cost-and-usage \
+    --time-period "Start=$start,End=$end" \
+    --granularity MONTHLY \
+    --metrics UnblendedCost UsageQuantity \
+    --filter '{"Dimensions":{"Key":"SERVICE","Values":["Amazon Lightsail"]}}' \
+    --group-by Type=DIMENSION,Key=USAGE_TYPE \
+    --output json >"$response"
+
+transfer_cost=$(jq -r '[.ResultsByTime[].Groups[]
+  | select(.Keys[0] | test("transfer|egress|bandwidth"; "i"))
+  | (.Metrics.UnblendedCost.Amount | tonumber)] | add // 0' "$response")
+total_cost=$(jq -r '[.ResultsByTime[].Groups[]
+  | (.Metrics.UnblendedCost.Amount | tonumber)] | add // 0' "$response")
+estimated=$(jq -r '[.ResultsByTime[].Estimated] | any' "$response")
+printf 'campaign=%s billing_start=%s billing_end=%s estimated=%s total_lightsail_cost_usd=%s transfer_cost_usd=%s hard_cost_ceiling_usd=%s\n' \
+    "$campaign_id" "$start" "$end" "$estimated" "$total_cost" "$transfer_cost" "$ceiling"
+
+trip=false
+if jq -en --argjson cost "$transfer_cost" '$cost > 0' | grep -qx true; then
+    printf 'billed Lightsail transfer cost detected; destroying fleet\n' >&2
+    trip=true
+fi
+if jq -en --argjson cost "$total_cost" --argjson ceiling "$ceiling" \
+    '$cost >= $ceiling' | grep -qx true; then
+    printf 'fleet cost ceiling reached; destroying fleet\n' >&2
+    trip=true
+fi
+if [[ $trip == true ]]; then
+    while IFS=$'\t' read -r stack run_id var_file; do
+        if [[ ! -f $repo_root/runs/$run_id/destroyed.json ]]; then
+            "$script_dir/tofu-destroy" "$stack" "$run_id" "$var_file" || true
+        fi
+    done < <(jq -r '.workers[] | [.stack, .run_id, .var_file] | @tsv' "$campaign")
+    exit 1
+fi
