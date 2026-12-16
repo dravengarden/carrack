@@ -25,8 +25,10 @@ Correct the public fixture or module interface without publishing private data.
 
 ## Post-Deploy Receipt
 
-Record the source revision and local verification results. No cloud action
-or production receipt is expected.
+Verified at source revision `c7d6929f098cbbced30a035f3675997bcf260ac8` on
+2026-12-16. `just docs-index-check`, `just ops-check`, `just infra-check` and
+`just test` passed. The Rust suite reported 1529 passed, 0 failed and 9
+ignored. This verification performed no cloud action or production deployment.
 
 ## Verification
 
