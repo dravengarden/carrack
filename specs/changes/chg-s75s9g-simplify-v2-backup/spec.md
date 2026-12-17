@@ -14,8 +14,8 @@ distrusting parties. It committed one 15 MB generation and then stopped behind
 several independent gates: daily dual custody, a 36 h keyring audit, a drill
 hold, a source hold that also blocks temporary cleanup, a one-day capacity
 observation and a fixed 30-day campaign. Removing the gates one by one touches
-most of that schema. This change adds a small separate lane and freezes the
-old one.
+most of that schema. This change adds one small separate Worker and freezes
+the old lane.
 
 ### Scope
 
@@ -23,9 +23,9 @@ Only the two Hyperliquid realtime streams. Production D1 on 2026-12-17:
 
 | Fact | Value |
 | --- | --- |
-| Accepted segments | 74,511, about 326 GB compressed |
-| Retired from R2 (before 2026-11-19); Hawk holds the only recorded copy | about 58,400 segments, 285 GB |
-| Accepted later, not retired, so expected in both R2 and Hawk | about 16,200 segments, 41 GB |
+| Segments recorded in `segment_stream_receipts` | 74,511, about 326 GB compressed |
+| Recorded before 2026-11-19 and retired from R2; Hawk holds the only recorded copy | about 58,400 segments, 285 GB |
+| Recorded later, expected to still be in R2 | about 16,200 segments, 41 GB |
 | Growth | about 1.1 GB/day compressed |
 | Largest segment | 7.0 MB compressed, 33.7 MB uncompressed |
 
@@ -37,30 +37,48 @@ scope. Realtime data older than these streams is inventoried in step 4.
 
 | Event | Outcome |
 | --- | --- |
-| Hawk lost | Nothing already backed up is lost; restore from Google |
+| Hawk lost | Verified bundles restore from Google; new data keeps being backed up |
 | Cloudflare account lost | Restore with the key and the Google files |
 | Google file lost or damaged | Detected by a re-read, then rebuilt from raw |
 | Operator's key copy lost, Cloudflare healthy | New key; every bundle is rebuilt from raw |
 | Every copy of the key lost and raw lost | Unrecoverable; accepted |
 | Key leaked | Anyone who also has the files can read them; accepted |
-| Cloudflare account compromised | Attacker can read and delete the Google copy; raw on Hawk remains; accepted |
+| Cloudflare account or this Worker compromised | Attacker can read and delete the Google copy; raw on Hawk remains; accepted |
 
 ## Options & Trade-offs
 
 | Option | Decision |
 | --- | --- |
 | Remove the gates from the old lane | Rejected. Hidden gates across many triggers, immutable enrollments and a singleton campaign. |
-| Run a standard tool such as restic or rclone crypt on Hawk | Rejected. Simplest to write, but daily backup would depend on Hawk and the key would live there. |
-| New small lane in the existing Workers | **Chosen.** Reuses CARRENC1 and the Google uploader; three tables. |
-| One archive key derived from a root | Rejected. One key is enough; the new lane does not use the old key tables, where `key_id` is unique. |
+| Run restic or rclone crypt on Hawk | Rejected. Simplest to write, but daily backup would depend on Hawk and the key would live there. |
+| Add a lane to the existing Crypto Worker and Byte Mover | Rejected. Their Google path only accepts canary or shadow grants, allows 300 files per day and one fixed folder, and its token refresh can be blocked by old-lane retirement rows. |
+| One new standalone Worker | **Chosen.** It shares libraries with the old lane but no state, grants or credentials, so the old lane can later be deleted whole. |
+| Keep the key and the Google credential in separate Workers | Rejected. It needs signed grants and an R2 hand-over to limit a risk already accepted above. |
 | Chained generations with signed markers | Rejected. Each bundle describes itself, so one bad bundle cannot hide another. |
 
 ## Decision & Invariants
 
-### D1. Cloudflare decides, one key encrypts
+### D1. One Worker, one small database
 
-D1 is the only authority on what is backed up. No other host signs,
-acknowledges or audits anything.
+`carrack-offsite-worker` runs once a minute and does all daily work. It has:
+
+| Access | Use |
+| --- | --- |
+| Own D1 database | All offsite state; the only authority on what is backed up |
+| Control D1 | Read `segment_stream_receipts` only |
+| Raw realtime R2 bucket | Read only |
+| New backfill R2 bucket | Temporary files from Hawk (D6) |
+| Secrets | Encryption keys and its own Google refresh token |
+
+D1 and R2 bindings cannot be made read-only, so the Control and raw bindings
+are wrapped in types that expose only reads, and a check fails if the Worker
+uses them any other way. No other host signs, acknowledges or audits anything.
+
+The Worker gets Google access tokens itself when it needs them. It uses a
+separate authorization of the existing OAuth client and one Google folder
+created by the app.
+
+### D2. One key encrypts
 
 The key is 32 random bytes used directly as the CARRENC1 master key. Its text
 form is `carrack-key-<number>-<base32 of the bytes and a 4-byte checksum>`.
@@ -68,9 +86,10 @@ form is `carrack-key-<number>-<base32 of the bytes and a 4-byte checksum>`.
 - The operator runs `carrack offsite key new` on a trusted machine, saves the
   text in a password manager, and pastes it **from there** into
   `wrangler secret put`. Later the on-device Cardea Vault holds a second copy.
-- `carrack offsite key check` reads the key from a prompt and compares its
-  `key_id` fingerprint with the one the Crypto Worker reports. The lane cannot
-  be enabled until the operator confirms that fingerprint for the key number.
+- `carrack offsite key check` reads the key from a prompt, again from the
+  password manager, and prints its `key_id` fingerprint. The operator puts the
+  key number and fingerprint in the Worker configuration. The Worker refuses
+  to run if they do not match its secret.
 - A Worker secret cannot be read back. Cloudflare can use the key but cannot
   return it, so the operator's copy is the only one that can restore without
   Cloudflare. Keep it in two places, readable without Cloudflare or Cardea
@@ -80,203 +99,210 @@ form is `carrack-key-<number>-<base32 of the bytes and a 4-byte checksum>`.
 - The key never appears in argv, logs, chat, Git, D1 or a response. Agents do
   not run the create or paste step.
 
-### D2. A bundle is self-contained
+### D3. A bundle is self-contained
 
 A bundle is one CARRENC1 file whose plaintext is a tar:
 
 - first entry `MANIFEST.json`: format version, stream, bundle sequence, and for
   each segment its receipt key, file name, sizes, compressed and uncompressed
   SHA-256;
-- then the `.carrack-segment.zst` files.
+- then the compressed segment files.
 
-Plaintext is at most 32 MiB, normally about 10 segments, and never below the
-largest segment. A bundle is planned when a stream has enough pending bytes or
-its oldest pending segment is 24 h old.
+Plaintext is at most 32 MiB, normally about 10 segments. A bundle is made when
+a stream has enough pending bytes or its oldest pending segment is 24 h old.
 
-Each stream numbers its bundles 1, 2, 3 without gaps. The number and members
-never change after planning. Building is deterministic, so rebuilding a bundle
-with the same members, stored bytes and key gives the same file. The Google
-name is `<stream>-<sequence>-a<attempt>.tar.carrenc1`.
+Each stream numbers its bundles 1, 2, 3 without gaps. The number and the set of
+segments are fixed when the bundle row is created, which happens only after all
+its segments were read and matched their SHA-256. The Google name is
+`<stream>-<sequence>-a<attempt>.tar.carrenc1`.
 
-### D3. One short pipeline
+### D4. One step from pending to verified
 
-| State | Work | Where |
-| --- | --- | --- |
-| `planned` | Pick segments and fix the member list | Control |
-| `sealed` | Read members from R2, check SHA-256, build the tar in memory, encrypt, decrypt once to self-check, write one ciphertext object | Crypto Worker |
-| `uploaded` | Copy it to Google create-only and check size and checksum | Byte Mover |
-| `verified` | Download the whole file from Google and match its SHA-256 | Byte Mover |
+Each run takes a lease and handles one bundle:
 
-Only `verified` counts as backed up. Each step runs from the existing minute
-cron under a short lease. Retry keeps the sequence but uses a new attempt number, R2 key and
-Google name. An ambiguous result is treated as failed; a possible duplicate
-in Google is harmless and is never deleted automatically. Results from an
-expired attempt are ignored.
+1. read the segments from R2, check SHA-256 and build the tar in memory;
+2. encrypt one frame at a time with WebCrypto while uploading to Google;
+3. download the whole file from Google, decrypt every frame and compare the
+   plaintext SHA-256 with the tar that was built;
+4. mark the bundle `verified`.
 
-Worker calls use the existing signed-grant mechanism with new grant kinds that
-bind the bundle, attempt, exact objects, key number and deadline. Crypto Worker
-gets read access to the raw bucket and never holds Google credentials. Byte
-Mover never holds the key.
+Only `verified` counts as backed up. Ciphertext is never stored in R2. If
+anything fails or the run dies, the bundle stays `pending` and a later run
+starts again with a new attempt number. A leftover file in Google is harmless
+and is never deleted automatically. A run whose lease was replaced cannot
+change state.
 
-### D4. Tables
+Failures back off from 1 minute to 6 hours, so one broken bundle does not hold
+up others. One bundle per minute is at most about 46 GB/day, so no parallelism
+is needed. Work order: live segments, repairs, overdue re-reads, backfill.
+
+### D5. Tables
 
 | Table | Content |
 | --- | --- |
-| `offsite_streams` | stream, enabled, next sequence, Google folder |
-| `offsite_bundles` | stream, sequence, state, attempt, lease, ciphertext identity, key number and `key_id`, Google file ID, last error, created and verified times |
-| `offsite_members` | stream, receipt key, bundle; unique per segment; optional temporary source object |
+| `segments` | stream, receipt key, name, sizes and hashes, recorded time, source (`raw`, `wanted`, `staged`, `missing`), staged object and its SHA-256, bundle sequence |
+| `bundles` | stream, sequence, state, attempt, failures, next try, key number, plaintext and ciphertext SHA-256, Google file ID, verified and last-checked times, last error |
+| `runs` | the lease, bytes uploaded per day, last import and backfill progress |
 
-Segment identity stays in `segment_stream_receipts` and is not copied. The lane
-does not read or write any `v2_shadow_*` table, the old key tables, source
-holds, drills, campaigns or audits.
-
-### D5. Temporary files expire by themselves
-
-The only temporary objects are one ciphertext object per bundle attempt and,
-during backfill, re-uploaded segments. They live under the dedicated prefix
-`offsite/` in the V2 buckets, where an R2 lifecycle rule deletes them after 7
-days. There is no retirement workflow. An object that expires too early is
-rebuilt from raw, which this lane never deletes.
+Segments are imported from `segment_stream_receipts` when Control records them,
+before and independent of Hawk. Import is incremental by primary key, and a
+daily count comparison catches a missed row. Switches and limits are Worker
+configuration.
 
 ### D6. Backfill from Hawk
 
-Segments already retired from R2 exist on Hawk as decoded files. A bounded
-`carrack offsite backfill` command on Hawk:
+A segment whose raw R2 object is gone becomes `wanted`. This covers the old
+history and later repairs. The private backfill bucket is the only link between
+Hawk and the Worker:
 
-1. asks Control for segments whose raw object is gone;
-2. checks each local file against the uncompressed SHA-256 in D1;
-3. compresses it again and uploads it by the direct R2 route to the temporary
-   prefix, reporting the new compressed SHA-256.
+1. the Worker writes a bounded `wanted` list to the bucket;
+2. `carrack offsite backfill` on Hawk reads it, checks each decoded local file
+   against the uncompressed SHA-256, compresses it again, checks the result by
+   decompressing it, and uploads it by the direct R2 route with the new
+   SHA-256 in its name. A missing or mismatching file is reported there too;
+3. the Worker marks the segment `staged` or `missing` and bundles it normally.
 
-The normal pipeline then bundles them; the manifest records the bytes actually
-stored and the original uncompressed SHA-256. Hawk never receives the key. A
-missing or mismatching file is reported by name and never skipped silently.
-Live data keeps priority. At 20 GB/day the backfill takes about two weeks.
+Hawk gets a credential for this bucket only and never receives the key. An R2
+lifecycle rule deletes the bucket's objects after 14 days. If a staged object
+expired too early, its segment becomes `wanted` again and its bundle waits
+without blocking others. `missing` raises an alert; the operator decides.
+At 20 GB/day the backfill takes about two weeks.
 
 ### D7. Restore needs only the key and the files
 
 1. Download the Google folder with a browser or rclone using the owner's own
    login. The app's `drive.file` permission is not needed.
-2. Run `carrack offsite restore <folder> <output>` and paste the key.
+2. Run `carrack offsite restore <folder> <output>` and paste the key, or
+   several keys after a rotation.
 
-The command works offline. It recognises bundles by content, not name, checks
-every hash, skips damaged files and duplicates, and continues. It writes both
-streams' segments and a report of missing sequence numbers and damaged files.
-Without Cloudflare it cannot know about bundles missing after the highest
-sequence present, and the report says so.
+The command works offline. It recognises bundles by content, not name, picks
+the key by the `key_id` in each file, and checks compressed and uncompressed
+hashes. It writes decoded segment files under safe relative paths, the same
+bytes Hawk holds. Damaged files are skipped. Among several files for one
+sequence the first fully valid one is used; valid files that disagree are
+reported. The final report lists missing sequences, damaged files and files
+that need another key. Without Cloudflare it cannot know about bundles missing
+after the highest sequence present, and the report says so.
 
 The Google account needs a recovery method that does not depend on a mailbox or
 domain in the same Cloudflare account.
 
 ### D8. Checks and repair
 
-- Every verified bundle is fully read from Google again at least every 90 days,
-  oldest first.
-- Lost or damaged: alert, then return the bundle to `planned` with the same
-  members and a new attempt. If raw is gone from R2, use D6.
-- Once a year, and before the lane is trusted, the operator restores a sample
-  by D7 with the key from their own store.
-
-A failed check never stops other bundles.
+- Every verified bundle is re-read and decrypted at least every 90 days, oldest
+  first. A trashed file or one outside the folder counts as lost.
+- Lost or damaged: alert, then return the bundle to `pending` with the same
+  segments and a new attempt. Segments no longer in R2 go through D6.
+- Before the lane is trusted, and then once a year, the operator restores a
+  sample by D7 with the key from their own store.
 
 ### D9. Alerts and limits
 
-Use the existing alert channel, once per condition, naming the stream, bundle,
-state and last error:
+The Worker reports a small status. Control reads it and sends alerts through
+its existing channel, so a dead Worker is noticed too. Alert conditions:
 
-- a segment is not `verified` 36 h after acceptance (backfill excluded);
-- one bundle failed 5 times;
+- the Worker did not report or finish a run for 1 h;
+- a live segment is not verified 36 h after it was recorded, or after the
+  stream was enabled if later;
+- one bundle failed 5 times in a row;
 - a re-read failed or is more than 7 days overdue;
-- backfill made no progress for 24 h while enabled;
-- Google storage is above 90 percent.
+- a segment is missing on Hawk, or enabled backfill made no progress for 24 h;
+- Google storage is above 90 percent or authorization failed.
 
-Limits are one enable switch, a daily upload byte limit and a maximum number
-of bundles in flight. Reaching the daily limit delays work; it does not need an
-operator to resume it.
-
-Google token refresh still runs from a timer on Hawk. If Hawk is down, uploads
-pause and the first alert fires; raw data stays in R2 meanwhile.
+The limits are an enable switch, a backfill switch and a daily upload byte
+limit. Reaching the daily limit delays work until the next day.
 
 ### D10. Raw data is never deleted
 
-This lane grants no permission to delete or release anything in R2, on Hawk or
-in Google. The existing source hold stays. Using `verified` as a condition for
-freeing raw space needs a separate approved change.
+This lane grants no permission to delete or release anything in raw R2, on Hawk
+or in Google. The existing source hold stays. Using `verified` as a condition
+for freeing raw space needs a separate approved change.
 
 ## Migration / Compatibility
 
 | Step | Work | Continue when |
 | --- | --- | --- |
-| 1 | Local and test-bucket proof of one 32 MiB bundle: Worker memory, CPU time and Google upload | Fits with margin; otherwise lower the limit to 16 MiB |
-| 2 | Tables, pipeline, restore command and alerts, deployed disabled. Operator creates the key, confirms Google has at least 1 TB free and approves the lifecycle rule and bucket binding | Fingerprint confirmed |
-| 3 | Enable one stream, then both | A manual D7 restore matches, and 7 days pass without a stall |
-| 4 | Inventory Hawk against D1, then backfill | All accepted segments `verified` or listed as missing |
-| 5 | Keep the old lane frozen. Later and separately: remove its tables and code, its temporary R2 files and the ZFS snapshot | Operator approves each deletion |
+| 1 | Local proof with a test bucket and test Google folder: memory, CPU time and duration for a 32 MiB bundle | Peak memory at most 100 MB; otherwise lower the limit to 16 MiB |
+| 2 | Worker, restore command and alerts, deployed disabled. The operator creates the key, authorizes Google, checks for at least 1 TB free, and approves the new D1 database, backfill bucket, bindings and credentials | Worker accepts the key fingerprint |
+| 3 | Enable one stream, then both, starting with segments still in R2 | A manual D7 restore matches, and 7 days pass without a stall |
+| 4 | Inventory Hawk against D1, then backfill | Every recorded segment is `verified` or listed as missing |
+| 5 | Keep the old lane frozen. Later and separately: remove its tables, code, Workers, temporary R2 files and ZFS snapshot | Operator approves each deletion |
 
-- The migration only adds tables. `archive_encryption_keys`, V1 tables and old
-  V2 evidence are not changed.
-- Rollback is turning the switch off. Verified bundles stay restorable without
-  the lane.
-- Old-lane admission is turned off before step 3 so both lanes do not share the
-  Google account at the same time. Its specs stay valid until its removal.
+- Control changes only by the status check and its alerts. V1 tables, old V2
+  evidence and `archive_encryption_keys` are not changed.
+- Rollback is turning the switch off. Verified bundles stay restorable.
+- Old V2 admission is turned off before step 3. Its specs stay valid until its
+  removal.
 - Expected Google use is about 330 GB after backfill and 400 GB more per year.
 
 ## Delta
 
-### ADDED req-ec9tjs: Only fully read-back bundles count as backed up
+### ADDED req-ec9tjs: Only decrypted read-back bundles count as backed up
 
-The offsite lane must move each bundle through planned, sealed, uploaded and
-verified. A bundle is verified only after the complete Google file has been
-read and matches the sealed ciphertext SHA-256. Each accepted segment belongs
-to exactly one bundle. Late results from an expired attempt must not change
-state.
+The Offsite Worker must mark a bundle verified only after it read the complete
+file back from Google, decrypted every frame and matched the plaintext SHA-256.
+Each recorded segment belongs to at most one bundle, and a segment without a
+verified bundle is reported as not backed up. A run that lost its lease must
+not change state.
 
-- Verified-by: `manual:S3 local pipeline tests cover retry, expired attempt, ambiguous upload and checksum mismatch at every state.`
+- Verified-by: `manual:S3 local tests cover retry, lost lease, ambiguous upload, trashed file and damaged content.`
 
 ### ADDED req-bsn000: Offsite bundles are self-describing and bounded
 
-Each bundle is one CARRENC1 file holding a deterministic tar whose manifest
-comes first and lists every member's identity and hashes. Plaintext is at most
-32 MiB. Sequence numbers are gapless per stream, and members never change after
-planning.
+Each bundle is one CARRENC1 file holding a tar whose manifest comes first and
+lists every segment's identity and hashes. Plaintext is at most 32 MiB.
+Sequence numbers are gapless per stream, and a bundle's segments never change
+after it is created.
 
-- Verified-by: `manual:S1 golden test rebuilds an identical bundle and a production-size bundle fits Worker limits.`
+- Verified-by: `manual:S1 golden format test and a production-size bundle within Worker limits.`
 
-### ADDED req-17w2nf: One numbered key restores without Cloudflare
+### ADDED req-17w2nf: Numbered keys restore without Cloudflare
 
 The operator's key text plus downloaded bundle files must be sufficient to
-restore offline. Restore must report and skip damaged bundles, report sequence
-gaps, and state that missing newest bundles cannot be detected. The lane must
-not be enabled before the operator confirms the current key fingerprint. Old
-key numbers must remain usable. Key material must not reach argv, logs, D1,
-Git or responses.
+restore offline. Restore must match keys by `key_id`, never let a damaged file
+hide a valid one, report sequence gaps, damaged files and unknown keys, and
+state that missing newest bundles cannot be detected. The Worker must refuse to
+run when its active key does not match the fingerprint confirmed by the
+operator. Old key numbers must remain usable. Key material must not reach argv,
+logs, D1, Git or responses.
 
-- Verified-by: `manual:S3 operator restore on a machine without Cloudflare access, including one damaged and one missing bundle.`
+- Verified-by: `manual:S3 operator restore on a machine without Cloudflare access, with two keys, one damaged and one missing bundle.`
 
 ### ADDED req-bwq5wd: Offsite backup never authorizes raw deletion
 
-The lane must not delete or release raw data, source holds or Google files.
-Only objects under its temporary R2 prefix expire, by lifecycle rule, and any
-of them can be rebuilt from raw.
+The Offsite Worker must not write to or delete from the Control database or the
+raw bucket, release source holds, or delete Google files. Only objects in the
+backfill bucket expire, by lifecycle rule.
 
-- Verified-by: `manual:S2 review of grants, bindings and lifecycle prefix shows no delete path outside the temporary prefix.`
+- Verified-by: `manual:S2 static check that Control and raw bindings are used only through read-only wrappers, and that the Google client has no delete call.`
 
 ### ADDED req-fck563: Offsite stalls are visible and not self-inflicted
 
-Drills, audits, custody receipts, old-lane state and source holds must never
-gate the lane. Accepted live segments unverified after 36 h, repeated bundle
-failures, failed or overdue re-reads, stalled backfill and low Google space
-must alert with the blocking step.
+Hawk availability, drills, audits, custody receipts, old-lane state and source
+holds must never gate live backup. A failing bundle must not block others.
+Control must alert on every condition in the alert list, including a Worker
+that stopped reporting.
 
-- Verified-by: `manual:S3 each alert condition fires once in a local test, and a source hold does not block a bundle.`
+- Verified-by: `manual:S3 each alert condition fires once in a local test; live backup continues with Hawk offline and a source hold active.`
 
 ### ADDED req-n8f68r: Backfill proves local bytes before upload
 
-Backfill must match each Hawk file to the accepted uncompressed SHA-256 before
-upload, use the direct R2 route, never receive the key, and list missing or
-mismatching segments.
+Backfill must match each Hawk file to the recorded uncompressed SHA-256 before
+upload, use the direct R2 route, hold a credential for the backfill bucket
+only, never receive the key, and report missing or mismatching segments.
 
-- Verified-by: `manual:S4 backfill test with a corrupt and a missing local file.`
+- Verified-by: `manual:S4 backfill test with a corrupt, a missing and an expired staged file.`
+
+### MODIFIED req-a20001 @ sha256:9ad36229da35: Exactly one deployment unit
+
+A deployment plan names one independently deployable unit: control plane,
+control web, agent, recorder, segment relay, telemetry, materializer,
+processor, V2 backup runner, Crypto Worker, Byte Mover Worker or Offsite Worker. Its
+restart list must equal that singleton. Non-recorder plans cannot include a
+recorder restart.
+
+- Verified-by: `test:apps/control-worker/src/deployment_boundary.rs::subsystem_deployment_cannot_restart_recorder`
+- Verified-by: `manual:P2-11 verifies independent backup-runner and Worker release plans have no recorder restart or V1 restart.`
 
 ## Verification
 

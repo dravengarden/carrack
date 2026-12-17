@@ -6,6 +6,6 @@ export default defineSpecChange({
   title: "Lean offsite backup for unreplayable raw segments",
   kind: "architecture",
   areas: ["backup", "control-plane"],
-  targets: ["specs/domains/backup/offsite.md"],
+  targets: ["specs/domains/backup/offsite.md", "specs/architecture/releases.md"],
   created: "2026-12-17T00:31:10.997Z",
 });
