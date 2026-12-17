@@ -64,6 +64,7 @@ export default defineSpecConfig({
       paths: [
         "apps/byte-mover-worker/**",
         "apps/crypto-worker/**",
+        "apps/offsite-worker/**",
         "crates/carrack-cf-data-plane/**",
         "crates/carrack-backup-contract/**",
         "crates/carrack-backup-index/**",
@@ -71,6 +72,7 @@ export default defineSpecConfig({
         "crates/carrack-backup-pack/**",
         "crates/carrack-backup-vfs/**",
         "crates/carrack-cloud-drive/**",
+        "crates/carrack-offsite/**",
         "crates/carrack-cloud-drive-aliyun/**",
         "crates/carrack-cloud-drive-credentials/**",
         "contracts/backup/**",

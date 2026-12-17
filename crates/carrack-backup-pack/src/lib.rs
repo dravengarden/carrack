@@ -68,6 +68,9 @@ pub use seal::{
     R2_STREAMING_CIPHERTEXT_PART_BYTES_MAX, R2_STREAMING_CIPHERTEXT_PART_BYTES_MIN,
     StreamingPackSealVerifier, VerifiedPackSeal, VerifiedSealFrame,
 };
+/// SHA-256 that uses workerd's native implementation when the
+/// `workerd-hashing` feature is enabled.
+pub use seal_sha256::SealSha256 as WorkerSha256;
 pub use staging::{
     canonical_physical_root_slug, is_v2_staged_object_key, v2_archive_sink_dataset_root,
     v2_collector_ingest_prefix, v2_compacted_pack_key, v2_dataset_ciphertext_attempt_key,

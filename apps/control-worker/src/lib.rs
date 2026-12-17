@@ -3620,6 +3620,10 @@ pub async fn handle_scheduled(event: ScheduledEvent, env: Env, _context: Schedul
         worker::console_error!("could not record D1 maintenance alert state: {error}");
     }
     reconcile_recovery_and_alerts(&database, now_ms).await;
+    match alert_sweep::sweep_offsite(&env, &database, now_ms).await {
+        Ok(conditions) => worker::console_log!("offsite alert sweep conditions={conditions}"),
+        Err(error) => worker::console_error!("offsite alert sweep failed: {error}"),
+    }
     match alert_delivery::dispatch(&env, &database, now_ms).await {
         Ok(summary) => worker::console_log!(
             "alert delivery delivered={} failed={} sink_disabled={} suppressed={}",

@@ -105,6 +105,7 @@ jq -e --arg staging "$staging_bucket" --arg cipher "$ciphertext_bucket" '
   .vars.CARRACK_V2_TEMP_RETIREMENT_EPOCH == "2" and
   .vars.CARRACK_V2_GC_EXTERNAL_ENABLED == "false" and
   (.services | sort_by(.binding)) == [
+    {binding:"OFFSITE",service:"carrack-offsite-worker"},
     {binding:"V2_BYTE_MOVER",service:"carrack-byte-mover-worker"},
     {binding:"V2_CRYPTO",service:"carrack-crypto-worker"}
   ] and

@@ -292,6 +292,7 @@ dependencies = [
  "carrack-cloud-drive-credentials",
  "carrack-core",
  "carrack-lightsail-allowance-observer",
+ "carrack-offsite",
  "carrack-range-transfer",
  "carrack-transfer",
  "carrack-transfer-contract",
@@ -664,6 +665,39 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "carrack-offsite"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
+name = "carrack-offsite-worker"
+version = "0.1.0"
+dependencies = [
+ "carrack-backup-pack",
+ "carrack-cf-data-plane",
+ "carrack-gdrive-resumable",
+ "carrack-offsite",
+ "futures-util",
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
+ "hex",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "url",
+ "wasm-bindgen",
+ "worker",
+ "zeroize",
 ]
 
 [[package]]

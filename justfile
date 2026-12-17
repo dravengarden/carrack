@@ -6,7 +6,7 @@ toolchain-check:
     required="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "carrack") | .rust_version')"; actual="$(rustc --version --verbose | awk '/^release:/ { print $2 }')"; test "$required" = "$actual" || { echo "rust-version $required does not match pinned rustc $actual" >&2; exit 1; }
 
 identity-check:
-    metadata="$(cargo metadata --no-deps --format-version 1)"; actual="$(jq -r '[.packages[].name] | sort | join(" ")' <<<"$metadata")"; test "$actual" = "carrack carrack-agent carrack-aliyun-drive-protocol carrack-backup-contract carrack-backup-index carrack-backup-layout carrack-backup-pack carrack-backup-vfs carrack-byte-mover-worker carrack-catalog-replica carrack-cf-data-plane carrack-cloud-drive carrack-cloud-drive-aliyun carrack-cloud-drive-credentials carrack-control-worker carrack-core carrack-crypto-worker carrack-exact-stream carrack-gdrive-resumable carrack-lightsail-allowance-observer carrack-range-transfer carrack-recorder carrack-s3-create-only carrack-transfer carrack-transfer-contract hyperliquid-provider pumpfun-provider telemetry-spool"
+    metadata="$(cargo metadata --no-deps --format-version 1)"; actual="$(jq -r '[.packages[].name] | sort | join(" ")' <<<"$metadata")"; test "$actual" = "carrack carrack-agent carrack-aliyun-drive-protocol carrack-backup-contract carrack-backup-index carrack-backup-layout carrack-backup-pack carrack-backup-vfs carrack-byte-mover-worker carrack-catalog-replica carrack-cf-data-plane carrack-cloud-drive carrack-cloud-drive-aliyun carrack-cloud-drive-credentials carrack-control-worker carrack-core carrack-crypto-worker carrack-exact-stream carrack-gdrive-resumable carrack-lightsail-allowance-observer carrack-offsite carrack-offsite-worker carrack-range-transfer carrack-recorder carrack-s3-create-only carrack-transfer carrack-transfer-contract hyperliquid-provider pumpfun-provider telemetry-spool"
 
 backup-contract-check:
     cargo check -p carrack-backup-layout --target wasm32-unknown-unknown --locked
@@ -33,6 +33,8 @@ control-check: web-install
     cargo check -p carrack-control-worker --target wasm32-unknown-unknown --locked
     cargo check -p carrack-crypto-worker --target wasm32-unknown-unknown --locked
     cargo check -p carrack-byte-mover-worker --target wasm32-unknown-unknown --locked
+    cargo check -p carrack-offsite-worker --target wasm32-unknown-unknown --locked
+    ops/check-offsite-worker
     ops/check-control-lifecycle-sqlite
     python3 ops/check-control-hot-queries.py
     ops/check-backup-authority-sqlite
@@ -101,8 +103,9 @@ machines-check:
     bash machines/check
 
 ops-check:
-    shellcheck ops/check-v2-phase1-fence-worker ops/check-v2-phase1-generation-worker ops/check-v2-dual-run-integrated-worker ops/check-v2-dual-run-repair-worker ops/check-crypto-v4-memory
+    shellcheck ops/check-v2-phase1-fence-worker ops/check-v2-phase1-generation-worker ops/check-v2-dual-run-integrated-worker ops/check-v2-dual-run-repair-worker ops/check-crypto-v4-memory ops/check-offsite-worker
     node --check ops/check-crypto-v4-memory.cjs
+    node --check ops/check-offsite-worker-e2e.cjs
     shellcheck ops/check-leaf-crates ops/test-public-hygiene ops/check-public-hygiene ops/check-control-deploy-config ops/check-control-production-source-config ops/check-control-web-build ops/check-catalog-raw-transfer-policy-drain ops/check-cf-data-plane-production-config
     shellcheck ops/check-executor-billing-rules
     shellcheck ops/lib.sh ops/container-doctor ops/check-docs-index ops/prepare-catalog-container ops/check-catalog-container ops/prepare-catalog-transfer-container ops/check-catalog-transfer-container ops/prepare-lightsail-rust-worker ops/prepare-control-container-config ops/check-control-container-config ops/tofu-plan ops/tofu-apply ops/tofu-destroy ops/check-control-lifecycle-sqlite ops/check-backup-authority-sqlite ops/check-v2-phase1-sqlite ops/check-v2-phase2a-sqlite ops/check-v2-phase2a-linearized-delete-sqlite ops/check-d1-lifecycle-contract ops/check-control-rust-runtime ops/check-cf-backup-data-plane-workers ops/check-control-parity-access-plan ops/check-control-parity-bootstrap ops/check-control-parity-access ops/check-hawk-materialization-queue-module ops/check-circuit-breaker ops/check-lightsail-billing ops/check-lightsail-fleet ops/check-lightsail-fleet-billing ops/control-hawk-materialization-queue ops/aws-lightsail-inventory ops/inventory-s3-prefix ops/inventory-r2-prefix ops/mirror-s3-manifest-to-r2 ops/test-minio ops/test-rust-transfer-worker-minio ops/test-s3-compatible ops/test-r2 ops/benchmark-r2-path ops/benchmark-r2-range-get ops/benchmark-r2-multi-object ops/benchmark-r2-locations ops/cleanup-r2-test ops/with-r2-credentials ops/materialize-s3-ledger ops/verify-local-materialization ops/check-rust-fleet-fixtures

@@ -38,13 +38,14 @@ enum DeploymentUnit {
     V2BackupRunner,
     CryptoWorker,
     ByteMoverWorker,
+    OffsiteWorker,
 }
 
 impl DeploymentUnit {
     const fn is_finite_service(self) -> bool {
         matches!(
             self,
-            Self::V2BackupRunner | Self::CryptoWorker | Self::ByteMoverWorker
+            Self::V2BackupRunner | Self::CryptoWorker | Self::ByteMoverWorker | Self::OffsiteWorker
         )
     }
 }
@@ -426,7 +427,12 @@ mod tests {
 
     #[test]
     fn v2_runner_and_finite_workers_are_independent_pinned_units() {
-        for unit in ["v2_backup_runner", "crypto_worker", "byte_mover_worker"] {
+        for unit in [
+            "v2_backup_runner",
+            "crypto_worker",
+            "byte_mover_worker",
+            "offsite_worker",
+        ] {
             let mut payload = processor_deployment();
             payload["unit"] = json!(unit);
             payload["restart_units"] = json!([unit]);

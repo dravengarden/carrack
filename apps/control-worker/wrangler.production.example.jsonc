@@ -87,7 +87,8 @@
     ],
     "services": [
         {"binding": "V2_CRYPTO", "service": "carrack-crypto-worker"},
-        {"binding": "V2_BYTE_MOVER", "service": "carrack-byte-mover-worker"}
+        {"binding": "V2_BYTE_MOVER", "service": "carrack-byte-mover-worker"},
+        {"binding": "OFFSITE", "service": "carrack-offsite-worker"}
     ],
     "triggers": { "crons": ["*/5 * * * *", "* * * * *"] },
     "assets": {

@@ -1,0 +1,856 @@
+#!/usr/bin/env node
+// Local end-to-end test of the Offsite Worker in workerd.
+//
+// Google is a local fake server, D1 and R2 are Miniflare. No real credential or
+// service is used. The test also measures the isolate memory of a full bundle.
+"use strict";
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const { join, dirname } = require("node:path");
+const { createHash, randomBytes } = require("node:crypto");
+const { createRequire } = require("node:module");
+const { execFileSync } = require("node:child_process");
+const zlib = require("node:zlib");
+const { once } = require("node:events");
+const { setTimeout: sleep } = require("node:timers/promises");
+
+const [scratch, carrack] = process.argv.slice(2);
+assert.ok(scratch && carrack, "Usage: check-offsite-worker-e2e.cjs SCRATCH CARRACK_BINARY");
+const root = join(__dirname, "..");
+const wrangler = createRequire(
+  fs.realpathSync(join(root, "apps/control-worker/node_modules/wrangler/package.json")),
+);
+const entry = join(root, "apps/offsite-worker/build/index.js");
+const { Miniflare } = loadMiniflare();
+
+const MIB = 1024 * 1024;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const PEAK_LIMIT = 100 * MIB;
+const STREAM = "hyperliquid-realtime-test";
+const FOLDER = "offsite-test-folder-0001";
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** Loads Miniflare with a small V8 heap, so garbage cannot hide in a large one. */
+function loadMiniflare() {
+  const filename = wrangler.resolve("miniflare");
+  const Module = require("node:module");
+  const loaded = new Module(filename, module);
+  loaded.filename = filename;
+  loaded.paths = Module._nodeModulePaths(dirname(filename));
+  const source = fs.readFileSync(filename, "utf8");
+  const anchor = "    const configBuffer = serializeConfig(config2);";
+  assert.ok(source.includes(anchor), "Miniflare changed: set the V8 flags another way");
+  loaded._compile(
+    source.replace(
+      anchor,
+      `    config2.v8Flags = [\`--max-old-space-size=\${process.env.OFFSITE_TEST_HEAP_MIB}\`, "--max-semi-space-size=4"];\n${anchor}`,
+    ),
+    filename,
+  );
+  return loaded.exports;
+}
+
+/** Test key in the operator's text form. */
+function keyText(number, bytes) {
+  const numberBytes = Buffer.alloc(4);
+  numberBytes.writeUInt32BE(number);
+  const checksum = createHash("sha256")
+    .update("carrack-offsite-key/v1")
+    .update(numberBytes)
+    .update(bytes)
+    .digest()
+    .subarray(0, 4);
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  const bits = [...Buffer.concat([bytes, checksum])]
+    .map((byte) => byte.toString(2).padStart(8, "0"))
+    .join("")
+    .padEnd(290, "0");
+  const body = bits.match(/.{5}/g).map((five) => alphabet[Number.parseInt(five, 2)]);
+  return `carrack-key-${number}-${body.join("")}`;
+}
+
+/** A fake Google Drive that keeps files in memory and can misbehave. */
+class FakeGoogle {
+  files = new Map();
+  sessions = new Map();
+  requests = [];
+  /** Called for every request. May answer it by returning true. */
+  fault = undefined;
+  /** Wait per request and per downloaded MiB, so memory can be sampled. */
+  delay = 0;
+  next = 1;
+
+  async start() {
+    this.server = http.createServer((request, response) => {
+      this.handle(request, response).catch((error) => {
+        console.error(error);
+        response.destroy();
+      });
+    });
+    await new Promise((resolve) => this.server.listen(0, "127.0.0.1", resolve));
+    this.origin = `http://127.0.0.1:${this.server.address().port}`;
+  }
+
+  stop() {
+    this.server.closeAllConnections();
+    this.server.close();
+  }
+
+  metadata(file) {
+    return {
+      id: file.id,
+      name: file.name,
+      parents: file.parents,
+      mimeType: file.mimeType,
+      trashed: file.trashed,
+      size: String(file.bytes.length),
+      version: "1",
+      sha256Checksum: file.checksum,
+      headRevisionId: `revision-${file.id}`,
+    };
+  }
+
+  async handle(request, response) {
+    const url = new URL(request.url, this.origin);
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const call = { method: request.method, path: url.pathname, query: url.searchParams };
+    call.kind = this.kind(call);
+    this.requests.push(call.kind);
+    const json = (status, value, headers = {}) => {
+      response.writeHead(status, { "content-type": "application/json", ...headers });
+      response.end(JSON.stringify(value));
+    };
+    await sleep(this.delay);
+    if (await this.fault?.(call, { json, response, body, request })) return;
+    if (call.kind !== "token") {
+      assert.equal(request.headers.authorization, "Bearer test-access-token");
+    }
+    switch (call.kind) {
+      case "token": {
+        const form = new URLSearchParams(body.toString());
+        assert.equal(form.get("refresh_token"), "test-refresh-token");
+        return json(200, { access_token: "test-access-token", expires_in: 3600 });
+      }
+      case "quota":
+        return json(200, { storageQuota: { usage: "1000", limit: "2000000" } });
+      case "id":
+        return json(200, { ids: [`test-file-${String(this.next++).padStart(6, "0")}`] });
+      case "session": {
+        const file = JSON.parse(body.toString());
+        const id = `session-${this.sessions.size + 1}`;
+        this.sessions.set(id, {
+          file,
+          total: Number(request.headers["x-upload-content-length"]),
+          parts: [],
+          received: 0,
+        });
+        const location = `${this.origin}/upload/drive/v3/files?uploadType=resumable&upload_id=${id}`;
+        return json(200, {}, { location });
+      }
+      case "chunk": {
+        const session = this.sessions.get(url.searchParams.get("upload_id"));
+        const range = request.headers["content-range"].match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+        assert.equal(Number(range[1]), session.received);
+        assert.equal(Number(range[2]) - Number(range[1]) + 1, body.length);
+        assert.equal(Number(range[3]), session.total);
+        session.parts.push(body);
+        session.received += body.length;
+        if (session.received < session.total) {
+          response.writeHead(308, { range: `bytes=0-${session.received - 1}` });
+          return response.end();
+        }
+        assert.equal(body.length <= 9 * MIB, true);
+        const bytes = Buffer.concat(session.parts);
+        const file = { ...session.file, bytes, checksum: sha256(bytes), trashed: false };
+        assert.equal(this.files.has(file.id), false);
+        this.files.set(file.id, file);
+        return json(200, this.metadata(file));
+      }
+      case "metadata":
+      case "download": {
+        const file = this.files.get(url.pathname.split("/").at(-1));
+        if (!file) return json(404, {});
+        if (call.kind === "metadata") return json(200, this.metadata(file));
+        response.writeHead(200, { "content-length": file.bytes.length });
+        for (let offset = 0; offset < file.bytes.length; offset += MIB) {
+          await sleep(this.delay / 5);
+          if (!response.write(file.bytes.subarray(offset, offset + MIB))) {
+            await once(response, "drain");
+          }
+        }
+        return response.end();
+      }
+      default:
+        throw new Error(`unexpected request: ${request.method} ${request.url}`);
+    }
+  }
+
+  kind({ method, path, query }) {
+    if (method === "POST" && path === "/token") return "token";
+    if (method === "POST" && path === "/upload/drive/v3/files") return "session";
+    if (method === "PUT" && path === "/upload/drive/v3/files") return "chunk";
+    if (method === "GET" && path === "/drive/v3/about") return "quota";
+    if (method === "GET" && path === "/drive/v3/files/generateIds") return "id";
+    if (method === "GET" && /^\/drive\/v3\/files\/[^/]+$/.test(path)) {
+      return query.get("alt") === "media" ? "download" : "metadata";
+    }
+    return "unexpected";
+  }
+}
+
+/** One test environment: a Worker, its database, Control, the buckets, Google. */
+class Lab {
+  constructor(name) {
+    this.name = name;
+    this.directory = join(scratch, name);
+    this.google = new FakeGoogle();
+    this.keys = { 1: randomBytes(32) };
+    this.variables = { OFFSITE_ENABLED: "true" };
+    this.segments = new Map();
+    this.heapMiB = 48;
+  }
+
+  fingerprint(number) {
+    return execFileSync(carrack, ["offsite", "key", "check"], {
+      input: `${keyText(number, this.keys[number])}\n`,
+      encoding: "utf8",
+    }).match(/[0-9a-f]{16}/)[0];
+  }
+
+  options() {
+    const numbers = Object.keys(this.keys).map(Number);
+    const secrets = numbers.map((number) => [
+      `OFFSITE_KEY_${number}`,
+      keyText(number, this.keys[number]),
+    ]);
+    return {
+      compatibilityDate: "2026-07-23",
+      compatibilityFlags: ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
+      inspectorPort: 0,
+      modules: true,
+      modulesRoot: dirname(entry),
+      scriptPath: entry,
+      modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"] }],
+      d1Databases: ["OFFSITE_DB", "CONTROL_DB"],
+      r2Buckets: ["RAW_SEGMENTS", "BACKFILL_SEGMENTS"],
+      d1Persist: join(this.directory, "d1"),
+      r2Persist: join(this.directory, "r2"),
+      bindings: {
+        OFFSITE_BUNDLE_MIB: "32",
+        OFFSITE_GOOGLE_FOLDER_ID: FOLDER,
+        OFFSITE_GOOGLE_TEST_ORIGIN: this.google.origin,
+        OFFSITE_ACTIVE_KEY: String(Math.max(...numbers)),
+        OFFSITE_KEY_FINGERPRINTS: JSON.stringify(
+          Object.fromEntries(numbers.map((number) => [number, this.fingerprint(number)])),
+        ),
+        GOOGLE_CLIENT_ID: "test-client",
+        GOOGLE_CLIENT_SECRET: "test-client-secret",
+        GOOGLE_REFRESH_TOKEN: "test-refresh-token",
+        ...Object.fromEntries(secrets),
+        ...this.variables,
+      },
+    };
+  }
+
+  async start() {
+    await this.google.start();
+    await this.connect();
+    await execute(this.db, fs.readFileSync(join(root, "apps/offsite-worker/migrations/0001_offsite.sql"), "utf8"));
+    const migration = fs.readFileSync(
+      join(root, "apps/control-worker/migrations/0098_segment_stream_materialization.sql"),
+      "utf8",
+    );
+    const table = migration.match(/CREATE TABLE segment_stream_receipts \([\s\S]*?\n\);/)[0];
+    await execute(this.control, table.replace(/ REFERENCES \w+\(\w+\)/g, ""));
+    return this;
+  }
+
+  async connect() {
+    process.env.OFFSITE_TEST_HEAP_MIB = String(this.heapMiB);
+    this.miniflare = new Miniflare(this.options());
+    this.db = await this.miniflare.getD1Database("OFFSITE_DB");
+    this.control = await this.miniflare.getD1Database("CONTROL_DB");
+    this.raw = await this.miniflare.getR2Bucket("RAW_SEGMENTS");
+    this.backfill = await this.miniflare.getR2Bucket("BACKFILL_SEGMENTS");
+    this.worker = await this.miniflare.getWorker();
+  }
+
+  async restart() {
+    await this.miniflare.dispose();
+    await this.connect();
+  }
+
+  async stop() {
+    await this.miniflare.dispose();
+    this.google.stop();
+  }
+
+  /** Records one segment like Control does. */
+  async record(name, size, { inRaw = true, age = 0, key = name } = {}) {
+    // Random data does not compress, so the stored size is about `size`.
+    const plain = randomBytes(size);
+    const stored = zlib.zstdCompressSync(plain);
+    const segment = { name: `${name}.jsonl`, key: `live/${name}.jsonl.zst`, plain, stored };
+    this.segments.set(segment.name, segment);
+    if (inRaw) await this.raw.put(segment.key, stored);
+    await this.control
+      .prepare("INSERT INTO segment_stream_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(STREAM, `receipts/${key}.json`, sha256(key), segment.name, segment.key,
+        sha256(plain), plain.length, sha256(stored), stored.length, `batch-${name}`, Date.now() - age)
+      .run();
+    return segment;
+  }
+
+  async tick() {
+    await this.worker.scheduled({ cron: "* * * * *" });
+    return this.one("SELECT last_error, lease_owner FROM worker_state");
+  }
+
+  async status() {
+    const response = await this.miniflare.dispatchFetch("http://offsite/status");
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+
+  async alerts() {
+    return (await this.status()).alerts.map(({ kind }) => kind);
+  }
+
+  run(sql) {
+    return this.db.prepare(sql).run();
+  }
+
+  one(sql) {
+    return this.db.prepare(sql).first();
+  }
+
+  bundle(sequence) {
+    return this.one(`SELECT * FROM bundles WHERE sequence = ${sequence}`);
+  }
+
+  /** Makes everything due now, as if time had passed. */
+  async later() {
+    await this.run("UPDATE segments SET next_try_at_ms = 0, available_at_ms = 1");
+    await this.run("UPDATE bundles SET next_try_at_ms = 0");
+  }
+
+  /** Forces a new import scan on the next run. */
+  rescan() {
+    return this.run("UPDATE streams SET scan_started_at_ms = 1, scan_completed_at_ms = 2");
+  }
+
+  /** Restores every Google file with the operator's command. */
+  restore(numbers = Object.keys(this.keys).map(Number)) {
+    const files = fs.mkdtempSync(join(this.directory, "files-"));
+    const output = join(files, "restored");
+    const source = join(files, "google");
+    fs.mkdirSync(source);
+    for (const file of this.google.files.values()) {
+      fs.writeFileSync(join(source, file.name), file.bytes);
+    }
+    execFileSync(carrack, ["offsite", "restore", source, output], {
+      input: numbers.map((number) => `${keyText(number, this.keys[number])}\n`).join(""),
+      encoding: "utf8",
+    });
+    const restored = new Map();
+    const directory = join(output, STREAM);
+    for (const name of fs.existsSync(directory) ? fs.readdirSync(directory) : []) {
+      restored.set(name, fs.readFileSync(join(directory, name)));
+    }
+    return { report: JSON.parse(fs.readFileSync(join(output, "REPORT.json"))), restored };
+  }
+
+  assertRestores(names) {
+    const { restored } = this.restore();
+    assert.deepEqual([...restored.keys()].sort(), [...names].sort());
+    for (const name of names) {
+      assert.ok(restored.get(name).equals(this.segments.get(name).plain), name);
+    }
+  }
+}
+
+async function execute(database, sql) {
+  const statements = sql.replace(/--.*$/gm, "").split(";").map((text) => text.trim());
+  for (const statement of statements.filter(Boolean)) await database.prepare(statement).run();
+}
+
+async function control(lab) {
+  const rows = await lab.control.prepare("SELECT * FROM segment_stream_receipts ORDER BY 1, 2").all();
+  const objects = [];
+  for (const bucket of [lab.raw, lab.backfill]) {
+    objects.push((await bucket.list()).objects.map(({ key, etag }) => [key, etag]));
+  }
+  return sha256(JSON.stringify([rows.results, objects]));
+}
+
+/** Samples V8 heap, external buffers and Wasm memory through the inspector. */
+async function sampleMemory(miniflare) {
+  const inspector = await miniflare.getInspectorURL();
+  inspector.protocol = "http:";
+  inspector.pathname = "/json/list";
+  const targets = await (await fetch(inspector)).json();
+  const target = targets.find((item) => item.id === "core:user:");
+  assert.ok(target, "inspector target not found");
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve, { once: true });
+    socket.addEventListener("error", reject, { once: true });
+  });
+  let id = 0;
+  const pending = new Map();
+  socket.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    pending.get(message.id)?.(message.result);
+    pending.delete(message.id);
+  });
+  const call = (method) =>
+    new Promise((resolve) => {
+      pending.set(++id, resolve);
+      socket.send(JSON.stringify({ id, method }));
+    });
+  await call("Runtime.enable");
+  let peak = 0;
+  let detail;
+  let samples = 0;
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    const usage = await call("Runtime.getHeapUsage");
+    busy = false;
+    samples += 1;
+    const total = usage.totalSize + (usage.backingStorageSize ?? 0) + (usage.embedderHeapUsedSize ?? 0);
+    if (total > peak) [peak, detail] = [total, usage];
+  }, 5);
+  return () => {
+    clearInterval(timer);
+    socket.close();
+    assert.ok(samples >= 20, `only ${samples} memory samples`);
+    return { peak, detail, samples };
+  };
+}
+
+function cpuMilliseconds() {
+  const children = fs.readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/ +/);
+  const pid = children.find((candidate) => {
+    try {
+      return fs.readlinkSync(`/proc/${candidate}/exe`).endsWith("/workerd");
+    } catch {
+      return false;
+    }
+  });
+  const fields = fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ");
+  return (Number(fields[11]) + Number(fields[12])) * 10;
+}
+
+const tests = {
+  async "a full bundle fits the Worker limits and restores"(lab) {
+    // Ten segments of 3.2 MiB: the largest bundle that 32 MiB allows.
+    for (let index = 0; index < 10; index += 1) await lab.record(`s${index}`, 3.19 * MIB);
+    await lab.record("extra", 3.19 * MIB, { age: HOUR });
+    const before = await control(lab);
+    lab.google.delay = 50;
+    const stop = await sampleMemory(lab.miniflare);
+    const cpu = cpuMilliseconds();
+    const started = performance.now();
+    const state = await lab.tick();
+    const wall = performance.now() - started;
+    const { peak, detail, samples } = stop();
+    lab.google.delay = 0;
+    assert.equal(state.last_error, null);
+    assert.equal(state.lease_owner, null);
+    const bundle = await lab.bundle(1);
+    assert.equal(bundle.state, "verified");
+    assert.ok(bundle.plaintext_bytes > 31 * MIB, `${bundle.plaintext_bytes}`);
+    assert.ok(bundle.plaintext_bytes <= 32 * MIB);
+    const result = {
+      plaintextMiB: bundle.plaintext_bytes / MIB,
+      peakIsolateMiB: peak / MIB,
+      cpuMs: cpuMilliseconds() - cpu,
+      wallMs: Math.round(wall),
+      samples,
+      detail,
+    };
+    console.log(`  full bundle: ${JSON.stringify(result)}`);
+    assert.ok(peak <= PEAK_LIMIT, "peak isolate memory is above 100 MiB");
+    assert.equal(await control(lab), before, "the Worker changed data it does not own");
+    // The oldest segment waits for more data, then for its age.
+    await lab.tick();
+    assert.equal(await lab.bundle(2), null);
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(2)).state, "verified");
+    lab.assertRestores(lab.segments.keys());
+    assert.deepEqual(await lab.alerts(), []);
+  },
+
+  async "one segment as large as a bundle fits the memory limit"(lab) {
+    // Miniflare's own R2 needs more heap than the Worker for such an object.
+    lab.heapMiB = 256;
+    await lab.restart();
+    await lab.record("large", 31.9 * MIB);
+    await lab.record("too-large", 32 * MIB, { age: HOUR });
+    lab.google.delay = 50;
+    const stop = await sampleMemory(lab.miniflare);
+    assert.equal((await lab.tick()).last_error, null);
+    // The first run waits for a full bundle or for 24 hours.
+    await lab.later();
+    assert.equal((await lab.tick()).last_error, null);
+    const { peak } = stop();
+    console.log(`  large segment: ${(peak / MIB).toFixed(1)} MiB`);
+    assert.ok(peak <= PEAK_LIMIT, "peak isolate memory is above 100 MiB");
+    assert.equal((await lab.bundle(1)).state, "verified");
+    const left = await lab.one("SELECT source FROM segments WHERE segment_name = 'too-large.jsonl'");
+    assert.equal(left.source, "too_large");
+    assert.deepEqual(await lab.alerts(), ["offsite_backup_overdue"]);
+    lab.assertRestores(["large.jsonl"]);
+  },
+
+  async "a wrong key or a switched-off Worker does nothing"(lab) {
+    await lab.record("a", 1000);
+    lab.variables = { OFFSITE_ENABLED: "false" };
+    await lab.restart();
+    await lab.tick();
+    assert.deepEqual(lab.google.requests, []);
+    assert.equal(await lab.one("SELECT 1 FROM segments"), null);
+    assert.deepEqual(await lab.alerts(), []);
+    for (const variables of [
+      { OFFSITE_KEY_FINGERPRINTS: JSON.stringify({ 1: "0".repeat(16) }) },
+      { OFFSITE_KEY_1: keyText(2, lab.keys[1]) },
+      { OFFSITE_KEY_1: "" },
+      { OFFSITE_ACTIVE_KEY: "2" },
+    ]) {
+      lab.variables = { OFFSITE_ENABLED: "true", ...variables };
+      await lab.restart();
+      const { last_error } = await lab.tick();
+      assert.match(last_error, /^key_(fingerprint_mismatch|missing|invalid):[12]$/);
+      assert.deepEqual(lab.google.requests, []);
+    }
+    await lab.run("UPDATE worker_state SET enabled_at_ms = 1");
+    assert.ok((await lab.alerts()).includes("offsite_worker_stalled"));
+    const text = JSON.stringify(await lab.status());
+    assert.ok(!text.includes("carrack-key-"));
+  },
+
+  async "failed uploads are retried as new files"(lab) {
+    await lab.record("a", 10 * MIB);
+    await lab.tick();
+    const faults = [
+      // Google refuses a chunk.
+      ["chunk", (_, { json }) => json(503, {})],
+      // The final chunk is stored but the answer is lost.
+      ["chunk", async (call, { response, body }) => {
+        const session = lab.google.sessions.get(call.query.get("upload_id"));
+        if (session.received + body.length < session.total) return false;
+        const bytes = Buffer.concat([...session.parts, body]);
+        lab.google.files.set(session.file.id, {
+          ...session.file, bytes, checksum: sha256(bytes), trashed: false,
+        });
+        return response.destroy();
+      }],
+      ["id", (_, { json }) => json(500, {})],
+      ["session", (_, { json }) => json(403, {})],
+      ["token", (_, { json }) => json(500, {})],
+      // The download ends early.
+      ["download", (_, { response }) => {
+        const file = [...lab.google.files.values()].at(-1);
+        response.writeHead(200, { "content-length": file.bytes.length });
+        response.write(file.bytes.subarray(0, 5 * MIB));
+        setTimeout(() => response.destroy(), 50);
+      }],
+      // Google returns other bytes than it received.
+      ["download", (_, { response }) => {
+        const bytes = Buffer.from([...lab.google.files.values()].at(-1).bytes);
+        bytes[9 * MIB] ^= 1;
+        response.end(bytes);
+      }],
+      // The file was trashed during the upload.
+      ["metadata", () => {
+        [...lab.google.files.values()].at(-1).trashed = true;
+        return false;
+      }],
+    ];
+    for (const [index, [kind, action]] of faults.entries()) {
+      let used = false;
+      lab.google.fault = async (call, tools) => {
+        if (call.kind !== kind || (used && kind !== "chunk")) return false;
+        used = true;
+        return (await action(call, tools)) !== false;
+      };
+      await lab.later();
+      const { last_error } = await lab.tick();
+      assert.ok(used && last_error, `${kind} ${index}`);
+      const bundle = await lab.bundle(1);
+      assert.equal(bundle.state, "pending", `${kind} ${index}`);
+      assert.equal(bundle.attempt, index + 1);
+      assert.equal(bundle.failures, index + 1);
+      assert.ok(bundle.next_try_at_ms > Date.now() + 50_000);
+      // The retry waits.
+      lab.google.requests = [];
+      await lab.tick();
+      assert.ok(!lab.google.requests.includes("session"));
+    }
+    assert.ok((await lab.alerts()).includes("offsite_verification_failed"));
+    lab.google.fault = undefined;
+    await lab.later();
+    assert.equal((await lab.tick()).last_error, null);
+    const bundle = await lab.bundle(1);
+    assert.deepEqual([bundle.state, bundle.failures, bundle.attempt], ["verified", 0, faults.length + 1]);
+    assert.ok(lab.google.files.get(bundle.file_id).name.endsWith(`-a${faults.length + 1}.tar.carrenc1`));
+    // Leftover files do not disturb a restore.
+    lab.assertRestores(["a.jsonl"]);
+    assert.deepEqual(await lab.alerts(), []);
+  },
+
+  async "a refused Google authorization raises an alert until it works"(lab) {
+    await lab.record("a", 1000);
+    await lab.tick();
+    await lab.later();
+    lab.google.fault = (call, { json }) => {
+      if (call.kind !== "token") return false;
+      json(400, { error: "invalid_grant" });
+      return true;
+    };
+    await lab.tick();
+    assert.deepEqual(await lab.alerts(), ["offsite_google_unavailable"]);
+    lab.google.fault = undefined;
+    await lab.later();
+    await lab.tick();
+    assert.deepEqual(await lab.alerts(), []);
+    assert.equal((await lab.bundle(1)).state, "verified");
+  },
+
+  async "a run without the lease cannot record anything"(lab) {
+    await lab.record("a", 1000);
+    await lab.tick();
+    await lab.later();
+    // Another run holds the lease.
+    await lab.run(`UPDATE worker_state SET lease_owner = 'other', lease_expires_at_ms = ${Date.now() + HOUR}`);
+    await lab.tick();
+    assert.equal(await lab.bundle(1), null);
+    await lab.run("UPDATE worker_state SET lease_expires_at_ms = 1");
+    // The lease is lost during the read-back.
+    lab.google.fault = async (call) => {
+      if (call.kind === "download") await lab.run("UPDATE worker_state SET lease_owner = 'other'");
+      return false;
+    };
+    await lab.tick();
+    const bundle = await lab.bundle(1);
+    assert.deepEqual([bundle.state, bundle.last_error], ["pending", "run_did_not_finish"]);
+    assert.equal((await lab.one("SELECT lease_owner FROM worker_state")).lease_owner, "other");
+  },
+
+  async "a killed run counts as a failure and does not block others"(lab) {
+    await lab.record("a", 1000);
+    await lab.tick();
+    await lab.later();
+    const hanging = new Promise((resolve) => {
+      lab.google.fault = (call) => {
+        if (call.kind !== "download") return false;
+        resolve();
+        return true;
+      };
+    });
+    lab.worker.scheduled({ cron: "* * * * *" }).catch(() => {});
+    await hanging;
+    await lab.restart();
+    lab.google.fault = undefined;
+    const killed = await lab.bundle(1);
+    assert.deepEqual([killed.state, killed.failures, killed.last_error],
+      ["pending", 1, "run_did_not_finish"]);
+    await lab.run("UPDATE worker_state SET lease_expires_at_ms = 1");
+    await lab.record("b", 1000);
+    await lab.rescan();
+    await lab.tick();
+    await lab.run("UPDATE segments SET available_at_ms = 1");
+    await lab.tick();
+    assert.equal((await lab.bundle(2)).state, "verified");
+    assert.equal((await lab.bundle(1)).state, "pending");
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(1)).state, "verified");
+  },
+
+  async "lost and damaged Google files are found and rebuilt"(lab) {
+    await lab.record("a", 1000);
+    await lab.record("b", 1000);
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    const damage = [
+      (file) => { file.trashed = true; },
+      (file) => { file.parents = ["somewhere-else-0001"]; },
+      (file) => { file.bytes[200] ^= 1; },
+      (file) => lab.google.files.delete(file.id),
+    ];
+    for (const [index, action] of damage.entries()) {
+      const before = await lab.bundle(1);
+      assert.equal(before.state, "verified");
+      action(lab.google.files.get(before.file_id));
+      // Not due yet.
+      await lab.tick();
+      assert.equal((await lab.bundle(1)).state, "verified");
+      await lab.run(`UPDATE bundles SET checked_at_ms = ${Date.now() - 91 * DAY}`);
+      await lab.tick();
+      assert.equal((await lab.bundle(1)).state, "pending", `${index}`);
+      assert.deepEqual(await lab.alerts(), ["offsite_verification_failed"]);
+      await lab.tick();
+      const after = await lab.bundle(1);
+      assert.equal(after.state, "verified");
+      assert.notEqual(after.file_id, before.file_id);
+      assert.deepEqual(await lab.alerts(), []);
+    }
+    // A healthy re-read only renews the check time.
+    const before = await lab.bundle(1);
+    await lab.run(`UPDATE bundles SET checked_at_ms = ${Date.now() - 98 * DAY}`);
+    assert.deepEqual(await lab.alerts(), ["offsite_verification_failed"]);
+    await lab.tick();
+    const after = await lab.bundle(1);
+    assert.ok(after.checked_at_ms > Date.now() - HOUR);
+    assert.equal(after.file_id, before.file_id);
+    lab.assertRestores(["a.jsonl", "b.jsonl"]);
+  },
+
+  async "segments gone from raw are taken from the Hawk upload"(lab) {
+    const old = await lab.record("old", 1000, { inRaw: false, age: 60 * DAY });
+    const wrong = await lab.record("wrong", 1000, { age: 60 * DAY });
+    await lab.raw.put(wrong.key, randomBytes(wrong.stored.length));
+    await lab.record("new", 1000);
+    await lab.tick();
+    for (let run = 0; run < 3; run += 1) {
+      await lab.later();
+      await lab.tick();
+    }
+    const sources = () => lab.db
+      .prepare("SELECT segment_name, source FROM segments ORDER BY 1").all()
+      .then(({ results }) => results.map(({ source }) => source));
+    assert.deepEqual(await sources(), ["raw", "absent", "absent"]);
+    // Old data that waits for Hawk is expected and not an alert.
+    assert.deepEqual(await lab.alerts(), []);
+    const upload = async ({ plain }) => {
+      // Hawk compresses again, so the bytes differ from the original object.
+      const stored = zlib.zstdCompressSync(plain, { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+      await lab.backfill.put(`segments/${sha256(plain)}/${sha256(stored)}`, stored);
+    };
+    await upload(old);
+    await lab.backfill.put("notes.txt", "ignored");
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    assert.deepEqual(await sources(), ["raw", "backfill", "absent"]);
+    lab.assertRestores(["new.jsonl", "old.jsonl"]);
+    await upload(wrong);
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    lab.assertRestores(["new.jsonl", "old.jsonl", "wrong.jsonl"]);
+    assert.deepEqual(await lab.alerts(), []);
+  },
+
+  async "a segment that exists nowhere can be confirmed as lost"(lab) {
+    const a = await lab.record("a", 1000);
+    await lab.record("b", 1000);
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    const { file_id } = await lab.bundle(1);
+    lab.google.files.delete(file_id);
+    await lab.raw.delete(a.key);
+    await lab.run("UPDATE bundles SET checked_at_ms = 1");
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    assert.equal((await lab.bundle(1)).last_error, "segment_absent");
+    assert.ok((await lab.alerts()).includes("offsite_verification_failed"));
+    // Other bundles continue.
+    await lab.record("c", 1000);
+    await lab.rescan();
+    await lab.tick();
+    await lab.run("UPDATE segments SET available_at_ms = 1");
+    await lab.tick();
+    assert.equal((await lab.bundle(2)).state, "verified");
+    await lab.run("UPDATE segments SET source = 'lost' WHERE segment_name = 'a.jsonl'");
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(1)).state, "verified");
+    const { report } = lab.restore();
+    assert.deepEqual(report.streams[STREAM].lost_segments, ["a.jsonl"]);
+    assert.deepEqual(report.streams[STREAM].missing_bundles, []);
+    lab.assertRestores(["b.jsonl", "c.jsonl"]);
+  },
+
+  async "segments recorded out of order are imported"(lab) {
+    // More than one page, and a late key that sorts before all others.
+    for (let index = 0; index < 1100; index += 1) {
+      await lab.record(`s${String(index).padStart(5, "0")}`, 10, { age: 2 * HOUR, inRaw: false });
+    }
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    await lab.record("late", 10, { key: "a-sorts-first" });
+    const count = () => lab.one("SELECT COUNT(*) AS count FROM segments").then((row) => row.count);
+    assert.equal(await count(), 1100);
+    await lab.tick();
+    assert.equal(await count(), 1100);
+    await lab.rescan();
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    assert.equal(await count(), 1101);
+    const complete = "SELECT count_mismatch_since_ms AS since FROM streams";
+    assert.equal((await lab.one(complete)).since, null);
+    // A row that Control no longer has is a difference.
+    await lab.control.prepare("DELETE FROM segment_stream_receipts WHERE segment_name = 's00007.jsonl'").run();
+    await lab.rescan();
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    assert.ok((await lab.one(complete)).since > 0);
+    await lab.run("UPDATE streams SET count_mismatch_since_ms = 1");
+    assert.ok((await lab.alerts()).includes("offsite_backup_overdue"));
+  },
+
+  async "a new key is used for new bundles and old ones stay readable"(lab) {
+    await lab.record("a", 1000);
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    lab.keys[2] = randomBytes(32);
+    await lab.restart();
+    await lab.record("b", 1000);
+    await lab.rescan();
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    assert.deepEqual([(await lab.bundle(1)).key_number, (await lab.bundle(2)).key_number], [1, 2]);
+    await lab.run(`UPDATE bundles SET checked_at_ms = ${Date.now() - 91 * DAY}`);
+    await lab.tick();
+    await lab.tick();
+    const due = await lab.one(`SELECT COUNT(*) AS count FROM bundles WHERE checked_at_ms < ${Date.now() - DAY}`);
+    assert.equal(due.count, 0);
+    lab.assertRestores(["a.jsonl", "b.jsonl"]);
+    const { report } = lab.restore([2]);
+    assert.equal(Object.keys(report.unknown_key_files).length, 1);
+    assert.deepEqual(report.streams[STREAM].missing_bundles, [1]);
+  },
+};
+
+async function main() {
+  const only = process.env.OFFSITE_TEST;
+  for (const [name, test] of Object.entries(tests)) {
+    if (only && !name.includes(only)) continue;
+    const lab = new Lab(name.replaceAll(/[^a-z0-9]+/g, "-"));
+    await lab.start();
+    try {
+      await test(lab);
+      console.log(`ok   ${name}`);
+    } catch (error) {
+      console.error(`FAIL ${name}`);
+      console.error(await lab.db.prepare("SELECT * FROM worker_state").first());
+      throw error;
+    } finally {
+      await lab.stop();
+    }
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

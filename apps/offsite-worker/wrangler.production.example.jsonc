@@ -1,0 +1,44 @@
+{
+    "$schema": "../control-worker/node_modules/wrangler/config-schema.json",
+    "name": "carrack-offsite-worker",
+    // Copy this file, fill in the account values and follow
+    // docs/runbooks/offsite-backup.md. Secrets are never written here.
+    "account_id": "replace-with-cloudflare-account-id",
+    "main": "build/index.js",
+    "compatibility_date": "2026-07-23",
+    "compatibility_flags": ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
+    "build": { "command": "worker-build --release" },
+    "workers_dev": false,
+    "preview_urls": false,
+    "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "invocation_logs": false, "head_sampling_rate": 1 },
+    },
+    "triggers": { "crons": ["* * * * *"] },
+    "limits": { "cpu_ms": 120000 },
+    "d1_databases": [
+        {
+            "binding": "OFFSITE_DB",
+            "database_name": "carrack-offsite",
+            "database_id": "replace-with-offsite-d1-id",
+            "migrations_dir": "migrations",
+        },
+        {
+            "binding": "CONTROL_DB",
+            "database_name": "carrack-control",
+            "database_id": "replace-with-d1-database-id",
+        },
+    ],
+    "r2_buckets": [
+        { "binding": "RAW_SEGMENTS", "bucket_name": "carrack-example-realtime-apac" },
+        { "binding": "BACKFILL_SEGMENTS", "bucket_name": "carrack-example-offsite-backfill" },
+    ],
+    "vars": {
+        "OFFSITE_ENABLED": "false",
+        "OFFSITE_GOOGLE_FOLDER_ID": "replace-with-google-folder-id",
+        "OFFSITE_BUNDLE_MIB": "32",
+        "OFFSITE_ACTIVE_KEY": "1",
+        // Key number to fingerprint, as printed by `carrack offsite key check`.
+        "OFFSITE_KEY_FINGERPRINTS": "{\"1\":\"replace-with-fingerprint\"}",
+    },
+}

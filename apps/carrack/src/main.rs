@@ -22,6 +22,7 @@ mod control;
 mod lightsail_adapter;
 mod lightsail_retirement;
 mod machine_records;
+mod offsite;
 mod tune;
 mod v2_billing;
 mod v2_canary;
@@ -71,6 +72,11 @@ enum Command {
         /// Tier-1 tuning operation.
         #[command(subcommand)]
         command: tune::TuneCommand,
+    },
+    /// Offsite backup: key, Google authorization, restore and backfill upload.
+    Offsite {
+        #[command(subcommand)]
+        command: offsite::OffsiteCommand,
     },
     /// Prepare a bounded batch of V2 packs on Hawk.
     V2Pack {
@@ -830,6 +836,7 @@ async fn main() -> Result<()> {
         } => print_raw_status_projection(&projection)?,
         Command::Control { command } => control::run(command).await?,
         Command::Tune { command } => tune::run(command).await?,
+        Command::Offsite { command } => offsite::run(&command).await?,
         Command::V2Pack { options } => v2_generation::prepare(options).await?,
         Command::V2Manifest { options } => v2_generation::manifest(options).await?,
         Command::V2Checkpoint {

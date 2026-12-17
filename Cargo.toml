@@ -5,6 +5,7 @@ members = [
   "apps/control-worker",
   "apps/byte-mover-worker",
   "apps/crypto-worker",
+  "apps/offsite-worker",
   "crates/carrack-backup-contract",
   "crates/carrack-backup-index",
   "crates/carrack-backup-layout",
@@ -19,6 +20,7 @@ members = [
   "crates/carrack-exact-stream",
   "crates/carrack-s3-create-only",
   "crates/carrack-gdrive-resumable",
+  "crates/carrack-offsite",
   "crates/carrack-aliyun-drive-protocol",
   "crates/carrack-range-transfer",
   "crates/carrack-recorder",
@@ -58,6 +60,7 @@ carrack-cloud-drive = { path = "crates/carrack-cloud-drive", version = "0.1.0" }
 carrack-cloud-drive-aliyun = { path = "crates/carrack-cloud-drive-aliyun", version = "0.1.0" }
 carrack-cloud-drive-credentials = { path = "crates/carrack-cloud-drive-credentials", version = "0.1.0" }
 carrack-core = { path = "crates/carrack-core", version = "0.1.0" }
+carrack-offsite = { path = "crates/carrack-offsite", version = "0.1.0" }
 carrack-exact-stream = { path = "crates/carrack-exact-stream", default-features = false, version = "0.1.0" }
 carrack-s3-create-only = { path = "crates/carrack-s3-create-only", version = "0.1.0" }
 carrack-gdrive-resumable = { path = "crates/carrack-gdrive-resumable", version = "0.1.0" }

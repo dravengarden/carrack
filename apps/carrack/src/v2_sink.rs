@@ -611,6 +611,25 @@ async fn create_folder(
         .to_owned())
 }
 
+/// Asks for offline access, creates one folder with it and returns the folder ID
+/// and the refresh token.
+pub(super) async fn offline_folder_grant(
+    client: &Client,
+    redirect: &Url,
+    client_id: &str,
+    client_secret: &str,
+    folder_name: &str,
+) -> Result<(String, Zeroizing<String>)> {
+    let tokens = google_consent(client, redirect, client_id, client_secret, true, None).await?;
+    let refresh = tokens
+        .refresh_token
+        .clone()
+        .map(Zeroizing::new)
+        .context("offline consent omitted refresh token")?;
+    let folder = create_folder(client, &tokens.access_token, folder_name, None).await?;
+    Ok((folder, refresh))
+}
+
 pub(super) async fn enroll(options: &EnrollOptions) -> Result<()> {
     ensure!(
         !options.output.exists(),

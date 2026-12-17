@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Offsite Worker: access rules, then an end-to-end test in local workerd.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+source_dir="apps/offsite-worker/src"
+
+fail() {
+  echo "check-offsite-worker: $1" >&2
+  exit 1
+}
+
+# Control, raw and backfill data are only reachable through the read-only module.
+if grep -rnE 'CONTROL_DB|RAW_SEGMENTS|BACKFILL_SEGMENTS|\.bucket\(|worker::(Bucket|r2)' \
+  "$source_dir" --include='*.rs' --exclude=readonly.rs; then
+  fail "only readonly.rs may open the Control database or a bucket"
+fi
+if grep -nE '\.(put|delete|delete_multiple|create_multipart_upload|resume_multipart_upload|batch|exec|run)\(' \
+  "$source_dir/readonly.rs"; then
+  fail "readonly.rs must not write"
+fi
+if grep -nwE 'INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE|PRAGMA' "$source_dir/readonly.rs"; then
+  fail "readonly.rs must only run SELECT"
+fi
+# The only D1 binding opened elsewhere is the Worker's own database.
+if grep -rnE '\.d1\(' "$source_dir" --include='*.rs' --exclude=readonly.rs | grep -v 'd1("OFFSITE_DB")'; then
+  fail "unknown D1 binding"
+fi
+# Google files are created and read, never changed or deleted.
+if grep -rnE 'Method::(Delete|Patch)|"(DELETE|PATCH)"' "$source_dir"; then
+  fail "the Worker must not change or delete Google files"
+fi
+# The Worker has no public address.
+for config in wrangler.jsonc wrangler.production.example.jsonc; do
+  grep -q '"workers_dev": false' "apps/offsite-worker/$config" || fail "$config: workers_dev must be false"
+  grep -q '"preview_urls": false' "apps/offsite-worker/$config" || fail "$config: preview_urls must be false"
+  if grep -nE '"routes?"' "apps/offsite-worker/$config"; then
+    fail "$config must not have a route"
+  fi
+  if grep -nE 'OFFSITE_KEY_[0-9]|GOOGLE_(CLIENT|REFRESH)|TEST_ORIGIN' "apps/offsite-worker/$config"; then
+    fail "$config must not name a secret or a test setting"
+  fi
+done
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/carrack-offsite.XXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+(cd apps/offsite-worker && worker-build --release) >"$scratch/build.log" 2>&1 ||
+  { cat "$scratch/build.log" >&2; exit 1; }
+cargo build --locked -p carrack
+node ops/check-offsite-worker-e2e.cjs "$scratch" "${CARGO_TARGET_DIR:-$root/target}/debug/carrack"

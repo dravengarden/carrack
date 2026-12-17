@@ -72,3 +72,4 @@ legacy design differs from a Living Spec, follow the Living Spec.
 - [`runbooks/evidence-retention.md`](runbooks/evidence-retention.md) — Evidence retention
 - [`runbooks/executor-billing.md`](runbooks/executor-billing.md) — Executor billing rules and observations
 - [`runbooks/executor-enrollment.md`](runbooks/executor-enrollment.md) — Executor enrollment
+- [`runbooks/offsite-backup.md`](runbooks/offsite-backup.md) — Offsite backup: setup, backfill, restore, alerts, and cost

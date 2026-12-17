@@ -1,11 +1,12 @@
 //! Deterministic scheduled alert classification and persistence.
 
+use futures_util::future::{Either, select};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use worker::Result;
 use worker::d1::{D1Database, D1PreparedStatement};
 use worker::wasm_bindgen::JsValue;
+use worker::{Delay, Env, Result};
 
 const MAX_D1_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -1213,6 +1214,129 @@ pub async fn sweep_raw_retention(database: &D1Database, now_ms: u64) -> Result<u
     Ok(count)
 }
 
+#[derive(Deserialize)]
+struct OffsiteStatus {
+    schema: String,
+    alerts: Vec<OffsiteAlert>,
+}
+
+#[derive(Deserialize)]
+struct OffsiteAlert {
+    kind: String,
+    detail: String,
+}
+
+/// Asks the Offsite Worker for its status. `None` means the Worker is not bound
+/// to this Control deployment.
+async fn offsite_status(env: &Env) -> Option<std::result::Result<OffsiteStatus, String>> {
+    let service = env.service("OFFSITE").ok()?;
+    let read = async {
+        let mut response = service
+            .fetch("https://offsite.internal/status", None)
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status_code() != 200 {
+            return Err(format!("status {}", response.status_code()));
+        }
+        response
+            .json::<OffsiteStatus>()
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let timeout = Delay::from(std::time::Duration::from_secs(15));
+    Some(match select(Box::pin(read), Box::pin(timeout)).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => Err("no answer".to_owned()),
+    })
+}
+
+/// Maps a status report to alerts with their details. A Worker that does not
+/// answer or answers something unknown counts as stalled.
+fn offsite_classifications(
+    status: std::result::Result<OffsiteStatus, String>,
+) -> Vec<(Classification, Vec<String>)> {
+    const KINDS: [Classification; 4] = [
+        Classification {
+            kind: "offsite_worker_stalled",
+            severity: "critical",
+        },
+        Classification {
+            kind: "offsite_backup_overdue",
+            severity: "critical",
+        },
+        Classification {
+            kind: "offsite_verification_failed",
+            severity: "warning",
+        },
+        Classification {
+            kind: "offsite_google_unavailable",
+            severity: "critical",
+        },
+    ];
+    let alerts = match status {
+        Ok(status) if status.schema == "carrack-offsite-status/v1" => status.alerts,
+        Ok(_) => vec![OffsiteAlert {
+            kind: KINDS[0].kind.to_owned(),
+            detail: "unknown status format".to_owned(),
+        }],
+        Err(error) => vec![OffsiteAlert {
+            kind: KINDS[0].kind.to_owned(),
+            detail: format!("status is not available: {error}"),
+        }],
+    };
+    let mut found: Vec<(Classification, Vec<String>)> = Vec::new();
+    for alert in alerts {
+        let classification = KINDS
+            .into_iter()
+            .find(|known| known.kind == alert.kind)
+            .unwrap_or(KINDS[0]);
+        if let Some((_, details)) = found.iter_mut().find(|(known, _)| *known == classification) {
+            details.push(alert.detail);
+        } else {
+            found.push((classification, vec![alert.detail]));
+        }
+    }
+    found
+}
+
+/// Raises and resolves the alerts of the Offsite Worker.
+///
+/// # Errors
+///
+/// Returns a D1 or serialization error if `control_alerts` cannot be updated.
+pub async fn sweep_offsite(env: &Env, database: &D1Database, now_ms: u64) -> Result<u64> {
+    let Some(mut status) = offsite_status(env).await else {
+        return Ok(0);
+    };
+    if status.is_err() {
+        // One failed call is not worth an alert.
+        status = offsite_status(env).await.unwrap_or(status);
+    }
+    let mut statements = Vec::new();
+    for (classification, details) in offsite_classifications(status) {
+        statements.push(alert_statement(
+            database,
+            &AlertRecord {
+                resource_kind: "offsite_backup",
+                resource_id: "offsite-worker",
+                generation: 1,
+                revision: 1,
+                classification,
+                detail: &json!({
+                    "conditions": details,
+                    "next_action": "see_offsite_backup_runbook"
+                })
+                .to_string(),
+                now_ms,
+            },
+        )?);
+    }
+    let count = statements.len() as u64;
+    statements.push(resolution_statement(database, "offsite_backup", now_ms)?);
+    database.batch(statements).await?;
+    Ok(count)
+}
+
 /// Sweep all alert domains at one shared observation time.
 ///
 /// # Errors
@@ -1535,6 +1659,51 @@ mod tests {
         );
         row.serviceable_failure_domains = 2;
         assert!(pool_classifications(&row).is_empty());
+    }
+
+    #[test]
+    fn offsite_status_maps_to_one_alert_per_kind_and_fails_closed() {
+        let parse = |alerts: serde_json::Value| {
+            offsite_classifications(Ok(serde_json::from_value(json!({
+                "schema": "carrack-offsite-status/v1",
+                "enabled": true,
+                "alerts": alerts
+            }))
+            .unwrap()))
+        };
+        let kinds = |found: Vec<(Classification, Vec<String>)>| {
+            found
+                .into_iter()
+                .map(|(classification, details)| (classification.kind, details.len()))
+                .collect::<Vec<_>>()
+        };
+        assert!(parse(json!([])).is_empty());
+        assert_eq!(
+            kinds(parse(json!([
+                {"kind": "offsite_backup_overdue", "detail": "a"},
+                {"kind": "offsite_google_unavailable", "detail": "b"},
+                {"kind": "offsite_verification_failed", "detail": "c"},
+                {"kind": "offsite_backup_overdue", "detail": "d"},
+                {"kind": "offsite_added_later", "detail": "e"}
+            ]))),
+            [
+                ("offsite_backup_overdue", 2),
+                ("offsite_google_unavailable", 1),
+                ("offsite_verification_failed", 1),
+                ("offsite_worker_stalled", 1)
+            ]
+        );
+        assert_eq!(
+            kinds(offsite_classifications(Err("status 503".to_owned()))),
+            [("offsite_worker_stalled", 1)]
+        );
+        assert_eq!(
+            kinds(offsite_classifications(Ok(OffsiteStatus {
+                schema: "other".to_owned(),
+                alerts: Vec::new()
+            }))),
+            [("offsite_worker_stalled", 1)]
+        );
     }
 
     #[test]

@@ -7,18 +7,30 @@
 mod backend {
     use sha2::{Digest as _, Sha256};
 
-    pub(crate) struct SealSha256(Sha256);
+    /// Streaming SHA-256.
+    pub struct SealSha256(Sha256);
+
+    impl Default for SealSha256 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     impl SealSha256 {
-        pub(crate) fn new() -> Self {
+        /// Starts an empty hash.
+        #[must_use]
+        pub fn new() -> Self {
             Self(Sha256::new())
         }
 
-        pub(crate) fn update(&mut self, bytes: &[u8]) {
+        /// Adds bytes.
+        pub fn update(&mut self, bytes: &[u8]) {
             self.0.update(bytes);
         }
 
-        pub(crate) fn finalize(self) -> [u8; 32] {
+        /// Returns the digest.
+        #[must_use]
+        pub fn finalize(self) -> [u8; 32] {
             self.0.finalize().into()
         }
 
@@ -26,7 +38,9 @@ mod backend {
             self.0.finalize_reset().into()
         }
 
-        pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
+        /// Hashes one byte string.
+        #[must_use]
+        pub fn digest(bytes: &[u8]) -> [u8; 32] {
             Sha256::digest(bytes).into()
         }
     }
@@ -62,18 +76,32 @@ mod backend {
         static HASH_INPUT: Uint8Array = Uint8Array::new_with_length(CHUNK_BYTES);
     }
 
-    pub(crate) struct SealSha256(NativeHash);
+    /// Streaming SHA-256 computed by workerd.
+    pub struct SealSha256(NativeHash);
+
+    impl Default for SealSha256 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     impl SealSha256 {
-        pub(crate) fn new() -> Self {
+        /// Starts an empty hash.
+        #[must_use]
+        pub fn new() -> Self {
             Self(CRYPTO_MODULE.with(|crypto| crypto.create_hash("sha256")))
         }
 
-        pub(crate) fn update(&mut self, bytes: &[u8]) {
+        /// Adds bytes.
+        pub fn update(&mut self, bytes: &[u8]) {
             // Native Hash.update consumes its argument synchronously. The JS
             // scratch view never crosses an await or backs an outgoing body.
             HASH_INPUT.with(|buffer| {
                 for chunk in bytes.chunks(CHUNK_BYTES as usize) {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "a chunk is at most CHUNK_BYTES, which is a u32"
+                    )]
                     let view = buffer.subarray(0, chunk.len() as u32);
                     view.copy_from(chunk);
                     self.0.update(&view);
@@ -82,17 +110,21 @@ mod backend {
             });
         }
 
-        pub(crate) fn finalize(self) -> [u8; 32] {
+        /// Returns the digest.
+        #[must_use]
+        pub fn finalize(self) -> [u8; 32] {
             let mut digest = [0; 32];
             self.0.digest().copy_to(&mut digest);
             digest
         }
 
         pub(crate) fn finalize_reset(&mut self) -> [u8; 32] {
-            std::mem::replace(self, Self::new()).finalize()
+            std::mem::take(self).finalize()
         }
 
-        pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
+        /// Hashes one byte string.
+        #[must_use]
+        pub fn digest(bytes: &[u8]) -> [u8; 32] {
             let mut hash = Self::new();
             hash.update(bytes);
             hash.finalize()
@@ -100,4 +132,4 @@ mod backend {
     }
 }
 
-pub(crate) use backend::SealSha256;
+pub use backend::SealSha256;

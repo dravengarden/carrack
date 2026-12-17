@@ -1,0 +1,40 @@
+{
+    "$schema": "../control-worker/node_modules/wrangler/config-schema.json",
+    "name": "carrack-offsite-worker",
+    "main": "build/index.js",
+    "compatibility_date": "2026-07-23",
+    "compatibility_flags": ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"],
+    "build": { "command": "worker-build --release" },
+    "workers_dev": false,
+    "preview_urls": false,
+    "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "invocation_logs": false, "head_sampling_rate": 1 },
+    },
+    "triggers": { "crons": ["* * * * *"] },
+    "limits": { "cpu_ms": 120000 },
+    "d1_databases": [
+        {
+            "binding": "OFFSITE_DB",
+            "database_name": "carrack-offsite-local",
+            "database_id": "local-offsite",
+            "migrations_dir": "migrations",
+        },
+        {
+            "binding": "CONTROL_DB",
+            "database_name": "carrack-control-local",
+            "database_id": "local-control",
+        },
+    ],
+    "r2_buckets": [
+        { "binding": "RAW_SEGMENTS", "bucket_name": "carrack-raw-segments-local" },
+        { "binding": "BACKFILL_SEGMENTS", "bucket_name": "carrack-offsite-backfill-local" },
+    ],
+    "vars": {
+        "OFFSITE_ENABLED": "false",
+        "OFFSITE_GOOGLE_FOLDER_ID": "",
+        "OFFSITE_BUNDLE_MIB": "32",
+        "OFFSITE_ACTIVE_KEY": "1",
+        "OFFSITE_KEY_FINGERPRINTS": "{}",
+    },
+}

@@ -200,6 +200,49 @@ pub async fn head_object_length(
         .ok_or(GetObjectError::Length)
 }
 
+/// Create one small object with a single signed request. Never replaces an
+/// existing object: returns `false` if the key already exists.
+///
+/// # Errors
+///
+/// Returns an error when signing, transport, or the HTTP status fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an exact S3 request needs its full address and body identity"
+)]
+pub async fn put_object_if_absent(
+    client: &Client,
+    credentials: &Credentials,
+    endpoint: &Url,
+    region: &str,
+    bucket: &str,
+    key: &str,
+    body: Vec<u8>,
+    body_sha256: &str,
+) -> Result<bool, GetObjectError> {
+    let url = object_url(endpoint, bucket, key)?;
+    let response = signed_request_with_payload_hash(
+        client,
+        credentials,
+        Method::PUT,
+        url,
+        region,
+        body_sha256,
+        &[("if-none-match".to_owned(), "*".to_owned())],
+    )?
+    .body(body)
+    .send()
+    .await?;
+    match response.status().as_u16() {
+        200 => Ok(true),
+        412 => Ok(false),
+        status => {
+            let detail = bounded_error_detail(response).await?;
+            Err(GetObjectError::Status { status, detail })
+        }
+    }
+}
+
 /// Failure while reading one bounded immutable S3 object.
 #[derive(Debug, Error)]
 pub enum GetObjectError {
