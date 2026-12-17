@@ -8,27 +8,27 @@ mod bundle;
 mod key;
 
 pub use bundle::{
-    BUNDLE_SCHEMA, BundleBuilder, BundleError, BundleManifest, BundleReader, MANIFEST_NAME,
-    MAX_BUNDLE_SEGMENTS, ManifestSegment, bundle_file_name, planned_bundle_bytes,
-    valid_segment_name, valid_stream_id,
+    BUNDLE_SCHEMA, BundleBuilder, BundleError, BundleManifest, BundleReader, IDENTITY,
+    MANIFEST_NAME, MAX_BUNDLE_OBJECTS, ManifestObject, Slice, ZSTD, bundle_file_name,
+    planned_bundle_bytes, valid_encoding, valid_id, valid_object_name,
 };
 pub use key::{KeyText, KeyTextError};
 
-/// Prefix of every segment that Hawk uploads to the backfill bucket.
-pub const BACKFILL_PREFIX: &str = "segments/";
+/// Prefix of every object that Hawk uploads to the backfill bucket.
+pub const BACKFILL_PREFIX: &str = "objects/";
 
-/// Object key of a backfilled segment. Both hashes are in the name, so the
+/// Object key of a backfilled object. Both hashes are in the name, so the
 /// Worker can list the bucket instead of calling back to Hawk.
 #[must_use]
-pub fn backfill_object_key(uncompressed_sha256: &str, compressed_sha256: &str) -> String {
-    format!("{BACKFILL_PREFIX}{uncompressed_sha256}/{compressed_sha256}")
+pub fn backfill_object_key(sha256: &str, stored_sha256: &str) -> String {
+    format!("{BACKFILL_PREFIX}{sha256}/{stored_sha256}")
 }
 
-/// Splits a backfill object key into its uncompressed and compressed SHA-256.
+/// Splits a backfill object key into its original and stored SHA-256.
 #[must_use]
 pub fn parse_backfill_object_key(key: &str) -> Option<(&str, &str)> {
-    let (uncompressed, compressed) = key.strip_prefix(BACKFILL_PREFIX)?.split_once('/')?;
-    (valid_sha256(uncompressed) && valid_sha256(compressed)).then_some((uncompressed, compressed))
+    let (original, stored) = key.strip_prefix(BACKFILL_PREFIX)?.split_once('/')?;
+    (valid_sha256(original) && valid_sha256(stored)).then_some((original, stored))
 }
 
 /// Returns whether `value` is a lowercase hexadecimal SHA-256.
@@ -52,7 +52,7 @@ mod tests {
             parse_backfill_object_key(&key),
             Some((a.as_str(), b.as_str()))
         );
-        assert_eq!(parse_backfill_object_key("segments/aa/bb"), None);
+        assert_eq!(parse_backfill_object_key("objects/aa/bb"), None);
         assert_eq!(parse_backfill_object_key(&format!("{key}/x")), None);
         assert_eq!(parse_backfill_object_key(&key.to_uppercase()), None);
     }

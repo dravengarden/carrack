@@ -1,8 +1,7 @@
 //! Offsite backup Worker.
 //!
-//! Once a minute it bundles recorded segments, encrypts them, uploads them to
-//! Google Drive and reads them back. The contract is
-//! `specs/domains/backup/offsite.md`.
+//! Once a minute it bundles recorded objects, encrypts them, uploads them to a
+//! sink and reads them back. The contract is change `chg-s75s9g` in `specs/`.
 //!
 //! The Worker has no public route. Control reads `/status` through a service
 //! binding.
@@ -16,9 +15,13 @@ mod readonly;
 #[cfg(target_arch = "wasm32")]
 mod run;
 #[cfg(target_arch = "wasm32")]
+mod sink;
+#[cfg(target_arch = "wasm32")]
 mod status;
 #[cfg(target_arch = "wasm32")]
 mod store;
+#[cfg(target_arch = "wasm32")]
+mod transfer;
 
 #[cfg(target_arch = "wasm32")]
 mod entry {

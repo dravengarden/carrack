@@ -22,9 +22,17 @@ pub struct Status {
     pub enabled: bool,
     pub last_finished_at_ms: Option<u64>,
     pub last_error: Option<String>,
-    pub google_usage_bytes: Option<u64>,
-    pub google_limit_bytes: Option<u64>,
+    pub sinks: Vec<SinkRow>,
     pub alerts: Vec<Alert>,
+}
+
+/// Last known condition of a sink.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SinkRow {
+    sink_id: String,
+    usage_bytes: Option<u64>,
+    limit_bytes: Option<u64>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,9 +40,8 @@ struct StateRow {
     enabled_at_ms: Option<u64>,
     last_finished_at_ms: Option<u64>,
     last_error: Option<String>,
-    google_usage_bytes: Option<u64>,
-    google_limit_bytes: Option<u64>,
-    google_error: Option<String>,
+    /// JSON list.
+    problems: String,
 }
 
 #[derive(Deserialize)]
@@ -42,73 +49,83 @@ struct Detail {
     detail: String,
 }
 
+const STALLED: &str = "offsite_worker_stalled";
 const OVERDUE: &str = "offsite_backup_overdue";
 const FAILED: &str = "offsite_verification_failed";
+/// The name predates other sinks. Control knows it.
+const SINK: &str = "offsite_google_unavailable";
 
-/// Conditions that depend on stored rows. Each query returns at most one row.
-/// D1 allows few terms in a compound query, so they are separate. `CROSS JOIN`
-/// makes `SQLite` start with the few recent bundles.
+/// Conditions that depend on stored rows. Each query returns at most one row and
+/// looks only at datasets and sinks that are chosen now. D1 allows few terms in a
+/// compound query, so they are separate.
 #[expect(clippy::too_many_lines, reason = "a flat list of SQL conditions")]
 fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
+    const OWNER: &str = "dataset_id || rtrim('/' || stream_id, '/')";
+    // `CROSS JOIN` makes `SQLite` start with the few matching rows.
+    const OBJECTS: &str = "objects CROSS JOIN streams USING (stream)";
+    const COPIES: &str = "bundle_copies AS copy CROSS JOIN streams USING (stream)";
+    const CHOSEN: &str = "sink_id IN (SELECT value FROM json_each(streams.sinks))";
     let day_ago = now.saturating_sub(DAY_MS);
     let overdue = now.saturating_sub(36 * HOUR_MS);
     let long_ago = now.saturating_sub(14 * DAY_MS);
     let unchecked = now.saturating_sub(CHECK_INTERVAL_MS + 7 * DAY_MS);
+    let bundle = format!("'bundle ' || {OWNER} || '/' || sequence || ' in ' || sink_id");
+    let object = format!("'object ' || {OWNER} || '/' || name");
     vec![
         (
             OVERDUE,
             format!(
-                "SELECT 'segment ' || stream_id || '/' || segment_name || ' is not backed up: '
-                        || COALESCE(last_error, source) AS detail
-                   FROM segments
-                  WHERE source = 'raw' AND bundle_sequence IS NULL
-                    AND recorded_at_ms < {overdue} AND available_at_ms < {overdue} LIMIT 1"
+                "SELECT {object} || ' is not backed up: ' || COALESCE(last_error, source) AS detail
+                   FROM {OBJECTS}
+                  WHERE source = 'raw' AND bundle_sequence IS NULL AND sinks <> '[]'
+                    AND discovered_at_ms < {overdue} AND available_at_ms < {overdue} LIMIT 1"
             ),
         ),
         (
             OVERDUE,
-            // A segment waits up to 24 h for its bundle, so 12 h remain.
+            // An object waits up to 24 h for its bundle, so 12 h remain.
             format!(
-                "SELECT 'bundle ' || stream_id || '/' || sequence || ' is not verified: '
-                        || COALESCE(last_error, 'waiting') AS detail
-                   FROM bundles
-                  WHERE state = 'pending' AND verified_at_ms IS NULL
+                "SELECT {bundle} || ' is not verified: ' || COALESCE(last_error, 'waiting')
+                        AS detail
+                   FROM {COPIES}
+                  WHERE state = 'pending' AND verified_at_ms IS NULL AND {CHOSEN}
                     AND created_at_ms < {} LIMIT 1",
                 now.saturating_sub(12 * HOUR_MS)
             ),
         ),
         (
             OVERDUE,
-            "SELECT 'segment ' || stream_id || '/' || segment_name || ' cannot be bundled: '
-                    || last_error AS detail
-               FROM segments
-              WHERE source = 'unusable' AND bundle_sequence IS NULL LIMIT 1"
-                .to_owned(),
-        ),
-        (
-            OVERDUE,
             format!(
-                "SELECT 'new segment ' || stream_id || '/' || segment_name || ' is in no bucket'
-                        AS detail
-                   FROM segments
-                  WHERE source = 'absent' AND bundle_sequence IS NULL
-                    AND recorded_at_ms >= {enabled_at} LIMIT 1"
+                "SELECT {object} || ' cannot be bundled: ' || last_error AS detail
+                   FROM {OBJECTS}
+                  WHERE source = 'unusable' AND bundle_sequence IS NULL AND sinks <> '[]'
+                  LIMIT 1"
             ),
         ),
         (
             OVERDUE,
             format!(
-                "SELECT 'backfilled segments wait for two weeks, or none was verified for a day' AS detail
-                   FROM segments
-                  WHERE source = 'backfill' AND bundle_sequence IS NULL
+                "SELECT 'new ' || {object} || ' is in no bucket' AS detail
+                   FROM {OBJECTS}
+                  WHERE source = 'absent' AND bundle_sequence IS NULL AND sinks <> '[]'
+                    AND discovered_at_ms >= {enabled_at} LIMIT 1"
+            ),
+        ),
+        (
+            OVERDUE,
+            format!(
+                "SELECT 'backfilled objects wait for two weeks, or none was verified for a day'
+                        AS detail
+                   FROM {OBJECTS}
+                  WHERE source = 'backfill' AND bundle_sequence IS NULL AND sinks <> '[]'
                     AND available_at_ms < {day_ago}
                     AND (available_at_ms < {long_ago} OR NOT EXISTS (
-                            SELECT 1 FROM bundles CROSS JOIN segments AS member
-                                ON member.stream_id = bundles.stream_id
-                               AND member.bundle_sequence = bundles.sequence
-                             WHERE bundles.state = 'verified'
-                               AND bundles.checked_at_ms > {day_ago}
-                               AND bundles.verified_at_ms > {day_ago}
+                            SELECT 1 FROM bundle_copies AS copy CROSS JOIN objects AS member
+                                ON member.stream = copy.stream
+                               AND member.bundle_sequence = copy.sequence
+                             WHERE copy.state = 'verified'
+                               AND copy.checked_at_ms > {day_ago}
+                               AND copy.verified_at_ms > {day_ago}
                                AND member.source = 'backfill'))
                   LIMIT 1"
             ),
@@ -116,55 +133,89 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
         (
             OVERDUE,
             format!(
-                "SELECT 'import of ' || stream_id || ' is incomplete or overdue' AS detail
+                "SELECT 'import of ' || {OWNER} || ' is incomplete or overdue' AS detail
                    FROM streams
-                  WHERE COALESCE(scan_completed_at_ms, {enabled_at}) < {day_ago}
-                     OR count_mismatch_since_ms < {day_ago} LIMIT 1"
+                  WHERE sinks <> '[]'
+                    AND (COALESCE(scan_completed_at_ms, {enabled_at}) < {day_ago}
+                         OR count_mismatch_since_ms < {day_ago}) LIMIT 1"
             ),
         ),
         (
             FAILED,
             // Kept for an hour after the repair, so that Control sees it.
             format!(
-                "SELECT 'Google file of bundle ' || stream_id || '/' || sequence
-                        || ' was lost or damaged: ' || damage
-                        || CASE state WHEN 'verified' THEN '; rebuilt' ELSE '; not rebuilt' END
+                "SELECT {bundle} || ' was lost or damaged: ' || damage
+                        || CASE state WHEN 'pending' THEN '; not rebuilt' ELSE '; rebuilt' END
                         AS detail
-                   FROM bundles
-                  WHERE damaged_at_ms IS NOT NULL
+                   FROM {COPIES}
+                  WHERE damaged_at_ms IS NOT NULL AND {CHOSEN}
                     AND (damaged_at_ms > {} OR state = 'pending') LIMIT 1",
                 now.saturating_sub(HOUR_MS)
             ),
         ),
         (
             FAILED,
-            "SELECT 'bundle ' || stream_id || '/' || sequence || ' failed ' || failures
-                    || ' times: ' || COALESCE(last_error, 'unknown') AS detail
-               FROM bundles WHERE failures >= 5 LIMIT 1"
-                .to_owned(),
-        ),
-        (
-            FAILED,
-            "SELECT 'segment ' || stream_id || '/' || segment_name || ' failed ' || failures
-                    || ' times: ' || COALESCE(last_error, 'unknown') AS detail
-               FROM segments WHERE failures >= 5 LIMIT 1"
-                .to_owned(),
+            format!(
+                "SELECT {bundle} || ' failed ' || failures || ' times: '
+                        || COALESCE(last_error, 'unknown') AS detail
+                   FROM {COPIES} WHERE failures >= 5 AND {CHOSEN} LIMIT 1"
+            ),
         ),
         (
             FAILED,
             format!(
-                "SELECT 're-read of bundle ' || stream_id || '/' || sequence || ' is overdue'
-                        AS detail
-                   FROM bundles
-                  WHERE state = 'verified' AND checked_at_ms < {unchecked} LIMIT 1"
+                "SELECT {object} || ' failed ' || failures || ' times: '
+                        || COALESCE(last_error, 'unknown') AS detail
+                   FROM {OBJECTS} WHERE failures >= 5 AND sinks <> '[]' LIMIT 1"
+            ),
+        ),
+        (
+            FAILED,
+            format!(
+                "SELECT 're-read of ' || {bundle} || ' is overdue' AS detail
+                   FROM {COPIES}
+                  WHERE state = 'verified' AND checked_at_ms < {unchecked} AND {CHOSEN} LIMIT 1"
             ),
         ),
     ]
 }
 
+/// Datasets and buckets that need the operator.
+async fn decisions(store: &Store, config: &Config, state: &StateRow) -> Result<Vec<Alert>, String> {
+    let mut details: Vec<String> = serde_json::from_str(&state.problems).unwrap_or_default();
+    let bound: Vec<&String> = config.buckets.keys().collect();
+    let bound = serde_json::to_string(&bound).map_err(|error| error.to_string())?;
+    let unbound = store
+        .unbound_buckets(&bound)
+        .await
+        .map_err(|error| error.to_string())?;
+    details.extend(
+        unbound
+            .into_iter()
+            .map(|bucket| format!("objects wait because bucket {bucket} has no binding")),
+    );
+    Ok(details
+        .into_iter()
+        .map(|detail| Alert {
+            kind: OVERDUE,
+            detail,
+        })
+        .collect())
+}
+
+fn sink_alert(sink: &SinkRow) -> Option<Alert> {
+    let detail = match (&sink.error, sink.usage_bytes, sink.limit_bytes) {
+        (Some(error), ..) => format!("sink {}: {error}", sink.sink_id),
+        (None, Some(usage), Some(limit)) if usage >= limit / 10 * 9 => {
+            format!("sink {}: storage is above 90 percent", sink.sink_id)
+        }
+        _ => return None,
+    };
+    Some(Alert { kind: SINK, detail })
+}
+
 pub async fn status(env: &Env) -> Result<Status, String> {
     let config = Config::load(env);
-    let enabled = config.as_ref().is_ok_and(|config| config.enabled);
     let store = Store::open(env, String::new()).map_err(|error| error.to_string())?;
     let state = store
         .rows::<StateRow>("SELECT * FROM worker_state", &[])
@@ -173,15 +224,21 @@ pub async fn status(env: &Env) -> Result<Status, String> {
         .into_iter()
         .next()
         .ok_or("worker_state_missing")?;
+    let mut sinks = store
+        .rows::<SinkRow>("SELECT * FROM sinks ORDER BY sink_id", &[])
+        .await
+        .map_err(|error| error.to_string())?;
     let now = now();
     let mut alerts = Vec::new();
     if let Err(error) = &config {
         alerts.push(Alert {
-            kind: "offsite_worker_stalled",
+            kind: STALLED,
             detail: error.clone(),
         });
     }
-    if enabled {
+    let enabled = config.as_ref().ok().filter(|config| config.enabled);
+    if let Some(config) = enabled {
+        sinks.retain(|sink| config.sinks.contains_key(&sink.sink_id));
         if state.enabled_at_ms.is_none() {
             store
                 .note_enabled(now)
@@ -191,27 +248,15 @@ pub async fn status(env: &Env) -> Result<Status, String> {
         let since = state.enabled_at_ms.unwrap_or(now);
         if state.last_finished_at_ms.unwrap_or(since) + HOUR_MS < now {
             alerts.push(Alert {
-                kind: "offsite_worker_stalled",
+                kind: STALLED,
                 detail: format!(
                     "no run finished for an hour: {}",
                     state.last_error.as_deref().unwrap_or("unknown")
                 ),
             });
         }
-        if let Some(error) = &state.google_error {
-            alerts.push(Alert {
-                kind: "offsite_google_unavailable",
-                detail: error.clone(),
-            });
-        }
-        if let (Some(usage), Some(limit)) = (state.google_usage_bytes, state.google_limit_bytes)
-            && usage >= limit / 10 * 9
-        {
-            alerts.push(Alert {
-                kind: "offsite_google_unavailable",
-                detail: "Google storage is above 90 percent".to_owned(),
-            });
-        }
+        alerts.extend(sinks.iter().filter_map(sink_alert));
+        alerts.extend(decisions(&store, config, &state).await?);
         for (kind, query) in conditions(now, since) {
             let rows: Vec<Detail> = store
                 .rows(&query, &[])
@@ -225,11 +270,10 @@ pub async fn status(env: &Env) -> Result<Status, String> {
     }
     Ok(Status {
         schema: "carrack-offsite-status/v1",
-        enabled,
+        enabled: enabled.is_some(),
         last_finished_at_ms: state.last_finished_at_ms,
         last_error: state.last_error,
-        google_usage_bytes: state.google_usage_bytes,
-        google_limit_bytes: state.google_limit_bytes,
+        sinks,
         alerts,
     })
 }

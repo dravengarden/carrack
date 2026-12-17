@@ -12,7 +12,7 @@ fail() {
 }
 
 # Control, raw and backfill data are only reachable through the read-only module.
-if grep -rnE 'CONTROL_DB|RAW_SEGMENTS|BACKFILL_SEGMENTS|\.bucket\(|worker::(Bucket|r2)' \
+if grep -rnE 'CONTROL_DB|"RAW_|BACKFILL_OBJECTS|\.bucket\(|worker::(Bucket|r2)' \
   "$source_dir" --include='*.rs' --exclude=readonly.rs; then
   fail "only readonly.rs may open the Control database or a bucket"
 fi
@@ -27,9 +27,15 @@ fi
 if grep -rnE '\.d1\(' "$source_dir" --include='*.rs' --exclude=readonly.rs | grep -v 'd1("OFFSITE_DB")'; then
   fail "unknown D1 binding"
 fi
-# Google files are created and read, never changed or deleted.
+# Files in a sink are created and read, never changed or deleted.
 if grep -rnE 'Method::(Delete|Patch)|"(DELETE|PATCH)"' "$source_dir"; then
   fail "the Worker must not change or delete Google files"
+fi
+# Codecs and provider code never run next to the key.
+if grep -nE '^(zstd|lz4|flate2|ruzstd|carrack-transfer|carrack-recorder|.*-provider)\b' apps/offsite-worker/Cargo.toml ||
+  cargo tree --locked -p carrack-offsite-worker --target wasm32-unknown-unknown -e normal --prefix none |
+  grep -E '^(zstd|lz4|flate2|ruzstd|carrack-transfer|carrack-recorder|[a-z]+-provider)[ -]'; then
+  fail "the Worker must not depend on a codec or a provider"
 fi
 # The Worker has no public address.
 for config in wrangler.jsonc wrangler.production.example.jsonc; do

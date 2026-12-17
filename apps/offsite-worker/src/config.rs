@@ -2,19 +2,44 @@
 
 use carrack_backup_pack::ArchiveMasterKey;
 use carrack_offsite::KeyText;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use worker::Env;
 use zeroize::Zeroizing;
 
 const MIB: u64 = 1024 * 1024;
 
-/// Largest bundle plaintext accepted in the configuration.
-const MAX_BUNDLE_BYTES: u64 = 32 * MIB;
+/// Largest plaintext of any bundle.
+pub const MAX_BUNDLE_BYTES: u64 = 32 * MIB;
+/// Largest configured size. The rest is room for a bundle that is made again
+/// from objects that Hawk compressed differently.
+const MAX_TARGET_BYTES: u64 = 28 * MIB;
+
+/// One place that receives encrypted copies. Two folders are two sinks.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SinkConfig {
+    Google { folder_id: String },
+}
+
+/// The operator's decision for one dataset.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DatasetBackup {
+    /// Back up to every listed sink.
+    Sinks(Vec<String>),
+    /// Do not back up, for this reason.
+    Exclude(String),
+}
 
 /// Non-secret settings.
 pub struct Config {
     pub enabled: bool,
-    pub google_folder_id: String,
+    pub sinks: BTreeMap<String, SinkConfig>,
+    pub datasets: BTreeMap<String, DatasetBackup>,
+    /// Raw bucket name to Worker binding.
+    pub buckets: BTreeMap<String, String>,
     pub bundle_bytes: u64,
     pub active_key: u32,
     /// Key number to `key_id` fingerprint, as confirmed by the operator.
@@ -29,17 +54,22 @@ fn variable(env: &Env, name: &str) -> Result<String, String> {
         .map_err(|_| format!("config_missing:{name}"))
 }
 
+/// Reads a JSON variable.
+fn json<T: DeserializeOwned>(env: &Env, name: &str) -> Result<T, String> {
+    env.object_var(name)
+        .ok()
+        .and_then(|value: serde_json::Value| serde_json::from_value(value).ok())
+        .ok_or_else(|| format!("config_invalid:{name}"))
+}
+
 impl Config {
     pub fn load(env: &Env) -> Result<Self, String> {
         let bundle_bytes = variable(env, "OFFSITE_BUNDLE_MIB")?
             .parse::<u64>()
             .ok()
             .and_then(|value| value.checked_mul(MIB))
-            .filter(|value| (8 * MIB..=MAX_BUNDLE_BYTES).contains(value))
+            .filter(|value| (8 * MIB..=MAX_TARGET_BYTES).contains(value))
             .ok_or("config_invalid:OFFSITE_BUNDLE_MIB")?;
-        let fingerprints: BTreeMap<u32, String> =
-            serde_json::from_str(&variable(env, "OFFSITE_KEY_FINGERPRINTS")?)
-                .map_err(|_| "config_invalid:OFFSITE_KEY_FINGERPRINTS")?;
         let active_key = variable(env, "OFFSITE_ACTIVE_KEY")?
             .parse()
             .map_err(|_| "config_invalid:OFFSITE_ACTIVE_KEY")?;
@@ -56,12 +86,39 @@ impl Config {
         }
         Ok(Self {
             enabled: variable(env, "OFFSITE_ENABLED")? == "true",
-            google_folder_id: variable(env, "OFFSITE_GOOGLE_FOLDER_ID")?,
+            sinks: json(env, "OFFSITE_SINKS")?,
+            datasets: json(env, "OFFSITE_DATASETS")?,
+            buckets: json(env, "OFFSITE_BUCKETS")?,
             bundle_bytes,
             active_key,
-            fingerprints,
+            fingerprints: json(env, "OFFSITE_KEY_FINGERPRINTS")?,
             google_test_origin,
         })
+    }
+}
+
+impl Config {
+    /// Sinks of a dataset, or why it cannot be backed up.
+    pub fn sinks_of(&self, dataset_id: &str) -> Result<Vec<&str>, String> {
+        match self.datasets.get(dataset_id) {
+            None => Err("has no backup decision".to_owned()),
+            Some(DatasetBackup::Exclude(reason)) if reason.trim().is_empty() => {
+                Err("is excluded without a reason".to_owned())
+            }
+            Some(DatasetBackup::Exclude(_)) => Ok(Vec::new()),
+            Some(DatasetBackup::Sinks(sinks)) if sinks.is_empty() => {
+                Err("has an empty list of sinks".to_owned())
+            }
+            Some(DatasetBackup::Sinks(sinks)) => sinks
+                .iter()
+                .map(|sink| {
+                    self.sinks
+                        .get_key_value(sink)
+                        .map(|(sink, _)| sink.as_str())
+                        .ok_or_else(|| format!("names the unknown sink {sink}"))
+                })
+                .collect(),
+        }
     }
 }
 

@@ -9,7 +9,8 @@ use carrack_backup_pack::{
     ArchiveMasterKey, CARRENC1_HEADER_BYTES_USIZE, CarrencHeader, decrypt_carrenc1_bytes,
 };
 use carrack_offsite::{
-    BundleReader, KeyText, ManifestSegment, backfill_object_key, valid_segment_name, valid_sha256,
+    BundleReader, IDENTITY, KeyText, ManifestObject, ZSTD, backfill_object_key, valid_object_name,
+    valid_sha256,
 };
 use carrack_transfer::s3;
 use clap::{Args, Subcommand};
@@ -24,10 +25,11 @@ use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
-/// Largest bundle file that is read into memory. Bundles hold at most 32 MiB.
-const MAX_BUNDLE_FILE_BYTES: u64 = 40 * 1024 * 1024;
-/// Largest decoded segment accepted from a manifest.
-const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest bundle file that is read into memory. Bundles hold at most 32 MiB
+/// today; a later writer may use more.
+const MAX_BUNDLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest original file that `upload` reads into memory.
+const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Subcommand)]
 pub(super) enum OffsiteCommand {
@@ -40,7 +42,7 @@ pub(super) enum OffsiteCommand {
     GoogleLogin(GoogleLoginOptions),
     /// Decrypt downloaded bundle files. Works offline.
     Restore(RestoreOptions),
-    /// Upload segments that are no longer in the raw bucket. Runs on Hawk.
+    /// Upload objects that are no longer in the raw bucket. Runs on Hawk.
     Upload(UploadOptions),
 }
 
@@ -74,16 +76,16 @@ pub(super) struct GoogleLoginOptions {
 pub(super) struct RestoreOptions {
     /// Folder with the files downloaded from Google Drive.
     files: PathBuf,
-    /// New folder for the restored segments and `REPORT.json`.
+    /// New folder for the restored objects and `REPORT.json`.
     output: PathBuf,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct UploadOptions {
-    /// JSON list of segments, as written by `wrangler d1 execute --json`.
+    /// JSON list of objects, as written by `wrangler d1 execute --json`.
     #[arg(long)]
-    segments: PathBuf,
-    /// Folder that holds `<batch_task_id>/attempt-*/<segment_name>`.
+    objects: PathBuf,
+    /// Folder that holds `<batch_task_id>/attempt-*/<name>`.
     #[arg(long)]
     materializations: PathBuf,
     /// Backfill bucket.
@@ -211,7 +213,7 @@ async fn google_login(options: &GoogleLoginOptions) -> Result<()> {
         options.folder_id.as_deref(),
     )
     .await?;
-    println!("\nOFFSITE_GOOGLE_FOLDER_ID: {folder}");
+    println!("\nfolder_id for OFFSITE_SINKS: {folder}");
     println!(
         "\nGOOGLE_REFRESH_TOKEN (paste it into `wrangler secret put`, then clear this screen):"
     );
@@ -223,42 +225,85 @@ async fn google_login(options: &GoogleLoginOptions) -> Result<()> {
 #[derive(Debug, Default, Serialize)]
 struct RestoreReport {
     schema: &'static str,
-    streams: BTreeMap<String, StreamReport>,
+    /// Datasets, or `dataset@stream` for a dataset with streams.
+    datasets: BTreeMap<String, DatasetReport>,
     /// Files that are bundles but did not decrypt or did not match their hashes.
     damaged_files: BTreeMap<String, String>,
     /// Files encrypted with a key that was not given, with its fingerprint.
     unknown_key_files: BTreeMap<String, String>,
     /// Files that are not bundles.
     other_files: Vec<String>,
-    /// Valid files whose content disagrees with another valid file.
+    /// Valid files with the number of another bundle but different content. The
+    /// objects of both are restored.
     conflicts: Vec<String>,
     note: &'static str,
 }
 
 #[derive(Debug, Default, Serialize)]
-struct StreamReport {
-    restored_segments: u64,
+struct DatasetReport {
+    restored_objects: u64,
     restored_bytes: u64,
+    /// Bundle numbers for each offsite database that wrote this dataset.
+    archives: BTreeMap<String, ArchiveReport>,
+    /// Names with more than one version. All are in `versions/`.
+    names_with_versions: BTreeSet<String>,
+    /// Objects whose name does not work on this file system, with their place.
+    renamed: BTreeMap<String, String>,
+    /// Objects in a format this program cannot decode, with the reason. The
+    /// stored bytes are in `stored/`.
+    not_decoded: BTreeMap<String, String>,
+    /// Objects the operator had confirmed as lost.
+    lost_objects: BTreeSet<String>,
+    /// Name and SHA-256 of every restored object, with its place.
+    #[serde(skip)]
+    written: BTreeMap<(String, String), PathBuf>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct ArchiveReport {
     /// Highest bundle number that was restored.
     highest_bundle: u64,
-    /// Bundle numbers below the highest one without a valid file.
-    missing_bundles: Vec<u64>,
-    /// Segments the operator had confirmed as lost.
-    lost_segments: BTreeSet<String>,
+    /// Numbers and ranges below the highest one without a valid file.
+    missing_bundles: Vec<String>,
+    /// Bundle number to plaintext SHA-256.
     #[serde(skip)]
-    bundles: BTreeSet<u64>,
-    /// Segment name to uncompressed SHA-256.
+    bundles: BTreeMap<u64, [u8; 32]>,
+    /// Numbers whose objects a later bundle took over.
     #[serde(skip)]
-    written: BTreeMap<String, String>,
+    replaced: BTreeSet<u64>,
+}
+
+impl ArchiveReport {
+    fn finish(&mut self) {
+        let mut next = 1;
+        for number in self
+            .bundles
+            .keys()
+            .chain(&self.replaced)
+            .collect::<BTreeSet<_>>()
+        {
+            match number - next {
+                0 => {}
+                1 => self.missing_bundles.push(next.to_string()),
+                _ => self.missing_bundles.push(format!("{next}-{}", number - 1)),
+            }
+            next = number.saturating_add(1);
+        }
+        self.highest_bundle = self.bundles.keys().last().copied().unwrap_or(0);
+    }
 }
 
 impl RestoreReport {
     /// Data that is known to be missing from the output.
     fn has_gaps(&self) -> bool {
-        !self.conflicts.is_empty()
-            || self.streams.values().any(|stream| {
-                !stream.missing_bundles.is_empty() || !stream.lost_segments.is_empty()
-            })
+        self.datasets.values().any(|dataset| {
+            !dataset.not_decoded.is_empty()
+                || !dataset.lost_objects.is_empty()
+                || dataset
+                    .archives
+                    .values()
+                    .any(|archive| !archive.missing_bundles.is_empty())
+        })
     }
 }
 
@@ -282,15 +327,26 @@ fn restore_command(options: &RestoreOptions) -> Result<()> {
     }
     ensure!(!keys.is_empty(), "no key was given");
     let report = restore(&options.files, &options.output, &keys)?;
-    for (stream, state) in &report.streams {
+    for (owner, dataset) in &report.datasets {
         println!(
-            "{stream}: {} segments, {} bytes, bundles up to {}, {} bundles missing, {} segments lost",
-            state.restored_segments,
-            state.restored_bytes,
-            state.highest_bundle,
-            state.missing_bundles.len(),
-            state.lost_segments.len(),
+            "{owner}: {} objects, {} bytes, {} lost, {} not decoded, {} names with versions",
+            dataset.restored_objects,
+            dataset.restored_bytes,
+            dataset.lost_objects.len(),
+            dataset.not_decoded.len(),
+            dataset.names_with_versions.len(),
         );
+        for archive in dataset.archives.values() {
+            let missing = if archive.missing_bundles.is_empty() {
+                "none".to_owned()
+            } else {
+                archive.missing_bundles.join(", ")
+            };
+            println!(
+                "  bundles up to {}, missing: {missing}",
+                archive.highest_bundle
+            );
+        }
     }
     println!(
         "{} damaged files, {} files with an unknown key, {} conflicts, {} other files",
@@ -308,13 +364,7 @@ fn restore_command(options: &RestoreOptions) -> Result<()> {
             "No gap was found. The unusable files are leftovers of failed uploads, or bundles newer than the highest number."
         );
     }
-    ensure!(
-        report
-            .streams
-            .values()
-            .any(|stream| stream.restored_segments > 0 || !stream.bundles.is_empty()),
-        "no bundle was restored"
-    );
+    ensure!(!report.datasets.is_empty(), "no bundle was restored");
     Ok(())
 }
 
@@ -342,24 +392,35 @@ fn restore(
             .to_string();
         restore_file(&path, name, output, keys, &mut report)?;
     }
-    for stream in report.streams.values_mut() {
-        stream.highest_bundle = stream.bundles.last().copied().unwrap_or(0);
-        stream.missing_bundles = (1..stream.highest_bundle)
-            .filter(|sequence| !stream.bundles.contains(sequence))
+    // Left over if the last object was damaged.
+    let _ = fs::remove_file(output.join(".partial"));
+    for dataset in report.datasets.values_mut() {
+        for archive in dataset.archives.values_mut() {
+            archive.finish();
+        }
+        // Another bundle may still have had the object.
+        let restored: BTreeSet<String> = dataset
+            .written
+            .keys()
+            .map(|(name, sha256)| label(name, sha256))
             .collect();
-        // Another copy of the bundle may still have had the segment.
-        let StreamReport {
-            lost_segments,
-            written,
-            ..
-        } = stream;
-        lost_segments.retain(|name| !written.contains_key(name));
+        dataset
+            .lost_objects
+            .retain(|label| !restored.contains(label));
+        dataset
+            .not_decoded
+            .retain(|label, _| !restored.contains(label));
     }
     let mut file = File::create_new(output.join("REPORT.json"))?;
     serde_json::to_writer_pretty(&mut file, &report)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     Ok(report)
+}
+
+/// How the report names one version of an object.
+fn label(name: &str, sha256: &str) -> String {
+    format!("{name} ({sha256})")
 }
 
 fn find_files(folder: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -402,6 +463,12 @@ fn restore_file(
         }
         return Ok(());
     }
+    if bytes.len() as u64 > MAX_BUNDLE_FILE_BYTES {
+        report
+            .damaged_files
+            .insert(name, "too large for this program".to_owned());
+        return Ok(());
+    }
     let header = bytes
         .first_chunk::<CARRENC1_HEADER_BYTES_USIZE>()
         .and_then(|header| CarrencHeader::decode(header).ok());
@@ -432,99 +499,206 @@ fn restore_file(
         }
     };
     let manifest = bundle.manifest();
-    let folder = output.join(&manifest.stream_id);
-    fs::create_dir_all(&folder)?;
-    let stream = report
-        .streams
-        .entry(manifest.stream_id.clone())
-        .or_default();
+    let owner = match &manifest.stream_id {
+        Some(stream) => format!("{}@{stream}", manifest.dataset_id),
+        None => manifest.dataset_id.clone(),
+    };
+    let target = Target {
+        output,
+        owner: &owner,
+    };
+    let dataset = report.datasets.entry(owner.clone()).or_default();
     let mut bad = Vec::new();
-    let mut conflict = false;
-    for (segment, stored) in bundle.segments() {
-        match stream.written.get(&segment.segment_name) {
-            Some(sha256) if *sha256 == segment.uncompressed_sha256 => continue,
-            Some(_) => {
-                conflict = true;
-                report
-                    .conflicts
-                    .push(format!("{name}: {}", segment.segment_name));
-                continue;
-            }
-            None => {}
-        }
-        match decode(segment, stored) {
-            Ok(decoded) => {
-                write_new(&folder.join(&segment.segment_name), &decoded)?;
-                stream.restored_segments += 1;
-                stream.restored_bytes += decoded.len() as u64;
-                stream.written.insert(
-                    segment.segment_name.clone(),
-                    segment.uncompressed_sha256.clone(),
-                );
-            }
-            Err(error) => bad.push(format!("{}: {error}", segment.segment_name)),
+    for (object, stored) in bundle.objects() {
+        if let Err(error) = target.restore_object(dataset, object, stored)? {
+            bad.push(format!("{}: {error}", object.name));
         }
     }
     if !bad.is_empty() {
         report.damaged_files.insert(name, bad.join("; "));
-    } else if !conflict {
-        stream.bundles.insert(manifest.sequence);
-        stream.lost_segments.extend(
-            manifest
-                .segments
-                .iter()
-                .filter(|segment| segment.missing)
-                .map(|segment| segment.segment_name.clone()),
-        );
+        return Ok(());
+    }
+    dataset.lost_objects.extend(
+        manifest
+            .objects
+            .iter()
+            .filter(|object| object.missing)
+            .map(|object| label(&object.name, &object.sha256)),
+    );
+    let archive = dataset
+        .archives
+        .entry(manifest.archive_id.clone())
+        .or_default();
+    archive.replaced.extend(manifest.replaces);
+    let sha256: [u8; 32] = Sha256::digest(&plaintext).into();
+    if *archive.bundles.entry(manifest.sequence).or_insert(sha256) != sha256 {
+        report
+            .conflicts
+            .push(format!("{name}: {owner}/{}", manifest.sequence));
     }
     Ok(())
 }
 
-/// Decompresses a stored segment and checks its original hash.
-fn decode(segment: &ManifestSegment, stored: &[u8]) -> Result<Vec<u8>> {
-    ensure!(
-        segment.uncompressed_bytes <= MAX_SEGMENT_BYTES,
-        "unreasonable segment size"
-    );
-    let decoded = if segment.compressed() {
-        let mut decoded = Vec::with_capacity(usize::try_from(segment.uncompressed_bytes)?);
-        zstd::Decoder::new(stored)?
-            .take(segment.uncompressed_bytes + 1)
-            .read_to_end(&mut decoded)?;
-        decoded
+/// Where the objects of one dataset or stream are written.
+struct Target<'a> {
+    output: &'a Path,
+    owner: &'a str,
+}
+
+impl Target<'_> {
+    fn path(&self, kind: &str, parts: &[&str]) -> PathBuf {
+        let mut path = self.output.join(kind);
+        path.push(self.owner);
+        path.extend(parts);
+        path
+    }
+
+    /// Writes one object unless the same version is already there. The inner
+    /// error is a damaged object; the outer one stops the restore.
+    fn restore_object(
+        &self,
+        dataset: &mut DatasetReport,
+        object: &ManifestObject,
+        stored: &[u8],
+    ) -> Result<std::result::Result<(), String>> {
+        let (name, sha256) = (object.name.as_str(), object.sha256.as_str());
+        let id = (name.to_owned(), sha256.to_owned());
+        if dataset.written.contains_key(&id) {
+            return Ok(Ok(()));
+        }
+        // Nothing unverified ever gets a final name.
+        let partial = self.output.join(".partial");
+        let mut file = File::create(&partial)?;
+        let unsupported = if object.slice.is_some() {
+            Some("only a part of the object".to_owned())
+        } else if object.encoding == IDENTITY || object.encoding == ZSTD {
+            None
+        } else {
+            Some(format!("unknown encoding {}", object.encoding))
+        };
+        if let Some(reason) = unsupported {
+            file.write_all(stored)?;
+            file.sync_all()?;
+            let (_, stored_sha256) = object.payload();
+            let path = self.path("stored", &[sha256, stored_sha256]);
+            if !exists(&path) {
+                move_file(&partial, &path)?;
+            }
+            dataset.not_decoded.insert(label(name, sha256), reason);
+            return Ok(Ok(()));
+        }
+        if let Err(error) = decode(object, stored, &mut file)? {
+            return Ok(Err(error));
+        }
+        file.sync_all()?;
+
+        let path = self.place(dataset, &partial, name, sha256)?;
+        dataset.written.insert(id, path);
+        dataset.restored_objects += 1;
+        dataset.restored_bytes += object.bytes;
+        Ok(Ok(()))
+    }
+
+    /// Moves a verified file to its name. From the second version of a name on,
+    /// every version gets a folder named by its hash.
+    fn place(
+        &self,
+        dataset: &mut DatasetReport,
+        partial: &Path,
+        name: &str,
+        sha256: &str,
+    ) -> Result<PathBuf> {
+        let plain = self.path("files", &[name]);
+        let first = dataset
+            .written
+            .range((name.to_owned(), String::new())..)
+            .next()
+            .filter(|((other, _), _)| other == name)
+            .map(|((_, sha256), path)| (sha256.clone(), path.clone()));
+        let wanted = if let Some((first_sha256, path)) = first {
+            dataset.names_with_versions.insert(name.to_owned());
+            if path == plain {
+                let moved = self.path("versions", &[&first_sha256, name]);
+                move_file(&path, &moved)?;
+                dataset
+                    .written
+                    .insert((name.to_owned(), first_sha256), moved);
+            }
+            self.path("versions", &[sha256, name])
+        } else {
+            plain
+        };
+        if !exists(&wanted) && move_file(partial, &wanted).is_ok() {
+            return Ok(wanted);
+        }
+        // For example a name that differs only in case, or one that is too long.
+        let other = self.path("versions", &[sha256, &hex::encode(Sha256::digest(name))]);
+        move_file(partial, &other)?;
+        let shown = other.strip_prefix(self.output).unwrap_or(&other);
+        dataset
+            .renamed
+            .insert(label(name, sha256), shown.display().to_string());
+        Ok(other)
+    }
+}
+
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Moves a file inside the output folder. The caller checked the new name.
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if let Some(folder) = to.parent() {
+        fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+    }
+    fs::rename(from, to).with_context(|| format!("write {}", to.display()))
+}
+
+/// Decodes a stored object into `file` and checks its original hash. The inner
+/// error is a damaged object.
+fn decode(
+    object: &ManifestObject,
+    stored: &[u8],
+    file: &mut File,
+) -> Result<std::result::Result<(), String>> {
+    let mut reader: Box<dyn io::Read + '_> = if object.encoding == ZSTD {
+        Box::new(zstd::Decoder::new(stored)?)
     } else {
-        stored.to_vec()
+        Box::new(stored)
     };
-    ensure!(
-        decoded.len() as u64 == segment.uncompressed_bytes
-            && hex::encode(Sha256::digest(&decoded)) == segment.uncompressed_sha256,
-        "decoded content does not match its SHA-256"
-    );
-    Ok(decoded)
+    let (mut hash, mut total) = (Sha256::new(), 0_u64);
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    while total <= object.bytes {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        hash.update(&buffer[..read]);
+        file.write_all(&buffer[..read])?;
+        total += read as u64;
+    }
+    if total != object.bytes || hex::encode(hash.finalize()) != object.sha256 {
+        return Ok(Err("decoded content does not match its SHA-256".to_owned()));
+    }
+    Ok(Ok(()))
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = File::create_new(path).with_context(|| format!("create {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// One row of the operator's segment list.
+/// One row of the operator's object list.
 #[derive(Clone, Debug, Deserialize)]
-struct WantedSegment {
-    segment_name: String,
+struct WantedObject {
+    name: String,
     batch_task_id: String,
-    uncompressed_sha256: String,
-    uncompressed_bytes: u64,
+    sha256: String,
+    bytes: u64,
 }
 
 #[derive(Deserialize)]
 struct QueryResult {
-    results: Vec<WantedSegment>,
+    results: Vec<WantedObject>,
 }
 
-fn read_wanted(path: &Path) -> Result<Vec<WantedSegment>> {
+fn read_wanted(path: &Path) -> Result<Vec<WantedObject>> {
     let text = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let queries: Vec<QueryResult> =
         serde_json::from_slice(&text).context("the list is not `wrangler d1 execute --json`")?;
@@ -533,23 +707,23 @@ fn read_wanted(path: &Path) -> Result<Vec<WantedSegment>> {
         .flat_map(|query| query.results)
         .collect();
     ensure!(!wanted.is_empty(), "the list is empty");
-    for segment in &wanted {
-        let batch = &segment.batch_task_id;
+    for object in &wanted {
+        let batch = &object.batch_task_id;
         ensure!(
-            valid_segment_name(&segment.segment_name)
-                && valid_sha256(&segment.uncompressed_sha256)
-                && (1..=MAX_SEGMENT_BYTES).contains(&segment.uncompressed_bytes)
+            valid_object_name(&object.name)
+                && valid_sha256(&object.sha256)
+                && (1..=MAX_UPLOAD_BYTES).contains(&object.bytes)
                 && !batch.is_empty()
                 && !batch.starts_with('.')
                 && !batch.contains(['/', '\0']),
             "the list has an invalid row: {}",
-            segment.segment_name
+            object.name
         );
     }
     Ok(wanted)
 }
 
-/// A verified local segment, compressed and ready to upload.
+/// A verified local object, compressed and ready to upload.
 struct Prepared {
     key: String,
     sha256: String,
@@ -557,8 +731,8 @@ struct Prepared {
 }
 
 /// Finds a local file with the recorded hash. Returns the reason if none exists.
-fn prepare(root: &Path, segment: &WantedSegment) -> Result<std::result::Result<Prepared, String>> {
-    let batch = root.join(&segment.batch_task_id);
+fn prepare(root: &Path, object: &WantedObject) -> Result<std::result::Result<Prepared, String>> {
+    let batch = root.join(&object.batch_task_id);
     let attempts = match fs::read_dir(&batch) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -578,7 +752,7 @@ fn prepare(root: &Path, segment: &WantedSegment) -> Result<std::result::Result<P
         {
             continue;
         }
-        let path = attempt.path().join(&segment.segment_name);
+        let path = attempt.path().join(&object.name);
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -587,11 +761,11 @@ fn prepare(root: &Path, segment: &WantedSegment) -> Result<std::result::Result<P
             }
         };
         let mut plain = Vec::new();
-        file.take(segment.uncompressed_bytes + 1)
+        file.take(object.bytes + 1)
             .read_to_end(&mut plain)
             .with_context(|| format!("read {}", path.display()))?;
-        if plain.len() as u64 != segment.uncompressed_bytes
-            || hex::encode(Sha256::digest(&plain)) != segment.uncompressed_sha256
+        if plain.len() as u64 != object.bytes
+            || hex::encode(Sha256::digest(&plain)) != object.sha256
         {
             reason = "mismatch";
             continue;
@@ -604,7 +778,7 @@ fn prepare(root: &Path, segment: &WantedSegment) -> Result<std::result::Result<P
         );
         let sha256 = hex::encode(Sha256::digest(&body));
         return Ok(Ok(Prepared {
-            key: backfill_object_key(&segment.uncompressed_sha256, &sha256),
+            key: backfill_object_key(&object.sha256, &sha256),
             sha256,
             body,
         }));
@@ -613,7 +787,7 @@ fn prepare(root: &Path, segment: &WantedSegment) -> Result<std::result::Result<P
 }
 
 async fn upload(options: &UploadOptions) -> Result<()> {
-    let wanted = read_wanted(&options.segments)?;
+    let wanted = read_wanted(&options.objects)?;
     let target = if options.dry_run {
         None
     } else {
@@ -630,14 +804,14 @@ async fn upload(options: &UploadOptions) -> Result<()> {
     };
     let (mut uploaded, mut present, mut bytes) = (0_u64, 0_u64, 0_u64);
     let mut failed = Vec::new();
-    for (index, segment) in wanted.iter().enumerate() {
-        let (root, row) = (options.materializations.clone(), segment.clone());
+    for (index, object) in wanted.iter().enumerate() {
+        let (root, row) = (options.materializations.clone(), object.clone());
         let prepared = tokio::task::spawn_blocking(move || prepare(&root, &row)).await??;
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(reason) => {
-                println!("{reason}: {}", segment.segment_name);
-                failed.push(segment.segment_name.clone());
+                println!("{reason}: {}", object.name);
+                failed.push(object.name.clone());
                 continue;
             }
         };
@@ -654,7 +828,7 @@ async fn upload(options: &UploadOptions) -> Result<()> {
                 &prepared.sha256,
             )
             .await
-            .with_context(|| format!("upload {}", segment.segment_name))?;
+            .with_context(|| format!("upload {}", object.name))?;
             if created {
                 uploaded += 1;
             } else {
@@ -662,7 +836,7 @@ async fn upload(options: &UploadOptions) -> Result<()> {
             }
         }
         if (index + 1) % 100 == 0 {
-            eprintln!("{} of {} segments done", index + 1, wanted.len());
+            eprintln!("{} of {} objects done", index + 1, wanted.len());
         }
     }
     println!(
@@ -671,7 +845,7 @@ async fn upload(options: &UploadOptions) -> Result<()> {
     );
     if !failed.is_empty() {
         bail!(
-            "{} segments were not found with the recorded hash",
+            "{} objects were not found with the recorded hash",
             failed.len()
         );
     }
@@ -682,9 +856,7 @@ async fn upload(options: &UploadOptions) -> Result<()> {
 mod tests {
     use super::*;
     use carrack_backup_pack::encrypt_carrenc1_bytes;
-    use carrack_offsite::{BundleBuilder, BundleManifest};
-
-    const STREAM: &str = "stream-a";
+    use carrack_offsite::{BUNDLE_SCHEMA, BundleBuilder, BundleManifest};
 
     fn key(byte: u8) -> ArchiveMasterKey {
         ArchiveMasterKey::from_bytes([byte; 32])
@@ -697,36 +869,114 @@ mod tests {
             .collect()
     }
 
-    fn bundle(key_byte: u8, sequence: u64, contents: &[(&str, Option<&str>)]) -> Vec<u8> {
-        let bodies: Vec<_> = contents
-            .iter()
-            .map(|(_, text)| zstd::encode_all(text.unwrap_or("gone").as_bytes(), 3).expect("zstd"))
-            .collect();
-        let segments = contents
-            .iter()
-            .zip(&bodies)
-            .map(|((name, text), body)| ManifestSegment {
-                receipt_key: format!("receipts/{name}"),
-                segment_name: (*name).to_owned(),
-                uncompressed_sha256: hex::encode(Sha256::digest(text.unwrap_or("gone"))),
-                uncompressed_bytes: text.unwrap_or("gone").len() as u64,
-                stored_sha256: hex::encode(Sha256::digest(body)),
-                stored_bytes: body.len() as u64,
-                missing: text.is_none(),
-            })
-            .collect();
-        let manifest = BundleManifest::new(STREAM.to_owned(), sequence, segments);
-        let mut builder = BundleBuilder::new(manifest).expect("builder");
-        for ((_, text), body) in contents.iter().zip(&bodies) {
-            if text.is_some() {
-                builder
-                    .push(body, Sha256::digest(body).into())
-                    .expect("push");
-            }
+    const ARCHIVE: &str = "00112233445566778899aabbccddeeff";
+    /// Encoding of an object that the operator confirmed as lost.
+    const LOST: &str = "lost";
+
+    /// One manifest entry. `None` stands for an object confirmed as lost.
+    fn object(
+        name: &str,
+        encoding: &str,
+        original: &str,
+        stored: Option<Vec<u8>>,
+    ) -> (ManifestObject, Option<Vec<u8>>) {
+        let body = stored.as_deref().unwrap_or(original.as_bytes());
+        let object = ManifestObject {
+            name: name.to_owned(),
+            sha256: hex::encode(Sha256::digest(original)),
+            bytes: original.len() as u64,
+            encoding: encoding.to_owned(),
+            stored_sha256: hex::encode(Sha256::digest(body)),
+            stored_bytes: body.len() as u64,
+            discovered_at_ms: 1,
+            source_at_ms: None,
+            media_type: None,
+            missing: stored.is_none(),
+            slice: None,
+        };
+        (object, stored)
+    }
+
+    fn seal(
+        key_byte: u8,
+        sequence: u64,
+        replaces: Option<u64>,
+        contents: Vec<(ManifestObject, Option<Vec<u8>>)>,
+    ) -> Vec<u8> {
+        let (objects, bodies): (Vec<_>, Vec<_>) = contents.into_iter().unzip();
+        let mut builder = BundleBuilder::new(BundleManifest {
+            schema: BUNDLE_SCHEMA.to_owned(),
+            archive_id: ARCHIVE.to_owned(),
+            dataset_id: "data".to_owned(),
+            stream_id: Some("s".to_owned()),
+            sequence,
+            replaces,
+            objects,
+        })
+        .expect("builder");
+        for body in bodies.into_iter().flatten() {
+            builder
+                .push(&body, Sha256::digest(&body).into())
+                .expect("push");
         }
         encrypt_carrenc1_bytes(&key(key_byte), &builder.finish().expect("finish"))
             .expect("encrypt")
             .1
+    }
+
+    /// A bundle with objects given as name, encoding and original text.
+    fn bundle(
+        key_byte: u8,
+        sequence: u64,
+        replaces: Option<u64>,
+        contents: &[(&str, &str, &str)],
+    ) -> Vec<u8> {
+        let contents = contents
+            .iter()
+            .map(|(name, encoding, text)| match *encoding {
+                LOST => object(name, IDENTITY, text, None),
+                ZSTD => {
+                    let stored = zstd::encode_all(text.as_bytes(), 3).expect("zstd");
+                    object(name, ZSTD, text, Some(stored))
+                }
+                other => object(name, other, text, Some(text.as_bytes().to_vec())),
+            })
+            .collect();
+        seal(key_byte, sequence, replaces, contents)
+    }
+
+    /// A file from the first version of the format. It must stay restorable, and
+    /// the writer must keep making the same bytes. Never replace it.
+    #[test]
+    fn the_first_encrypted_bundle_stays_readable_and_reproducible() {
+        const GOLDEN: &[u8] = include_bytes!("../testdata/offsite-bundle-v1.carrenc1");
+        // One uncompressed block, so the bytes do not depend on the zstd version.
+        let frame = b"\x28\xb5\x2f\xfd\x20\x05\x29\x00\x00hello".to_vec();
+        let written = seal(
+            7,
+            3,
+            Some(2),
+            vec![
+                object("2026/12/a.txt", ZSTD, "hello", Some(frame)),
+                object("empty", IDENTITY, "", Some(Vec::new())),
+                object("gone", IDENTITY, "gone", None),
+                object("ticks", "acme-tick/v1", "a", Some(b"encoded".to_vec())),
+            ],
+        );
+        assert!(written == GOLDEN, "the writer changed");
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let files = temporary.path().join("files");
+        fs::create_dir(&files).expect("folder");
+        fs::write(files.join("bundle"), GOLDEN).expect("write");
+        let output = temporary.path().join("out");
+        let report = restore(&files, &output, &keys(&[7])).expect("restore");
+        let dataset = &report.datasets["data@s"];
+        assert_eq!(dataset.restored_objects, 2);
+        assert_eq!(dataset.lost_objects.len(), 1);
+        assert_eq!(dataset.not_decoded.len(), 1);
+        assert_eq!(dataset.archives[ARCHIVE].missing_bundles, ["1"]);
+        let restored = fs::read(output.join("files/data@s/2026/12/a.txt")).expect("object");
+        assert_eq!(restored, b"hello");
     }
 
     #[test]
@@ -737,33 +987,31 @@ mod tests {
         let write = |name: &str, bytes: &[u8]| fs::write(files.join(name), bytes).expect("write");
         // Two keys, a gap at 2, a damaged first attempt that sorts before the
         // valid one, and a file renamed by the browser.
-        let first = bundle(1, 1, &[("a", Some("alpha")), ("b", Some("beta"))]);
+        let first = bundle(1, 1, None, &[("a", ZSTD, "alpha"), ("b", ZSTD, "beta")]);
         let mut damaged = first.clone();
         *damaged.last_mut().expect("byte") ^= 1;
         write("s-1-a1.tar.carrenc1", &damaged);
         write("s-1-a2.tar.carrenc1", &first);
-        write(
-            "part-2/download (3)",
-            &bundle(2, 3, &[("c", Some("gamma")), ("d", None)]),
-        );
-        write(
-            "s-4-a1.tar.carrenc1",
-            &bundle(9, 4, &[("e", Some("epsilon"))]),
-        );
+        let third = [("c", ZSTD, "gamma"), ("d", LOST, "gone")];
+        write("part-2/download (3)", &bundle(2, 3, None, &third));
+        let unknown = bundle(9, 4, None, &[("e", ZSTD, "epsilon")]);
+        write("s-4-a1.tar.carrenc1", &unknown);
         write("s-5-a1.tar.carrenc1", &first[..40]);
         write("s-6-a1.tar.carrenc1", b"<html>quota exceeded</html>");
-        write("z.carrenc1", &bundle(1, 1, &[("a", Some("other"))]));
+        write("z.carrenc1", &bundle(1, 1, None, &[("f", ZSTD, "other")]));
         write("notes.txt", b"hello");
         let output = temporary.path().join("out");
         let report = restore(&files, &output, &keys(&[1, 2])).expect("restore");
-        let stream = &report.streams[STREAM];
+        let dataset = &report.datasets["data@s"];
+        let archive = &dataset.archives[ARCHIVE];
         assert_eq!(
-            (stream.restored_segments, stream.highest_bundle),
-            (3, 3),
+            (dataset.restored_objects, archive.highest_bundle),
+            (4, 3),
             "{report:?}"
         );
-        assert_eq!(stream.missing_bundles, [2]);
-        assert_eq!(stream.lost_segments, BTreeSet::from(["d".to_owned()]));
+        assert_eq!(archive.missing_bundles, ["2"]);
+        let gone = hex::encode(Sha256::digest("gone"));
+        assert_eq!(dataset.lost_objects, BTreeSet::from([label("d", &gone)]));
         assert_eq!(
             report.damaged_files.keys().collect::<Vec<_>>(),
             [
@@ -776,12 +1024,18 @@ mod tests {
             report.unknown_key_files["s-4-a1.tar.carrenc1"],
             key(9).key_id_hex()
         );
-        assert_eq!(report.conflicts, ["z.carrenc1: a"]);
+        // Both contents of number 1 are kept.
+        assert_eq!(report.conflicts, ["z.carrenc1: data@s/1"]);
         assert_eq!(report.other_files, ["notes.txt"]);
         assert!(report.has_gaps());
-        for (name, text) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
-            let restored = fs::read_to_string(output.join(STREAM).join(name)).expect("segment");
-            assert_eq!(restored, text);
+        for (name, text) in [
+            ("a", "alpha"),
+            ("b", "beta"),
+            ("c", "gamma"),
+            ("f", "other"),
+        ] {
+            let path = output.join("files/data@s").join(name);
+            assert_eq!(fs::read_to_string(path).expect("object"), text);
         }
         // A damaged leftover next to a valid copy is not a gap.
         for name in ["part-2/download (3)", "z.carrenc1"] {
@@ -794,50 +1048,107 @@ mod tests {
     }
 
     #[test]
+    fn restore_keeps_versions_nested_names_and_unknown_encodings() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let files = temporary.path().join("files");
+        fs::create_dir(&files).expect("folder");
+        let long = "n".repeat(300);
+        let first = [
+            ("2026/12/a.json", ZSTD, "one"),
+            ("empty", IDENTITY, ""),
+            ("plain.bin", IDENTITY, "bytes"),
+            ("ticks", "acme-tick/v1", "encoded"),
+            ("same", LOST, "kept"),
+            (long.as_str(), IDENTITY, "long"),
+        ];
+        // Bundle 4 takes over the retired bundle 2. `2026` is also a folder.
+        let fourth = [
+            ("2026/12/a.json", ZSTD, "two"),
+            ("2026", IDENTITY, "file"),
+            ("same", ZSTD, "kept"),
+        ];
+        let sixth = [("2026/12/a.json", IDENTITY, "three")];
+        fs::write(files.join("1"), bundle(1, 1, None, &first)).expect("write");
+        fs::write(files.join("2"), bundle(1, 4, Some(2), &fourth)).expect("write");
+        fs::write(files.join("3"), bundle(1, 9, None, &sixth)).expect("write");
+        let output = temporary.path().join("out");
+        let report = restore(&files, &output, &keys(&[1])).expect("restore");
+        let dataset = &report.datasets["data@s"];
+        assert_eq!(dataset.archives[ARCHIVE].missing_bundles, ["3", "5-8"]);
+        assert!(dataset.lost_objects.is_empty());
+        assert_eq!(dataset.restored_objects, 8, "{report:?}");
+        let read = |path: &Path| fs::read_to_string(path).expect("object");
+        let plain = output.join("files/data@s");
+        assert_eq!(read(&plain.join("plain.bin")), "bytes");
+        assert_eq!(read(&plain.join("empty")), "");
+        assert_eq!(read(&plain.join("same")), "kept");
+        // No version is preferred over another.
+        assert!(!exists(&plain.join("2026/12/a.json")));
+        let hash = |text: &str| hex::encode(Sha256::digest(text));
+        for text in ["one", "two", "three"] {
+            let path = output.join("versions/data@s").join(hash(text));
+            assert_eq!(read(&path.join("2026/12/a.json")), text);
+        }
+        assert_eq!(
+            dataset.names_with_versions,
+            BTreeSet::from(["2026/12/a.json".to_owned()])
+        );
+        // Names that do not work here are kept under another one.
+        assert_eq!(dataset.renamed.len(), 2);
+        for (name, text) in [(long.as_str(), "long"), ("2026", "file")] {
+            let place = &dataset.renamed[&label(name, &hash(text))];
+            assert_eq!(read(&output.join(place)), text);
+        }
+        // An unknown encoding is stored, reported and not called restored.
+        let encoded = hash("encoded");
+        assert_eq!(
+            dataset.not_decoded[&label("ticks", &encoded)],
+            "unknown encoding acme-tick/v1"
+        );
+        let stored = output.join("stored/data@s").join(&encoded).join(&encoded);
+        assert_eq!(read(&stored), "encoded");
+        assert!(report.has_gaps());
+        assert!(!exists(&output.join(".partial")));
+    }
+
+    #[test]
     fn backfill_accepts_only_the_recorded_bytes() {
         let root = tempfile::tempdir().expect("tempdir");
-        let segment = WantedSegment {
-            segment_name: "a.jsonl".to_owned(),
+        let object = WantedObject {
+            name: "a.jsonl".to_owned(),
             batch_task_id: "task-1".to_owned(),
-            uncompressed_sha256: hex::encode(Sha256::digest("alpha")),
-            uncompressed_bytes: 5,
+            sha256: hex::encode(Sha256::digest("alpha")),
+            bytes: 5,
         };
-        let reason = |segment: &WantedSegment| prepare(root.path(), segment).expect("read").err();
-        assert_eq!(reason(&segment).as_deref(), Some("missing"));
+        let reason = |object: &WantedObject| prepare(root.path(), object).expect("read").err();
+        assert_eq!(reason(&object).as_deref(), Some("missing"));
         let attempt = |name: &str, text: &str| {
             let folder = root.path().join("task-1").join(name);
             fs::create_dir_all(&folder).expect("folder");
             fs::write(folder.join("a.jsonl"), text).expect("write");
         };
         attempt("attempt-1", "alphX");
-        assert_eq!(reason(&segment).as_deref(), Some("mismatch"));
+        assert_eq!(reason(&object).as_deref(), Some("mismatch"));
         attempt("attempt-2", "alpha");
-        let prepared = prepare(root.path(), &segment)
-            .expect("read")
-            .expect("found");
+        let prepared = prepare(root.path(), &object).expect("read").expect("found");
         assert_eq!(zstd::decode_all(&*prepared.body).expect("zstd"), b"alpha");
         assert_eq!(
             carrack_offsite::parse_backfill_object_key(&prepared.key),
-            Some((
-                segment.uncompressed_sha256.as_str(),
-                prepared.sha256.as_str()
-            ))
+            Some((object.sha256.as_str(), prepared.sha256.as_str()))
         );
         // A repeated run produces the same object key.
-        let again = prepare(root.path(), &segment)
-            .expect("read")
-            .expect("found");
+        let again = prepare(root.path(), &object).expect("read").expect("found");
         assert_eq!(again.key, prepared.key);
     }
 
     #[test]
-    fn the_segment_list_is_validated() {
+    fn the_object_list_is_validated() {
         let root = tempfile::tempdir().expect("tempdir");
         let path = root.path().join("list.json");
         let row = |batch: &str, name: &str| {
             format!(
-                r#"[{{"results":[{{"segment_name":"{name}","batch_task_id":"{batch}",
-                    "uncompressed_sha256":"{}","uncompressed_bytes":5}}],"success":true}}]"#,
+                r#"[{{"results":[{{"name":"{name}","batch_task_id":"{batch}",
+                    "sha256":"{}","bytes":5}}],"success":true}}]"#,
                 "a".repeat(64)
             )
         };

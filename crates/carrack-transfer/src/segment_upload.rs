@@ -569,6 +569,7 @@ async fn upload_one(
         .state_directory
         .join(format!("{}.zst.partial", source.segment));
     compress(&source_path, &staging_path, config.compression_level)?;
+    verify_encoding(&staging_path, source)?;
     let (compressed_bytes, compressed_sha256) = hash_file(&staging_path)?;
     let shard = source
         .segment
@@ -894,8 +895,26 @@ fn compress(source: &Path, destination: &Path, level: i32) -> Result<(), Error> 
     Ok(())
 }
 
+/// Decodes the staged file and compares it with the original size and SHA-256.
+///
+/// Later checks only compare stored bytes, so a bad encoding must be found here,
+/// while the original still exists. A wrong staging file is removed.
+fn verify_encoding(staged: &Path, source: &ArtifactReceipt) -> Result<(), Error> {
+    let decoded = zstd::stream::Decoder::new(File::open(staged)?)
+        .and_then(|decoder| hash_reader(decoder.take(source.bytes.saturating_add(1))));
+    if matches!(&decoded, Ok((bytes, sha256)) if *bytes == source.bytes && *sha256 == source.sha256)
+    {
+        return Ok(());
+    }
+    fs::remove_file(staged)?;
+    Err(Error::EncodingMismatch(source.segment.clone()))
+}
+
 fn hash_file(path: &Path) -> Result<(u64, String), Error> {
-    let mut file = File::open(path)?;
+    Ok(hash_reader(File::open(path)?)?)
+}
+
+fn hash_reader(mut file: impl std::io::Read) -> std::io::Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut bytes = 0_u64;
     let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
@@ -905,9 +924,7 @@ fn hash_file(path: &Path) -> Result<(u64, String), Error> {
             break;
         }
         hasher.update(&buffer[..read]);
-        bytes = bytes
-            .checked_add(u64::try_from(read).expect("usize fits u64"))
-            .ok_or(Error::CounterOverflow)?;
+        bytes += u64::try_from(read).expect("usize fits u64");
     }
     Ok((bytes, hex::encode(hasher.finalize())))
 }
@@ -1043,6 +1060,9 @@ pub enum Error {
     /// Existing local upload-set receipt conflicts with the current set.
     #[error("existing upload-set receipt conflicts with current membership")]
     ConflictingUploadSet,
+    /// The encoded segment does not decode to the original bytes.
+    #[error("encoded segment {0} does not decode to the original")]
+    EncodingMismatch(String),
     /// Remote upload-set manifest did not read back byte-identically.
     #[error("remote upload-set manifest failed exact readback verification")]
     RemoteUploadSetIntegrity,
@@ -1058,6 +1078,7 @@ impl Error {
                 | Self::InvalidSourceDigest(_)
                 | Self::ConflictingUploadReceipt(_)
                 | Self::CompressedFileChanged
+                | Self::EncodingMismatch(_)
                 | Self::RemoteKeyConflict { .. }
         ) || matches!(self, Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
     }
@@ -1087,6 +1108,7 @@ impl Error {
             Self::ConflictingUploadReceipt(_) => "segment_upload_receipt_conflict",
             Self::CounterOverflow => "segment_upload_counter_overflow",
             Self::CompressedFileChanged => "segment_upload_staging_changed",
+            Self::EncodingMismatch(_) => "segment_upload_encoding_mismatch",
             Self::Io(_) | Self::Http(_) | Self::S3(_) => "segment_upload_io_failed",
         }
     }
@@ -1123,6 +1145,9 @@ impl Error {
             }
             Self::CounterOverflow => "segment upload accounting overflowed",
             Self::CompressedFileChanged => "compressed staging changed before upload",
+            Self::EncodingMismatch(_) => {
+                "the encoded segment does not decode to the original; nothing was published"
+            }
             Self::Io(_) | Self::Http(_) | Self::S3(_) => "segment upload I/O failed",
         }
     }
@@ -1166,6 +1191,42 @@ mod tests {
         let decoded = zstd::stream::decode_all(File::open(compressed).expect("open compressed"))
             .expect("decode");
         assert_eq!(decoded, b"exact bytes\n".repeat(1024));
+    }
+
+    #[test]
+    fn a_bad_encoding_or_a_changed_source_is_not_published() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let staged = temporary.path().join("staged");
+        let original = b"exact bytes\n".repeat(1024);
+        let receipt = |bytes: &[u8]| ArtifactReceipt {
+            schema: "test/v1".to_owned(),
+            segment: "segment".to_owned(),
+            sha256: hex::encode(Sha256::digest(bytes)),
+            bytes: bytes.len() as u64,
+            records: 1,
+            opened_at_ns: 1,
+            sealed_at_ns: 2,
+        };
+        let encoded = zstd::stream::encode_all(original.as_slice(), 3).expect("encode");
+        fs::write(&staged, &encoded).expect("write");
+        verify_encoding(&staged, &receipt(&original)).expect("valid");
+        assert!(staged.exists());
+        // The source changed between hashing and encoding.
+        let mut other = original.clone();
+        other[5] ^= 1;
+        let error = verify_encoding(&staged, &receipt(&other)).expect_err("changed");
+        assert!(error.is_source_specific());
+        assert_eq!(error.code(), "segment_upload_encoding_mismatch");
+        assert!(!staged.exists());
+        // The encoder wrote a truncated frame, or more than the original.
+        for stored in [
+            encoded[..encoded.len() - 4].to_vec(),
+            zstd::stream::encode_all([original.as_slice(), b"x"].concat().as_slice(), 3)
+                .expect("encode"),
+        ] {
+            fs::write(&staged, stored).expect("write");
+            assert!(verify_encoding(&staged, &receipt(&original)).is_err());
+        }
     }
 
     #[test]

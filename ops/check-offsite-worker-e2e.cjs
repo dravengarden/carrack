@@ -29,7 +29,13 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const PEAK_LIMIT = 100 * MIB;
 const STREAM = "hyperliquid-realtime-test";
+const DATASET = "market-data-test";
+const OWNER = `${DATASET}@${STREAM}`;
+const SINK = "google-test";
 const FOLDER = "offsite-test-folder-0001";
+const FOLDER_2 = "offsite-test-folder-0002";
+/** Raw bucket names and their bindings. */
+const BUCKETS = { "raw-asia": "RAW_ASIA", "raw-europe": "RAW_EUROPE" };
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 /** Loads Miniflare with a small V8 heap, so garbage cannot hide in a large one. */
@@ -210,7 +216,7 @@ class Lab {
     this.google = new FakeGoogle();
     this.keys = { 1: randomBytes(32) };
     this.variables = { OFFSITE_ENABLED: "true" };
-    this.segments = new Map();
+    this.objects = new Map();
     this.heapMiB = 48;
   }
 
@@ -236,16 +242,18 @@ class Lab {
       scriptPath: entry,
       modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"] }],
       d1Databases: ["OFFSITE_DB", "CONTROL_DB"],
-      r2Buckets: ["RAW_SEGMENTS", "BACKFILL_SEGMENTS"],
+      r2Buckets: [...Object.values(BUCKETS), "BACKFILL_OBJECTS"],
       d1Persist: join(this.directory, "d1"),
       r2Persist: join(this.directory, "r2"),
       bindings: {
-        OFFSITE_BUNDLE_MIB: "32",
-        OFFSITE_GOOGLE_FOLDER_ID: FOLDER,
+        OFFSITE_BUNDLE_MIB: "28",
+        OFFSITE_SINKS: { [SINK]: { kind: "google", folder_id: FOLDER } },
+        OFFSITE_DATASETS: { [DATASET]: { sinks: [SINK] } },
+        OFFSITE_BUCKETS: BUCKETS,
         OFFSITE_GOOGLE_TEST_ORIGIN: this.google.origin,
         OFFSITE_ACTIVE_KEY: String(Math.max(...numbers)),
-        OFFSITE_KEY_FINGERPRINTS: JSON.stringify(
-          Object.fromEntries(numbers.map((number) => [number, this.fingerprint(number)])),
+        OFFSITE_KEY_FINGERPRINTS: Object.fromEntries(
+          numbers.map((number) => [number, this.fingerprint(number)]),
         ),
         GOOGLE_CLIENT_ID: "test-client",
         GOOGLE_CLIENT_SECRET: "test-client-secret",
@@ -260,12 +268,22 @@ class Lab {
     await this.google.start();
     await this.connect();
     await execute(this.db, fs.readFileSync(join(root, "apps/offsite-worker/migrations/0001_offsite.sql"), "utf8"));
-    const migration = fs.readFileSync(
-      join(root, "apps/control-worker/migrations/0098_segment_stream_materialization.sql"),
-      "utf8",
-    );
-    const table = migration.match(/CREATE TABLE segment_stream_receipts \([\s\S]*?\n\);/)[0];
-    await execute(this.control, table.replace(/ REFERENCES \w+\(\w+\)/g, ""));
+    // The real Control tables, without references to tables that are not needed.
+    for (const [file, table] of [
+      ["0003_incremental_catalog", "datasets"],
+      ["0083_sui_checkpoint_batch_materialization", "materialization_obligations"],
+      ["0098_segment_stream_materialization", "segment_stream_sources"],
+      ["0098_segment_stream_materialization", "segment_stream_receipts"],
+    ]) {
+      const migration = fs.readFileSync(join(root, `apps/control-worker/migrations/${file}.sql`), "utf8");
+      const sql = migration.match(new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\n\\);`))[0];
+      await execute(
+        this.control,
+        sql.replace(/,\s*FOREIGN KEY \([^)]*\)\s*REFERENCES \w+\([^)]*\)/g, "").replace(/ REFERENCES \w+\(\w+\)/g, ""),
+      );
+    }
+    await this.addDataset(DATASET);
+    await this.addStream(STREAM);
     return this;
   }
 
@@ -274,8 +292,8 @@ class Lab {
     this.miniflare = new Miniflare(this.options());
     this.db = await this.miniflare.getD1Database("OFFSITE_DB");
     this.control = await this.miniflare.getD1Database("CONTROL_DB");
-    this.raw = await this.miniflare.getR2Bucket("RAW_SEGMENTS");
-    this.backfill = await this.miniflare.getR2Bucket("BACKFILL_SEGMENTS");
+    this.raw = await this.miniflare.getR2Bucket(BUCKETS["raw-asia"]);
+    this.backfill = await this.miniflare.getR2Bucket("BACKFILL_OBJECTS");
     this.worker = await this.miniflare.getWorker();
   }
 
@@ -289,20 +307,56 @@ class Lab {
     this.google.stop();
   }
 
-  /** Records one segment like Control does. */
-  async record(name, size, { inRaw = true, age = 0, key = name, stream = STREAM } = {}) {
+  addDataset(dataset, status = "active") {
+    return this.control
+      .prepare("INSERT INTO datasets VALUES (?1, 'source', ?1, 'test', '{}', 1, ?2, 1, 1)")
+      .bind(dataset, status).run();
+  }
+
+  addStream(stream, { dataset = DATASET, bucket = "raw-asia" } = {}) {
+    return this.control
+      .prepare(`INSERT INTO segment_stream_sources VALUES (?1, ?2, 'test', 'executor', 1, ?3,
+        'SEGMENT_STREAM_R2_FIXTURE', 'catalog', ?1, ?1, 10, NULL, 0, 'active', NULL, 1, 1)`)
+      .bind(stream, dataset, bucket).run();
+  }
+
+  /** Records one object like Control does. `bucket` is the recorded bucket. */
+  async record(id, size, options = {}) {
+    const { inRaw = true, age = 0, key = id, stream = STREAM, bucket, name = `${id}.jsonl` } = options;
     // Random data does not compress, so the stored size is about `size`.
     const plain = randomBytes(size);
     const stored = zlib.zstdCompressSync(plain);
-    const segment = { name: `${name}.jsonl`, key: `live/${name}.jsonl.zst`, plain, stored };
-    this.segments.set(segment.name, segment);
-    if (inRaw) await this.raw.put(segment.key, stored);
+    const object = { name, key: `live/${id}.jsonl.zst`, plain, stored };
+    this.objects.set(name, object);
+    if (inRaw) {
+      const raw = bucket ? await this.miniflare.getR2Bucket(BUCKETS[bucket]) : this.raw;
+      await raw.put(object.key, stored);
+    }
     await this.control
       .prepare("INSERT INTO segment_stream_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .bind(stream, `receipts/${key}.json`, sha256(key), segment.name, segment.key,
-        sha256(plain), plain.length, sha256(stored), stored.length, `batch-${name}`, Date.now() - age)
+      .bind(stream, `receipts/${key}.json`, sha256(key), name, object.key,
+        sha256(plain), plain.length, sha256(stored), stored.length, `batch-${id}`, Date.now() - age)
       .run();
-    return segment;
+    if (bucket) await this.recordBucket(`batch-${id}`, bucket);
+    return object;
+  }
+
+  recordBucket(batch, bucket) {
+    return this.control
+      .prepare(`INSERT INTO materialization_obligations VALUES (?, 1, 'segment_upload_set', 'accepted',
+        ?, 'reference', NULL, ?, 1, 1, 1, NULL)`)
+      .bind(batch, bucket, sha256(batch)).run();
+  }
+
+  /** Uploads an object like Hawk does: compressed again, so the bytes differ. */
+  async hawkUpload({ plain }, padding = 0) {
+    const frame = zlib.zstdCompressSync(plain, { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+    // A skippable frame makes the stored file larger without changing its content.
+    const skippable = Buffer.alloc(8 + padding);
+    skippable.writeUInt32LE(0x184d2a50, 0);
+    skippable.writeUInt32LE(padding, 4);
+    const stored = Buffer.concat(padding ? [frame, skippable] : [frame]);
+    await this.backfill.put(`objects/${sha256(plain)}/${sha256(stored)}`, stored);
   }
 
   async tick() {
@@ -328,14 +382,16 @@ class Lab {
     return this.db.prepare(sql).first();
   }
 
-  bundle(sequence) {
-    return this.one(`SELECT * FROM bundles WHERE sequence = ${sequence}`);
+  /** A bundle of the first stream and its copy in the first sink. */
+  bundle(sequence, sink = SINK) {
+    return this.one(`SELECT * FROM bundle_copies JOIN bundles USING (stream, sequence)
+      WHERE stream = 1 AND sequence = ${sequence} AND sink_id = '${sink}'`);
   }
 
   /** Makes everything due now, as if time had passed. */
   async later() {
-    await this.run("UPDATE segments SET next_try_at_ms = 0, available_at_ms = 1");
-    await this.run("UPDATE bundles SET next_try_at_ms = 0");
+    await this.run("UPDATE objects SET next_try_at_ms = 0, available_at_ms = 1");
+    await this.run("UPDATE bundle_copies SET next_try_at_ms = 0");
   }
 
   /** Forces a new import scan on the next run. */
@@ -357,20 +413,35 @@ class Lab {
       encoding: "utf8",
     });
     const restored = new Map();
-    const directory = join(output, STREAM);
-    for (const name of fs.existsSync(directory) ? fs.readdirSync(directory) : []) {
-      restored.set(name, fs.readFileSync(join(directory, name)));
+    const directory = join(output, "files");
+    const entries = fs.existsSync(directory) ? fs.readdirSync(directory, { recursive: true, withFileTypes: true }) : [];
+    for (const entry of entries.filter((entry) => entry.isFile())) {
+      const path = join(entry.parentPath, entry.name);
+      // Without the dataset folder.
+      restored.set(path.slice(directory.length + 1).replace(/^[^/]+\//, ""), fs.readFileSync(path));
     }
-    return { report: JSON.parse(fs.readFileSync(join(output, "REPORT.json"))), restored };
+    return { report: JSON.parse(fs.readFileSync(join(output, "REPORT.json"))), restored, output };
+  }
+
+  /** The bundle numbers in a restore report. */
+  archive(report, owner = OWNER) {
+    const archives = Object.values(report.datasets[owner].archives);
+    assert.equal(archives.length, 1);
+    return archives[0];
   }
 
   assertRestores(names) {
     const { restored } = this.restore();
     assert.deepEqual([...restored.keys()].sort(), [...names].sort());
     for (const name of names) {
-      assert.ok(restored.get(name).equals(this.segments.get(name).plain), name);
+      assert.ok(restored.get(name).equals(this.objects.get(name).plain), name);
     }
   }
+}
+
+/** The report's name for one version of an object. */
+function label({ name, plain }) {
+  return `${name} (${sha256(plain)})`;
 }
 
 async function execute(database, sql) {
@@ -379,12 +450,15 @@ async function execute(database, sql) {
 }
 
 async function control(lab) {
-  const rows = await lab.control.prepare("SELECT * FROM segment_stream_receipts ORDER BY 1, 2").all();
-  const objects = [];
-  for (const bucket of [lab.raw, lab.backfill]) {
-    objects.push((await bucket.list()).objects.map(({ key, etag }) => [key, etag]));
+  const rows = [];
+  for (const table of ["datasets", "segment_stream_sources", "segment_stream_receipts", "materialization_obligations"]) {
+    rows.push((await lab.control.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all()).results);
   }
-  return sha256(JSON.stringify([rows.results, objects]));
+  for (const binding of [...Object.values(BUCKETS), "BACKFILL_OBJECTS"]) {
+    const bucket = await lab.miniflare.getR2Bucket(binding);
+    rows.push((await bucket.list()).objects.map(({ key, etag }) => [key, etag]));
+  }
+  return sha256(JSON.stringify(rows));
 }
 
 /** Samples V8 heap, external buffers and Wasm memory through the inspector. */
@@ -449,9 +523,9 @@ function cpuMilliseconds() {
 
 const tests = {
   async "a full bundle fits the Worker limits and restores"(lab) {
-    // Ten segments of 3.2 MiB: the largest bundle that 32 MiB allows.
-    for (let index = 0; index < 10; index += 1) await lab.record(`s${index}`, 3.19 * MIB);
-    await lab.record("extra", 3.19 * MIB, { age: HOUR });
+    // Ten objects of 2.8 MiB: the largest bundle that 28 MiB allows.
+    for (let index = 0; index < 10; index += 1) await lab.record(`s${index}`, 2.79 * MIB);
+    await lab.record("extra", 2.79 * MIB, { age: HOUR });
     const before = await control(lab);
     lab.google.delay = 50;
     const stop = await sampleMemory(lab.miniflare);
@@ -465,8 +539,8 @@ const tests = {
     assert.equal(state.lease_owner, null);
     const bundle = await lab.bundle(1);
     assert.equal(bundle.state, "verified");
-    assert.ok(bundle.plaintext_bytes > 31 * MIB, `${bundle.plaintext_bytes}`);
-    assert.ok(bundle.plaintext_bytes <= 32 * MIB);
+    assert.ok(bundle.plaintext_bytes > 27 * MIB, `${bundle.plaintext_bytes}`);
+    assert.ok(bundle.plaintext_bytes <= 28 * MIB);
     const result = {
       plaintextMiB: bundle.plaintext_bytes / MIB,
       peakIsolateMiB: peak / MIB,
@@ -484,29 +558,37 @@ const tests = {
     await lab.later();
     await lab.tick();
     assert.equal((await lab.bundle(2)).state, "verified");
-    lab.assertRestores(lab.segments.keys());
+    lab.assertRestores(lab.objects.keys());
     assert.deepEqual(await lab.alerts(), []);
   },
 
-  async "one segment as large as a bundle fits the memory limit"(lab) {
+  async "one object as large as a bundle fits the memory limit"(lab) {
     // Miniflare's own R2 needs more heap than the Worker for such an object.
     lab.heapMiB = 256;
     await lab.restart();
-    await lab.record("large", 31.9 * MIB);
-    await lab.record("too-large", 32 * MIB, { age: HOUR });
+    const large = await lab.record("large", 27.9 * MIB);
+    await lab.record("too-large", 28 * MIB, { age: HOUR });
     lab.google.delay = 50;
     const stop = await sampleMemory(lab.miniflare);
     assert.equal((await lab.tick()).last_error, null);
     // The first run waits for a full bundle or for 24 hours.
     await lab.later();
     assert.equal((await lab.tick()).last_error, null);
-    const { peak } = stop();
-    console.log(`  large segment: ${(peak / MIB).toFixed(1)} MiB`);
-    assert.ok(peak <= PEAK_LIMIT, "peak isolate memory is above 100 MiB");
     assert.equal((await lab.bundle(1)).state, "verified");
-    const left = await lab.one("SELECT source FROM segments WHERE segment_name = 'too-large.jsonl'");
+    const left = await lab.one("SELECT source FROM objects WHERE name = 'too-large.jsonl'");
     assert.equal(left.source, "unusable");
     assert.deepEqual(await lab.alerts(), ["offsite_backup_overdue"]);
+    // The replacement is as large as any bundle may be.
+    await lab.raw.delete(large.key);
+    await lab.hawkUpload(large, 4 * MIB);
+    await lab.run("UPDATE bundle_copies SET state = 'pending'");
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    const { peak } = stop();
+    const replacement = await lab.bundle(2);
+    assert.equal(replacement.state, "verified");
+    assert.ok(replacement.plaintext_bytes > 31.8 * MIB && replacement.plaintext_bytes <= 32 * MIB);
+    console.log(`  large object: ${(peak / MIB).toFixed(1)} MiB`);
+    assert.ok(peak <= PEAK_LIMIT, "peak isolate memory is above 100 MiB");
     lab.assertRestores(["large.jsonl"]);
   },
 
@@ -516,10 +598,10 @@ const tests = {
     await lab.restart();
     await lab.tick();
     assert.deepEqual(lab.google.requests, []);
-    assert.equal(await lab.one("SELECT 1 FROM segments"), null);
+    assert.equal(await lab.one("SELECT 1 FROM objects"), null);
     assert.deepEqual(await lab.alerts(), []);
     for (const variables of [
-      { OFFSITE_KEY_FINGERPRINTS: JSON.stringify({ 1: "0".repeat(16) }) },
+      { OFFSITE_KEY_FINGERPRINTS: { 1: "0".repeat(16) } },
       { OFFSITE_KEY_1: keyText(2, lab.keys[1]) },
       { OFFSITE_KEY_1: "" },
       { OFFSITE_ACTIVE_KEY: "2" },
@@ -554,7 +636,6 @@ const tests = {
       }],
       ["id", (_, { json }) => json(500, {})],
       ["session", (_, { json }) => json(403, {})],
-      ["token", (_, { json }) => json(500, {})],
       // The download ends early.
       ["download", (_, { response }) => {
         const file = [...lab.google.files.values()].at(-1);
@@ -600,7 +681,7 @@ const tests = {
     assert.equal((await lab.tick()).last_error, null);
     const bundle = await lab.bundle(1);
     assert.deepEqual([bundle.state, bundle.failures, bundle.attempt], ["verified", 0, faults.length + 1]);
-    assert.ok(lab.google.files.get(bundle.file_id).name.endsWith(`-a${faults.length + 1}.tar.carrenc1`));
+    assert.ok(lab.google.files.get(bundle.remote_id).name.endsWith(`-a${faults.length + 1}.tar.carrenc1`));
     // Leftover files do not disturb a restore.
     lab.assertRestores(["a.jsonl"]);
     assert.deepEqual(await lab.alerts(), []);
@@ -616,7 +697,9 @@ const tests = {
       return true;
     };
     await lab.tick();
+    // Google being away is not a failure of the waiting object.
     assert.deepEqual(await lab.alerts(), ["offsite_google_unavailable"]);
+    assert.equal((await lab.one("SELECT failures FROM objects")).failures, 0);
     lab.google.fault = undefined;
     await lab.later();
     await lab.tick();
@@ -638,13 +721,14 @@ const tests = {
       if (call.kind === "quota") await lab.run("UPDATE worker_state SET lease_owner = 'other'");
       return false;
     };
-    await lab.run("UPDATE worker_state SET google_checked_at_ms = 0");
+    await lab.run("UPDATE sinks SET checked_at_ms = 0");
     await lab.tick();
     assert.equal(await lab.bundle(1), null);
-    const untouched = await lab.one("SELECT failures, last_error FROM segments");
+    const untouched = await lab.one("SELECT failures, last_error FROM objects");
     assert.deepEqual(untouched, { failures: 0, last_error: null });
-    assert.equal((await lab.one("SELECT google_checked_at_ms AS at FROM worker_state")).at, 0);
-    await lab.run("UPDATE worker_state SET lease_expires_at_ms = 1, google_checked_at_ms = 9e12");
+    assert.equal((await lab.one("SELECT checked_at_ms AS at FROM sinks")).at, 0);
+    await lab.run("UPDATE worker_state SET lease_expires_at_ms = 1");
+    await lab.run("UPDATE sinks SET checked_at_ms = 9e12");
     // The lease is lost during the read-back.
     lab.google.fault = async (call) => {
       if (call.kind === "download") await lab.run("UPDATE worker_state SET lease_owner = 'other'");
@@ -678,7 +762,7 @@ const tests = {
     await lab.record("b", 1000);
     await lab.rescan();
     await lab.tick();
-    await lab.run("UPDATE segments SET available_at_ms = 1");
+    await lab.run("UPDATE objects SET available_at_ms = 1");
     await lab.tick();
     assert.equal((await lab.bundle(2)).state, "verified");
     assert.equal((await lab.bundle(1)).state, "pending");
@@ -703,35 +787,35 @@ const tests = {
     for (const [index, action] of damage.entries()) {
       const before = await lab.bundle(1);
       assert.equal(before.state, "verified");
-      action(lab.google.files.get(before.file_id));
+      action(lab.google.files.get(before.remote_id));
       // Not due yet.
       await lab.tick();
       assert.equal((await lab.bundle(1)).state, "verified");
-      await lab.run(`UPDATE bundles SET checked_at_ms = ${Date.now() - 91 * DAY}`);
+      await lab.run(`UPDATE bundle_copies SET checked_at_ms = ${Date.now() - 91 * DAY}`);
       await lab.tick();
       assert.equal((await lab.bundle(1)).state, "pending", `${index}`);
       assert.deepEqual(await lab.alerts(), ["offsite_verification_failed"]);
       await lab.tick();
       const after = await lab.bundle(1);
       assert.equal(after.state, "verified");
-      assert.notEqual(after.file_id, before.file_id);
+      assert.notEqual(after.remote_id, before.remote_id);
       // Control asks only every five minutes, so the alert outlives the repair.
       assert.deepEqual(await lab.alerts(), ["offsite_verification_failed"]);
-      await lab.run("UPDATE bundles SET damaged_at_ms = 1 WHERE damaged_at_ms IS NOT NULL");
+      await lab.run("UPDATE bundle_copies SET damaged_at_ms = 1 WHERE damaged_at_ms IS NOT NULL");
       assert.deepEqual(await lab.alerts(), []);
     }
     // A healthy re-read only renews the check time.
     const before = await lab.bundle(1);
-    await lab.run(`UPDATE bundles SET checked_at_ms = ${Date.now() - 98 * DAY}`);
+    await lab.run(`UPDATE bundle_copies SET checked_at_ms = ${Date.now() - 98 * DAY}`);
     assert.deepEqual(await lab.alerts(), ["offsite_verification_failed"]);
     await lab.tick();
     const after = await lab.bundle(1);
     assert.ok(after.checked_at_ms > Date.now() - HOUR);
-    assert.equal(after.file_id, before.file_id);
+    assert.equal(after.remote_id, before.remote_id);
     lab.assertRestores(["a.jsonl", "b.jsonl"]);
   },
 
-  async "segments gone from raw are taken from the Hawk upload"(lab) {
+  async "objects gone from raw are taken from the Hawk upload"(lab) {
     const old = await lab.record("old", 1000, { inRaw: false, age: 60 * DAY });
     const wrong = await lab.record("wrong", 1000, { age: 60 * DAY });
     await lab.raw.put(wrong.key, randomBytes(wrong.stored.length));
@@ -742,20 +826,15 @@ const tests = {
       await lab.tick();
     }
     const sources = () => lab.db
-      .prepare("SELECT segment_name, source FROM segments ORDER BY 1").all()
+      .prepare("SELECT name, source FROM objects ORDER BY 1").all()
       .then(({ results }) => results.map(({ source }) => source));
     assert.deepEqual(await sources(), ["raw", "absent", "absent"]);
     // Old data that waits for Hawk is expected and not an alert.
     assert.deepEqual(await lab.alerts(), []);
-    const upload = async ({ plain }) => {
-      // Hawk compresses again, so the bytes differ from the original object.
-      const stored = zlib.zstdCompressSync(plain, { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
-      await lab.backfill.put(`segments/${sha256(plain)}/${sha256(stored)}`, stored);
-    };
-    await upload(old);
+    await lab.hawkUpload(old);
     // Backfill that does not progress is reported even while live data does.
     await lab.tick();
-    await lab.run("UPDATE segments SET available_at_ms = 1, next_try_at_ms = 9e12 WHERE source = 'backfill'");
+    await lab.run("UPDATE objects SET available_at_ms = 1, next_try_at_ms = 9e12 WHERE source = 'backfill'");
     assert.ok((await lab.alerts()).includes("offsite_backup_overdue"));
     await lab.backfill.put("notes.txt", "ignored");
     await lab.tick();
@@ -763,62 +842,65 @@ const tests = {
     await lab.tick();
     assert.deepEqual(await sources(), ["raw", "backfill", "absent"]);
     lab.assertRestores(["new.jsonl", "old.jsonl"]);
-    await upload(wrong);
+    await lab.hawkUpload(wrong);
     await lab.tick();
     await lab.later();
     await lab.tick();
     // Exists nowhere and never had a bundle: the restore must still report it.
-    await lab.record("gone", 1000, { inRaw: false, age: 60 * DAY });
+    const gone = await lab.record("gone", 1000, { inRaw: false, age: 60 * DAY });
     await lab.rescan();
     await lab.tick();
     await lab.later();
     await lab.tick();
-    await lab.run("UPDATE segments SET source = 'lost' WHERE segment_name = 'gone.jsonl' AND source = 'absent'");
+    await lab.run("UPDATE objects SET source = 'lost' WHERE name = 'gone.jsonl' AND source = 'absent'");
     await lab.tick();
     const { report } = lab.restore();
-    assert.deepEqual(report.streams[STREAM].lost_segments, ["gone.jsonl"]);
+    assert.deepEqual(report.datasets[OWNER].lost_objects, [label(gone)]);
     lab.assertRestores(["new.jsonl", "old.jsonl", "wrong.jsonl"]);
     assert.deepEqual(await lab.alerts(), []);
   },
 
-  async "a segment that exists nowhere can be confirmed as lost"(lab) {
+  async "an object that exists nowhere can be confirmed as lost"(lab) {
     const a = await lab.record("a", 1000);
     await lab.record("b", 1000);
     await lab.tick();
     await lab.later();
     await lab.tick();
-    const { file_id } = await lab.bundle(1);
-    lab.google.files.delete(file_id);
+    lab.google.files.delete((await lab.bundle(1)).remote_id);
     await lab.raw.delete(a.key);
-    await lab.run("UPDATE bundles SET checked_at_ms = 1");
-    for (let run = 0; run < 3; run += 1) await lab.tick();
-    assert.equal((await lab.bundle(1)).last_error, "segment_absent");
+    await lab.run("UPDATE bundle_copies SET checked_at_ms = 1");
+    for (let run = 0; run < 3; run += 1) assert.equal((await lab.tick()).last_error, null);
+    // Waiting for an object is not a failure, but the damage stays reported.
+    const waiting = await lab.bundle(1);
+    assert.deepEqual([waiting.last_error, waiting.failures], ["object_missing_or_damaged", 1]);
     assert.ok((await lab.alerts()).includes("offsite_verification_failed"));
     // Other bundles continue.
     await lab.record("c", 1000);
     await lab.rescan();
     await lab.tick();
-    await lab.run("UPDATE segments SET available_at_ms = 1");
+    await lab.run("UPDATE objects SET available_at_ms = 1");
     await lab.tick();
     assert.equal((await lab.bundle(2)).state, "verified");
-    await lab.run("UPDATE segments SET source = 'lost' WHERE segment_name = 'a.jsonl'");
-    await lab.later();
+    await lab.run("UPDATE objects SET source = 'lost' WHERE name = 'a.jsonl'");
     await lab.tick();
-    assert.equal((await lab.bundle(1)).state, "verified");
+    // The bundle never changes: a new one takes over what is left.
+    assert.equal((await lab.bundle(1)).state, "retired");
+    const replacement = await lab.bundle(3);
+    assert.deepEqual([replacement.state, replacement.replaces], ["verified", 1]);
     const { report } = lab.restore();
-    assert.deepEqual(report.streams[STREAM].lost_segments, ["a.jsonl"]);
-    assert.deepEqual(report.streams[STREAM].missing_bundles, []);
+    assert.deepEqual(report.datasets[OWNER].lost_objects, [label(a)]);
+    assert.deepEqual(lab.archive(report), { highest_bundle: 3, missing_bundles: [] });
     lab.assertRestores(["b.jsonl", "c.jsonl"]);
   },
 
-  async "segments recorded out of order are imported"(lab) {
+  async "objects recorded out of order are imported"(lab) {
     // More than one page, and a late key that sorts before all others.
     for (let index = 0; index < 1100; index += 1) {
       await lab.record(`s${String(index).padStart(5, "0")}`, 10, { age: 2 * HOUR, inRaw: false });
     }
     for (let run = 0; run < 3; run += 1) await lab.tick();
     await lab.record("late", 10, { key: "a-sorts-first" });
-    const count = () => lab.one("SELECT COUNT(*) AS count FROM segments").then((row) => row.count);
+    const count = () => lab.one("SELECT COUNT(*) AS count FROM objects").then((row) => row.count);
     assert.equal(await count(), 1100);
     await lab.tick();
     assert.equal(await count(), 1100);
@@ -836,19 +918,196 @@ const tests = {
     assert.ok((await lab.alerts()).includes("offsite_backup_overdue"));
   },
 
-  async "all streams are scanned in turn"(lab) {
+  async "all streams are scanned in turn and a bad one is skipped"(lab) {
     const streams = ["a-idle", "b-busy", "c-busy"];
-    for (const stream of streams) await lab.record(stream, 10, { stream, inRaw: false, age: 2 * HOUR });
+    for (const stream of streams) {
+      await lab.addStream(stream);
+      await lab.record(stream, 10, { stream, inRaw: false, age: 2 * HOUR });
+    }
     for (let round = 0; round < 2; round += 1) {
       for (let run = 0; run < 4; run += 1) await lab.tick();
       const { results } = await lab.db.prepare("SELECT scan_completed_at_ms AS at FROM streams").all();
-      assert.equal(results.length, 3);
+      assert.equal(results.length, 4);
       assert.ok(results.every(({ at }) => at > Date.now() - HOUR), JSON.stringify(results));
       // Every scan took longer than an hour.
       await lab.run("UPDATE streams SET scan_started_at_ms = 1, scan_completed_at_ms = 2 + rowid");
     }
-    const count = await lab.one("SELECT COUNT(*) AS count FROM segments");
-    assert.equal(count.count, 3);
+    assert.equal((await lab.one("SELECT COUNT(*) AS count FROM objects")).count, 3);
+    // Two rows with one name cannot come from Control. Such a page fails.
+    await lab.run(`CREATE TRIGGER broken BEFORE UPDATE OF scan_cursor ON streams
+      WHEN NEW.stream_id = 'b-busy' AND NEW.scan_cursor <> '' BEGIN SELECT RAISE(ABORT, 'bad page'); END`);
+    const errors = [];
+    for (let run = 0; run < 4; run += 1) errors.push((await lab.tick()).last_error);
+    assert.equal(errors.filter(Boolean).length, 1, JSON.stringify(errors));
+    const done = await lab.one(`SELECT COUNT(*) AS count FROM streams WHERE scan_completed_at_ms > ${Date.now() - HOUR}`);
+    assert.equal(done.count, 3);
+  },
+
+  async "each dataset needs a decision"(lab) {
+    const objects = ["excluded", "undecided", "unsupported", "disabled", "moved"];
+    for (const dataset of objects) await lab.addDataset(dataset, dataset === "disabled" ? "disabled" : "active");
+    for (const dataset of ["excluded", "undecided", "moved"]) {
+      await lab.addStream(dataset, { dataset });
+      await lab.record(dataset, 1000, { stream: dataset });
+    }
+    await lab.record("a", 1000);
+    const decide = async (datasets) => {
+      lab.variables.OFFSITE_DATASETS = { [DATASET]: { sinks: [SINK] }, ...datasets };
+      await lab.restart();
+      await lab.rescan();
+      for (let run = 0; run < 3; run += 1) await lab.tick();
+      await lab.later();
+      for (let run = 0; run < 3; run += 1) await lab.tick();
+      return (await lab.status()).alerts.map(({ detail }) => detail);
+    };
+    const details = await decide({
+      excluded: { exclude: "the provider still serves it" },
+      unsupported: { sinks: [SINK] },
+      moved: { sinks: ["nowhere"] },
+      unknown: { sinks: [SINK] },
+    });
+    assert.deepEqual(details, [
+      "dataset moved names the unknown sink nowhere",
+      "dataset undecided has no backup decision",
+      "dataset unsupported has no supported import",
+      "dataset unknown is not an active dataset",
+    ]);
+    assert.equal((await lab.bundle(1)).state, "verified");
+    lab.assertRestores(["a.jsonl"]);
+    // A decision starts the backup, and a withdrawn one stops it.
+    const all = Object.fromEntries(["undecided", "moved"].map((dataset) => [dataset, { sinks: [SINK] }]));
+    const excluded = { exclude: "no longer needed" };
+    assert.deepEqual(await decide({ ...all, excluded, unsupported: excluded }), []);
+    lab.assertRestores(["a.jsonl", "moved.jsonl", "undecided.jsonl"]);
+    await lab.record("later", 1000, { stream: "undecided" });
+    const before = lab.google.files.size;
+    assert.deepEqual(await decide({ excluded, undecided: excluded, unsupported: excluded, moved: { exclude: " " } }),
+      ["dataset moved is excluded without a reason"]);
+    assert.equal(lab.google.files.size, before);
+    // A stream never continues the numbers of another dataset.
+    await lab.control.prepare("UPDATE segment_stream_sources SET dataset_id = 'excluded' WHERE stream_id = 'moved'").run();
+    assert.deepEqual(
+      await decide({ ...all, excluded: { sinks: [SINK] }, unsupported: excluded }),
+      [
+        "stream moved moved to dataset excluded",
+        "dataset moved has no supported import",
+        "import of moved/moved is incomplete or overdue",
+      ],
+    );
+  },
+
+  async "objects come from the recorded bucket and keep their versions"(lab) {
+    await lab.addStream("europe", { bucket: "raw-europe" });
+    await lab.record("2026-a", 1000, { name: "2026/12/a.json" });
+    // The stream used another bucket earlier.
+    await lab.record("2026-b", 1000, { name: "2026/12/b.json", bucket: "raw-europe" });
+    await lab.record("c", 1000, { stream: "europe", bucket: "raw-europe", name: "c" });
+    await lab.record("d", 1000, { inRaw: false, name: "d" });
+    await lab.recordBucket("batch-d", "raw-brazil");
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    await lab.later();
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    lab.assertRestores(["2026/12/a.json", "2026/12/b.json", "c"]);
+    const { alerts } = await lab.status();
+    assert.deepEqual(alerts.map(({ detail }) => detail), [
+      "objects wait because bucket raw-brazil has no binding",
+      `object ${DATASET}/${STREAM}/d is not backed up: raw`,
+    ].slice(0, alerts.length));
+    assert.ok(alerts.length >= 1);
+    // Only its own objects wait for the bucket.
+    assert.equal((await lab.one("SELECT source FROM objects WHERE name = 'd'")).source, "raw");
+    // A second version of a name, as a later import may deliver it.
+    const second = randomBytes(1000);
+    await lab.raw.put("second", second);
+    await lab.run(`INSERT INTO objects(stream, name, sha256, bytes, encoding, stored_sha256, stored_bytes,
+        discovered_at_ms, import_key, batch_task_id, bucket, object_key, available_at_ms)
+      VALUES ((SELECT stream FROM streams WHERE stream_id = '${STREAM}'), '2026/12/a.json', '${sha256(second)}', 1000, 'identity', '${sha256(second)}', 1000,
+        1, 'second', 'x', 'raw-asia', 'second', 1)`);
+    await lab.tick();
+    const { report, output } = lab.restore();
+    assert.deepEqual(report.datasets[OWNER].names_with_versions, ["2026/12/a.json"]);
+    for (const bytes of [second, lab.objects.get("2026/12/a.json").plain]) {
+      const path = join(output, "versions", OWNER, sha256(bytes), "2026/12/a.json");
+      assert.ok(fs.readFileSync(path).equals(bytes));
+    }
+  },
+
+  async "a retry makes the same bytes or a new bundle"(lab) {
+    const a = await lab.record("a", 1000);
+    await lab.record("b", 1000);
+    lab.google.fault = (call, { json }) => {
+      if (call.kind !== "download") return false;
+      json(500, {});
+      return true;
+    };
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(1)).state, "pending");
+    lab.google.fault = undefined;
+    // A new key during the retry does not change the bundle.
+    lab.keys[2] = randomBytes(32);
+    await lab.restart();
+    await lab.later();
+    assert.equal((await lab.tick()).last_error, null);
+    const verified = await lab.bundle(1);
+    assert.deepEqual([verified.state, verified.key_number, verified.attempt], ["verified", 1, 2]);
+    const hashes = new Set([...lab.google.files.values()].map(({ bytes }) => sha256(bytes)));
+    assert.deepEqual([...hashes], [verified.ciphertext_sha256]);
+    // Hawk compressed an object again: other bytes need another number.
+    await lab.raw.delete(a.key);
+    await lab.hawkUpload(a);
+    lab.google.files.get(verified.remote_id).trashed = true;
+    await lab.run("UPDATE bundle_copies SET checked_at_ms = 1");
+    for (let run = 0; run < 4; run += 1) await lab.tick();
+    assert.equal((await lab.bundle(1)).state, "retired");
+    const replacement = await lab.bundle(2);
+    assert.deepEqual([replacement.state, replacement.replaces, replacement.key_number], ["verified", 1, 2]);
+    lab.google.files.delete(verified.remote_id);
+    for (const [id, file] of lab.google.files) if (file.name.includes("-00000001-")) lab.google.files.delete(id);
+    const { report } = lab.restore();
+    assert.deepEqual(lab.archive(report), { highest_bundle: 2, missing_bundles: [] });
+    lab.assertRestores(["a.jsonl", "b.jsonl"]);
+    await lab.run("UPDATE bundle_copies SET damaged_at_ms = NULL");
+    assert.deepEqual(await lab.alerts(), []);
+  },
+
+  async "every sink has its own state"(lab) {
+    await lab.record("a", 1000);
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    // A second sink is added later. It refuses files at first.
+    lab.variables.OFFSITE_SINKS = {
+      [SINK]: { kind: "google", folder_id: FOLDER },
+      second: { kind: "google", folder_id: FOLDER_2 },
+    };
+    lab.variables.OFFSITE_DATASETS = { [DATASET]: { sinks: [SINK, "second"] } };
+    await lab.restart();
+    lab.google.fault = (call, { json, body }) => {
+      if (call.kind !== "session" || !body.includes(FOLDER_2)) return false;
+      json(403, {});
+      return true;
+    };
+    await lab.record("b", 1000);
+    await lab.rescan();
+    await lab.tick();
+    await lab.later();
+    for (let run = 0; run < 4; run += 1) await lab.tick();
+    const states = async (sequence) =>
+      [(await lab.bundle(sequence)).state, (await lab.bundle(sequence, "second")).state];
+    assert.deepEqual(await states(1), ["verified", "pending"]);
+    assert.deepEqual(await states(2), ["verified", "pending"]);
+    lab.google.fault = undefined;
+    await lab.later();
+    for (let run = 0; run < 2; run += 1) await lab.tick();
+    assert.deepEqual(await states(1), ["verified", "verified"]);
+    assert.deepEqual(await states(2), ["verified", "verified"]);
+    // Both sinks hold the same bytes.
+    const files = [...lab.google.files.values()];
+    assert.deepEqual([files.length, new Set(files.map(({ bytes }) => sha256(bytes))).size], [4, 2]);
+    assert.deepEqual(new Set(files.map(({ parents }) => parents[0])), new Set([FOLDER, FOLDER_2]));
+    assert.deepEqual(await lab.alerts(), []);
   },
 
   async "a Worker that never runs is reported"(lab) {
@@ -857,8 +1116,8 @@ const tests = {
     assert.deepEqual(await lab.alerts(), ["offsite_worker_stalled"]);
   },
 
-  async "one unusable segment or many failing bundles do not stop others"(lab) {
-    await lab.record("bad name", 1000);
+  async "one unusable object or many failing bundles do not stop others"(lab) {
+    await lab.record("bad", 1000, { name: "../bad" });
     await lab.record("good", 1000, { age: HOUR });
     await lab.tick();
     await lab.later();
@@ -866,13 +1125,17 @@ const tests = {
     assert.equal((await lab.bundle(1)).state, "verified");
     assert.deepEqual(await lab.alerts(), ["offsite_backup_overdue"]);
     const failing = Array.from({ length: 25 }, (_, index) =>
-      `('${STREAM}', ${index + 100}, 'pending', 1, 1, 9e12, 'x', ${Date.now()})`);
-    await lab.run(`INSERT INTO bundles(stream_id, sequence, state, attempt, failures,
-      next_try_at_ms, last_error, created_at_ms) VALUES ${failing.join(",")}`);
+      `(1, ${index + 100}, 1, 1, 'x', '${"0".repeat(64)}', '${"0".repeat(64)}', 1)`);
+    await lab.run(`INSERT INTO bundles(stream, sequence, created_at_ms, key_number, key_id,
+      manifest_sha256, plaintext_sha256, plaintext_bytes) VALUES ${failing.join(",")}`);
+    await lab.run(`INSERT INTO bundle_copies(stream, sequence, sink_id, state, attempt, failures,
+      next_try_at_ms, last_error, created_at_ms)
+      SELECT stream, sequence, '${SINK}', 'pending', 1, 1, 9e12, 'x', ${Date.now()}
+        FROM bundles WHERE sequence >= 100`);
     await lab.record("next", 1000);
     await lab.rescan();
     await lab.tick();
-    await lab.run("UPDATE segments SET available_at_ms = 1");
+    await lab.run("UPDATE objects SET available_at_ms = 1");
     await lab.tick();
     assert.equal((await lab.bundle(2)).state, "verified");
   },
@@ -885,8 +1148,8 @@ const tests = {
     await lab.later();
     await lab.tick();
     assert.equal((await lab.bundle(1)).state, "verified");
-    await lab.run("UPDATE segments SET stored_bytes = 5000000 WHERE bundle_sequence = 1");
-    await lab.run("UPDATE bundles SET state = 'pending' WHERE sequence = 1");
+    await lab.run("UPDATE objects SET stored_bytes = 12000000 WHERE bundle_sequence = 1");
+    await lab.run("UPDATE bundle_copies SET state = 'pending' WHERE sequence = 1");
     assert.equal((await lab.tick()).last_error, "bundle_too_large");
   },
 
@@ -903,15 +1166,15 @@ const tests = {
     await lab.later();
     await lab.tick();
     assert.deepEqual([(await lab.bundle(1)).key_number, (await lab.bundle(2)).key_number], [1, 2]);
-    await lab.run(`UPDATE bundles SET checked_at_ms = ${Date.now() - 91 * DAY}`);
+    await lab.run(`UPDATE bundle_copies SET checked_at_ms = ${Date.now() - 91 * DAY}`);
     await lab.tick();
     await lab.tick();
-    const due = await lab.one(`SELECT COUNT(*) AS count FROM bundles WHERE checked_at_ms < ${Date.now() - DAY}`);
+    const due = await lab.one(`SELECT COUNT(*) AS count FROM bundle_copies WHERE checked_at_ms < ${Date.now() - DAY}`);
     assert.equal(due.count, 0);
     lab.assertRestores(["a.jsonl", "b.jsonl"]);
     const { report } = lab.restore([2]);
     assert.equal(Object.keys(report.unknown_key_files).length, 1);
-    assert.deepEqual(report.streams[STREAM].missing_bundles, [1]);
+    assert.deepEqual(lab.archive(report).missing_bundles, ["1"]);
   },
 };
 

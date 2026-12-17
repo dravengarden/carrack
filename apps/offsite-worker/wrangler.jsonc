@@ -27,14 +27,16 @@
         },
     ],
     "r2_buckets": [
-        { "binding": "RAW_SEGMENTS", "bucket_name": "carrack-raw-segments-local" },
-        { "binding": "BACKFILL_SEGMENTS", "bucket_name": "carrack-offsite-backfill-local" },
+        { "binding": "RAW_APAC", "bucket_name": "carrack-raw-segments-local" },
+        { "binding": "BACKFILL_OBJECTS", "bucket_name": "carrack-offsite-backfill-local" },
     ],
     "vars": {
         "OFFSITE_ENABLED": "false",
-        "OFFSITE_GOOGLE_FOLDER_ID": "",
-        "OFFSITE_BUNDLE_MIB": "32",
+        "OFFSITE_SINKS": {},
+        "OFFSITE_DATASETS": {},
+        "OFFSITE_BUCKETS": { "carrack-raw-segments-local": "RAW_APAC" },
+        "OFFSITE_BUNDLE_MIB": "28",
         "OFFSITE_ACTIVE_KEY": "1",
-        "OFFSITE_KEY_FINGERPRINTS": "{}",
+        "OFFSITE_KEY_FINGERPRINTS": {},
     },
 }

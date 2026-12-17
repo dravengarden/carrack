@@ -4,6 +4,7 @@
 //! call that changes or deletes an existing file.
 
 use crate::run::Deadline;
+use crate::sink::{SinkError, SinkResult};
 use carrack_gdrive_resumable::{
     DriveRequest, ExpectedFile, FieldExpectation, ResumableStatus, UploadSessionUri,
     create_session_request, generate_id_request, metadata_request, parse_file_metadata,
@@ -18,32 +19,13 @@ use zeroize::Zeroizing;
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const API_ORIGIN: &str = "https://www.googleapis.com";
 const MAX_JSON_BYTES: usize = 64 * 1024;
+/// Room for one more encrypted frame, so the upload buffer never grows.
+const BUFFER_RESERVE: usize = 2 * 1024 * 1024;
 /// Upload chunk size. Google requires a multiple of 256 KiB.
-pub const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Why a Google call failed.
-#[derive(Debug)]
-pub enum GoogleError {
-    /// The authorization was refused and needs the operator.
-    Authorization(String),
-    /// The file is gone, trashed, moved or different.
-    Damaged(String),
-    /// Anything that a later attempt may solve.
-    Transient(String),
-}
-
-impl GoogleError {
-    pub fn code(&self) -> &str {
-        match self {
-            Self::Authorization(code) | Self::Damaged(code) | Self::Transient(code) => code,
-        }
-    }
-}
-
-type GoogleResult<T> = std::result::Result<T, GoogleError>;
-
-fn transient(code: &str) -> GoogleError {
-    GoogleError::Transient(code.to_owned())
+fn transient(code: &str) -> SinkError {
+    SinkError::Transient(code.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -74,17 +56,14 @@ pub struct Google {
 pub struct Upload<'a> {
     google: &'a Google,
     session: UploadSessionUri,
-    pub file_id: String,
+    file_id: String,
     name: String,
     total: u64,
     sent: u64,
+    buffer: Vec<u8>,
 }
 
-async fn json_body(
-    response: &mut Response,
-    deadline: Deadline,
-    code: &str,
-) -> GoogleResult<Vec<u8>> {
+async fn json_body(response: &mut Response, deadline: Deadline, code: &str) -> SinkResult<Vec<u8>> {
     let bytes = deadline
         .wait(response.bytes())
         .await
@@ -102,11 +81,11 @@ impl Google {
         folder_id: &str,
         test_origin: Option<&str>,
         deadline: Deadline,
-    ) -> GoogleResult<Self> {
+    ) -> SinkResult<Self> {
         let secret = |name: &str| {
             env.secret(name)
                 .map(|value| Zeroizing::new(value.to_string()))
-                .map_err(|_| GoogleError::Authorization(format!("secret_missing:{name}")))
+                .map_err(|_| SinkError::Authorization(format!("secret_missing:{name}")))
         };
         let body = Zeroizing::new(
             url::form_urlencoded::Serializer::new(String::new())
@@ -138,7 +117,7 @@ impl Google {
         match response.status_code() {
             200 => {}
             400 | 401 => {
-                return Err(GoogleError::Authorization("google_token_refused".into()));
+                return Err(SinkError::Authorization("google_token_refused".into()));
             }
             status => return Err(transient(&format!("google_token_status_{status}"))),
         }
@@ -157,7 +136,7 @@ impl Google {
         request: &DriveRequest,
         body: Option<&[u8]>,
         deadline: Deadline,
-    ) -> GoogleResult<Response> {
+    ) -> SinkResult<Response> {
         const CODE: &str = "google_request_failed";
         let headers = Headers::new();
         for (name, value) in &request.headers {
@@ -190,13 +169,13 @@ impl Google {
             .await
             .map_err(|_| transient(CODE))?;
         if response.status_code() == 401 {
-            return Err(GoogleError::Authorization("google_unauthorized".into()));
+            return Err(SinkError::Authorization("google_unauthorized".into()));
         }
         Ok(response)
     }
 
     /// Bytes used and the account limit, if the account has one.
-    pub async fn quota(&self, deadline: Deadline) -> GoogleResult<(u64, Option<u64>)> {
+    pub async fn quota(&self, deadline: Deadline) -> SinkResult<(u64, Option<u64>)> {
         const CODE: &str = "google_quota";
         let request = DriveRequest {
             method: "GET",
@@ -231,7 +210,7 @@ impl Google {
         name: String,
         total: u64,
         deadline: Deadline,
-    ) -> GoogleResult<Upload<'_>> {
+    ) -> SinkResult<Upload<'_>> {
         let mut response = self.send(&generate_id_request(), None, deadline).await?;
         if response.status_code() != 200 {
             return Err(transient("google_file_id"));
@@ -263,6 +242,7 @@ impl Google {
             name,
             total,
             sent: 0,
+            buffer: Vec::with_capacity(CHUNK_BYTES + BUFFER_RESERVE),
         })
     }
 
@@ -274,19 +254,19 @@ impl Google {
         size: u64,
         sha256: [u8; 32],
         deadline: Deadline,
-    ) -> GoogleResult<()> {
+    ) -> SinkResult<()> {
         const CODE: &str = "google_metadata";
         let request = metadata_request(file_id).map_err(|_| transient(CODE))?;
         let mut response = self.send(&request, None, deadline).await?;
         match response.status_code() {
             200 => {}
-            404 => return Err(GoogleError::Damaged("google_file_missing".into())),
+            404 => return Err(SinkError::Damaged("google_file_missing".into())),
             status => return Err(transient(&format!("google_metadata_status_{status}"))),
         }
         let metadata = parse_file_metadata(&json_body(&mut response, deadline, CODE).await?)
             .map_err(|_| transient(CODE))?;
         validate_file_identity(&metadata, self.expected(file_id, name, size, sha256))
-            .map_err(|_| GoogleError::Damaged("google_file_changed_or_trashed".into()))
+            .map_err(|_| SinkError::Damaged("google_file_changed_or_trashed".into()))
     }
 
     fn expected<'a>(
@@ -303,7 +283,7 @@ impl Google {
     }
 
     /// Starts a download of the whole file.
-    pub async fn download(&self, file_id: &str, deadline: Deadline) -> GoogleResult<Response> {
+    pub async fn download(&self, file_id: &str, deadline: Deadline) -> SinkResult<Response> {
         let request = metadata_request(file_id).map_err(|_| transient("google_download"))?;
         let path = request
             .url
@@ -318,23 +298,46 @@ impl Google {
         let response = self.send(&request, None, deadline).await?;
         match response.status_code() {
             200 => Ok(response),
-            404 => Err(GoogleError::Damaged("google_file_missing".into())),
+            404 => Err(SinkError::Damaged("google_file_missing".into())),
             status => Err(transient(&format!("google_download_status_{status}"))),
         }
     }
 }
 
 impl Upload<'_> {
+    /// Adds bytes to the file.
+    pub async fn write(&mut self, bytes: &[u8], deadline: Deadline) -> SinkResult<()> {
+        self.buffer.extend_from_slice(bytes);
+        // Keep the last bytes for the final request.
+        while self.buffer.len() > CHUNK_BYTES {
+            let mut buffer = std::mem::take(&mut self.buffer);
+            self.send(&buffer[..CHUNK_BYTES], None, deadline).await?;
+            buffer.drain(..CHUNK_BYTES);
+            self.buffer = buffer;
+        }
+        Ok(())
+    }
+
+    /// Completes the file and returns its ID.
+    pub async fn finish(mut self, sha256: [u8; 32], deadline: Deadline) -> SinkResult<String> {
+        let buffer = std::mem::take(&mut self.buffer);
+        if self.send(&buffer, Some(sha256), deadline).await? {
+            Ok(self.file_id)
+        } else {
+            Err(transient("google_upload_incomplete"))
+        }
+    }
+
     /// Sends the next chunk. Every chunk except the last is [`CHUNK_BYTES`].
     ///
     /// A chunk that Google did not take completely fails the attempt. Starting
     /// again with a new file is simpler than resuming and rarely needed.
-    pub async fn send(
+    async fn send(
         &mut self,
         bytes: &[u8],
         sha256: Option<[u8; 32]>,
         deadline: Deadline,
-    ) -> GoogleResult<bool> {
+    ) -> SinkResult<bool> {
         const CODE: &str = "google_chunk";
         let chunk =
             plan_chunk_from_confirmed_offset(self.total, self.sent, CHUNK_BYTES as u64, self.total)

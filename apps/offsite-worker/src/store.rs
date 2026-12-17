@@ -3,13 +3,24 @@
 //! Every statement that changes something requires the run lease, so a run that
 //! was replaced cannot record anything.
 
-use crate::readonly::RecordedSegment;
+use crate::readonly::{RecordedObject, RegisteredStream};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use worker::wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement, Env, Error, Result};
 
-/// Required in every bundle statement; `?1` is the lease owner.
-const LEASE_HELD: &str = "EXISTS (SELECT 1 FROM worker_state WHERE lease_owner = ?1)";
+/// Columns of [`CopyRow`].
+const COPY: &str = "SELECT copy.*, bundle.replaces, bundle.key_number, bundle.key_id,
+        bundle.manifest_sha256, bundle.plaintext_sha256, bundle.plaintext_bytes,
+        bundle.ciphertext_sha256, bundle.ciphertext_bytes
+   FROM bundle_copies AS copy JOIN bundles AS bundle USING (stream, sequence)";
+/// Copies that are wanted now and whose sink is not in the JSON list `?2`.
+const WANTED: &str = "copy.sink_id NOT IN (SELECT value FROM json_each(?2))
+    AND copy.sink_id IN (SELECT value FROM json_each(
+            (SELECT sinks FROM streams WHERE streams.stream = copy.stream)))";
+/// Columns of [`ObjectRow`].
+const OBJECT: &str = "SELECT object, name, sha256, bytes, encoding, stored_sha256, stored_bytes,
+        discovered_at_ms, bucket, object_key, source, available_at_ms FROM objects";
 
 fn lease_lost() -> Error {
     Error::RustError("lease_lost".to_owned())
@@ -17,51 +28,83 @@ fn lease_lost() -> Error {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct StreamRow {
+    pub stream: u64,
+    pub dataset_id: String,
     pub stream_id: String,
+    /// JSON list of the chosen sinks. Empty for an excluded dataset.
+    pub sinks: String,
     pub next_sequence: u64,
     pub scan_cursor: String,
+    pub scan_tried_at_ms: u64,
     pub scan_started_at_ms: Option<u64>,
     pub scan_completed_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct SegmentRow {
-    pub receipt_key: String,
-    pub segment_name: String,
-    pub raw_key: String,
-    pub uncompressed_sha256: String,
-    pub uncompressed_bytes: u64,
-    pub available_at_ms: u64,
-    pub source: String,
-    pub stored_sha256: String,
-    pub stored_bytes: u64,
+impl StreamRow {
+    pub fn sinks(&self) -> Vec<String> {
+        serde_json::from_str(&self.sinks).unwrap_or_default()
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.scan_started_at_ms > self.scan_completed_at_ms
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct BundleRow {
-    pub stream_id: String,
+pub struct ObjectRow {
+    pub object: u64,
+    pub name: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub encoding: String,
+    pub stored_sha256: String,
+    pub stored_bytes: u64,
+    pub discovered_at_ms: u64,
+    pub bucket: String,
+    pub object_key: String,
+    pub source: String,
+    pub available_at_ms: u64,
+}
+
+/// One copy of a bundle, together with the bundle itself.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CopyRow {
+    pub stream: u64,
     pub sequence: u64,
+    pub sink_id: String,
     pub attempt: u64,
     pub failures: u64,
-    pub key_number: Option<u32>,
-    pub plaintext_sha256: Option<String>,
-    pub plaintext_bytes: Option<u64>,
+    pub remote_id: Option<String>,
+    pub remote_name: Option<String>,
+    pub replaces: Option<u64>,
+    pub key_number: u32,
+    pub manifest_sha256: String,
+    pub plaintext_sha256: String,
+    pub plaintext_bytes: u64,
     pub ciphertext_sha256: Option<String>,
     pub ciphertext_bytes: Option<u64>,
-    pub file_id: Option<String>,
-    pub file_name: Option<String>,
+}
+
+/// A bundle whose content was read, checked and fixed.
+pub struct NewBundle<'a> {
+    pub stream: u64,
+    pub sequence: u64,
+    pub replaces: Option<u64>,
+    pub key_number: u32,
+    pub key_id: &'a str,
+    pub manifest_sha256: &'a str,
+    pub plaintext_sha256: &'a str,
+    pub plaintext_bytes: u64,
+    pub objects: &'a [u64],
+    pub sinks: &'a [String],
 }
 
 /// What a verified upload looks like.
 pub struct VerifiedUpload {
-    pub key_number: u32,
-    pub key_id: String,
-    pub plaintext_sha256: String,
-    pub plaintext_bytes: u64,
     pub ciphertext_sha256: String,
     pub ciphertext_bytes: u64,
-    pub file_id: String,
-    pub file_name: String,
+    pub remote_id: String,
+    pub remote_name: String,
 }
 
 #[derive(Deserialize)]
@@ -69,11 +112,15 @@ struct CountRow {
     count: u64,
 }
 
+#[derive(Deserialize)]
+struct TextRow {
+    value: Option<String>,
+}
+
 pub struct Store {
     database: D1Database,
     owner: String,
-    /// [`LEASE_HELD`] with the owner written out, for statements with other
-    /// numbered values. The owner is hexadecimal.
+    /// Condition that this run holds the lease. The owner is hexadecimal.
     held: String,
 }
 
@@ -130,18 +177,44 @@ impl Store {
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0))
     }
 
-    /// Takes the lease if nobody holds it.
-    pub async fn acquire(&self, now: u64, expires: u64) -> Result<bool> {
+    /// Runs a change that only a run without the lease can miss.
+    async fn change_one(&self, sql: &str, values: &[JsValue]) -> Result<()> {
+        if self.change(sql, values).await? == 1 {
+            Ok(())
+        } else {
+            Err(lease_lost())
+        }
+    }
+
+    async fn text_of(&self, sql: &str) -> Result<Option<String>> {
+        let rows: Vec<TextRow> = self.rows(sql, &[]).await?;
+        Ok(rows.into_iter().next().and_then(|row| row.value))
+    }
+
+    /// Takes the lease if nobody holds it. The first run names the archive.
+    pub async fn acquire(&self, now: u64, expires: u64, new_archive_id: &str) -> Result<bool> {
         let changed = self
             .change(
                 "UPDATE worker_state
                     SET lease_owner = ?1, lease_expires_at_ms = ?3,
-                        enabled_at_ms = COALESCE(enabled_at_ms, ?2)
+                        enabled_at_ms = COALESCE(enabled_at_ms, ?2),
+                        archive_id = COALESCE(archive_id, ?4)
                   WHERE singleton = 1 AND (lease_owner IS NULL OR lease_expires_at_ms <= ?2)",
-                &[text(&self.owner), number(now), number(expires)],
+                &[
+                    text(&self.owner),
+                    number(now),
+                    number(expires),
+                    text(new_archive_id),
+                ],
             )
             .await?;
         Ok(changed == 1)
+    }
+
+    pub async fn archive_id(&self) -> Result<String> {
+        self.text_of("SELECT archive_id AS value FROM worker_state")
+            .await?
+            .ok_or_else(|| Error::RustError("archive_id_missing".to_owned()))
     }
 
     /// Ends the run and releases the lease.
@@ -161,15 +234,6 @@ impl Store {
         .map(|_| ())
     }
 
-    pub async fn streams(&self) -> Result<Vec<StreamRow>> {
-        self.rows(
-            "SELECT stream_id, next_sequence, scan_cursor, scan_started_at_ms, scan_completed_at_ms
-               FROM streams ORDER BY last_bundle_at_ms, stream_id",
-            &[],
-        )
-        .await
-    }
-
     /// Counts the time since the Worker was switched on, even if no run starts.
     pub async fn note_enabled(&self, now: u64) -> Result<()> {
         self.change(
@@ -180,11 +244,90 @@ impl Store {
         .map(|_| ())
     }
 
-    pub async fn add_streams(&self, streams: &[String]) -> Result<()> {
-        let json = serde_json::to_string(streams)?;
+    /// Replaces the list of datasets that need the operator.
+    pub async fn set_problems(&self, problems: &[String]) -> Result<()> {
+        let json = serde_json::to_string(problems)?;
         self.change(
             &format!(
-                "INSERT INTO streams(stream_id) SELECT value FROM json_each(?1) WHERE {}
+                "UPDATE worker_state SET problems = ?1 WHERE problems <> ?1 AND {}",
+                self.held
+            ),
+            &[text(&json)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Buckets of waiting objects that are not in `bound`.
+    pub async fn unbound_buckets(&self, bound: &str) -> Result<Vec<String>> {
+        let rows: Vec<TextRow> = self
+            .rows(
+                "SELECT DISTINCT bucket AS value FROM objects
+                  WHERE source = 'raw' AND bundle_sequence IS NULL
+                    AND bucket NOT IN (SELECT value FROM json_each(?1)) LIMIT 10",
+                &[text(bound)],
+            )
+            .await?;
+        Ok(rows.into_iter().filter_map(|row| row.value).collect())
+    }
+
+    pub async fn streams(&self) -> Result<Vec<StreamRow>> {
+        self.rows(
+            "SELECT * FROM streams ORDER BY last_bundle_at_ms, stream",
+            &[],
+        )
+        .await
+    }
+
+    /// Applies the deployment file. `json` maps each dataset to its sinks; every
+    /// other dataset is not sent anywhere.
+    pub async fn set_sinks(&self, json: &str) -> Result<()> {
+        self.change(
+            &format!(
+                "UPDATE streams SET sinks = chosen.sinks
+                   FROM (SELECT stream, COALESCE((SELECT value FROM json_each(?1)
+                                                   WHERE key = dataset_id), '[]') AS sinks
+                           FROM streams) AS chosen
+                  WHERE streams.stream = chosen.stream AND streams.sinks <> chosen.sinks AND {}",
+                self.held
+            ),
+            &[text(json)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Adds copies for a sink that was chosen after a bundle was made.
+    pub async fn add_missing_copies(&self, stream: u64, now: u64) -> Result<()> {
+        self.change(
+            &format!(
+                "INSERT INTO bundle_copies(stream, sequence, sink_id, state, created_at_ms)
+                 SELECT stream, sequence, sink.value, 'pending', ?2
+                   FROM bundles JOIN json_each(
+                            (SELECT sinks FROM streams WHERE streams.stream = ?1)) AS sink
+                  WHERE stream = ?1 AND {}
+                    AND NOT EXISTS (SELECT 1 FROM bundle_copies AS copy
+                                     WHERE copy.stream = bundles.stream
+                                       AND copy.sequence = bundles.sequence
+                                       AND (copy.state = 'retired' OR copy.sink_id = sink.value))",
+                self.held
+            ),
+            &[number(stream), number(now)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn add_streams(&self, streams: &[&RegisteredStream]) -> Result<()> {
+        let pairs: Vec<_> = streams
+            .iter()
+            .map(|stream| [&stream.dataset_id, &stream.stream_id])
+            .collect();
+        let json = serde_json::to_string(&pairs)?;
+        self.change(
+            &format!(
+                "INSERT INTO streams(dataset_id, stream_id)
+                 SELECT value ->> 0, value ->> 1 FROM json_each(?1) WHERE {}
                  ON CONFLICT DO NOTHING",
                 self.held
             ),
@@ -194,24 +337,27 @@ impl Store {
         .map(|_| ())
     }
 
-    pub async fn start_scan(&self, stream_id: &str, now: u64) -> Result<()> {
-        self.change(
+    /// Records a scan step before it runs, so a failing stream goes to the end.
+    pub async fn scan_step(&self, stream: u64, restart: bool, now: u64) -> Result<()> {
+        self.change_one(
             &format!(
-                "UPDATE streams SET scan_started_at_ms = ?2, scan_cursor = ''
-                  WHERE stream_id = ?1 AND {}",
+                "UPDATE streams
+                    SET scan_tried_at_ms = ?2,
+                        scan_started_at_ms = CASE ?3 WHEN 1 THEN ?2 ELSE scan_started_at_ms END,
+                        scan_cursor = CASE ?3 WHEN 1 THEN '' ELSE scan_cursor END
+                  WHERE stream = ?1 AND {}",
                 self.held
             ),
-            &[text(stream_id), number(now)],
+            &[number(stream), number(now), number(u64::from(restart))],
         )
         .await
-        .map(|_| ())
     }
 
-    /// Adds unknown segments and moves the scan forward in one transaction.
+    /// Adds unknown objects and moves the scan forward in one transaction.
     pub async fn import(
         &self,
-        stream_id: &str,
-        rows: &[RecordedSegment],
+        stream: u64,
+        rows: &[RecordedObject],
         cursor: &str,
         now: u64,
     ) -> Result<()> {
@@ -220,86 +366,80 @@ impl Store {
             .batch(vec![
                 self.prepare(
                     &format!(
-                        "INSERT INTO segments (
-                         stream_id, receipt_key, segment_name, raw_key, batch_task_id,
-                         uncompressed_sha256, uncompressed_bytes, recorded_at_ms,
-                         available_at_ms, stored_sha256, stored_bytes)
-                     SELECT ?1, value ->> 'receipt_key', value ->> 'segment_name',
-                            value ->> 'object_key', value ->> 'batch_task_id',
-                            value ->> 'uncompressed_sha256_hex', value ->> 'uncompressed_bytes',
-                            value ->> 'discovered_at_ms', ?3,
-                            value ->> 'compressed_sha256_hex', value ->> 'compressed_bytes'
+                        "INSERT INTO objects (
+                         stream, name, sha256, bytes, encoding, stored_sha256, stored_bytes,
+                         discovered_at_ms, import_key, batch_task_id, bucket, object_key,
+                         available_at_ms)
+                     SELECT ?1, value ->> 'name', value ->> 'sha256', value ->> 'bytes',
+                            value ->> 'encoding', value ->> 'stored_sha256',
+                            value ->> 'stored_bytes', value ->> 'discovered_at_ms',
+                            value ->> 'import_key', value ->> 'batch_task_id',
+                            value ->> 'bucket', value ->> 'object_key', ?3
                        FROM json_each(?2) WHERE {}
-                     ON CONFLICT (stream_id, receipt_key) DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                         self.held
                     ),
-                    &[text(stream_id), text(&json), number(now)],
+                    &[number(stream), text(&json), number(now)],
                 )?,
                 self.prepare(
                     &format!(
-                        "UPDATE streams SET scan_cursor = ?2 WHERE stream_id = ?1 AND {}",
+                        "UPDATE streams SET scan_cursor = ?2 WHERE stream = ?1 AND {}",
                         self.held
                     ),
-                    &[text(stream_id), text(cursor)],
+                    &[number(stream), text(cursor)],
                 )?,
             ])
             .await
             .map(|_| ())
     }
 
-    pub async fn count_segments(&self, stream_id: &str, before: u64) -> Result<u64> {
+    pub async fn count_objects(&self, stream: u64, before: u64) -> Result<u64> {
         let rows: Vec<CountRow> = self
             .rows(
-                "SELECT COUNT(*) AS count FROM segments
-                  WHERE stream_id = ?1 AND recorded_at_ms < ?2",
-                &[text(stream_id), number(before)],
+                "SELECT COUNT(*) AS count FROM objects
+                  WHERE stream = ?1 AND discovered_at_ms < ?2",
+                &[number(stream), number(before)],
             )
             .await?;
         Ok(rows.first().map_or(0, |row| row.count))
     }
 
-    pub async fn finish_scan(&self, stream_id: &str, matches: bool, now: u64) -> Result<()> {
+    pub async fn finish_scan(&self, stream: u64, matches: bool, now: u64) -> Result<()> {
         self.change(
             &format!(
                 "UPDATE streams
                 SET scan_completed_at_ms = ?2,
                     count_mismatch_since_ms =
                         CASE WHEN ?3 = 1 THEN NULL ELSE COALESCE(count_mismatch_since_ms, ?2) END
-              WHERE stream_id = ?1 AND {}",
+              WHERE stream = ?1 AND {}",
                 self.held
             ),
-            &[text(stream_id), number(now), number(u64::from(matches))],
+            &[number(stream), number(now), number(u64::from(matches))],
         )
         .await
         .map(|_| ())
     }
 
     pub async fn backfill_cursor(&self) -> Result<Option<String>> {
-        #[derive(Deserialize)]
-        struct Row {
-            backfill_cursor: Option<String>,
-        }
-        let rows: Vec<Row> = self
-            .rows("SELECT backfill_cursor FROM worker_state", &[])
-            .await?;
-        Ok(rows.into_iter().next().and_then(|row| row.backfill_cursor))
+        self.text_of("SELECT backfill_cursor AS value FROM worker_state")
+            .await
     }
 
-    /// Marks absent segments that Hawk has uploaded. `json` holds objects with
-    /// `uncompressed`, `stored` and `bytes`.
+    /// Marks absent objects that Hawk has uploaded. `json` holds entries with
+    /// `sha256`, `stored` and `bytes`. Hawk always stores zstd.
     pub async fn mark_backfilled(&self, json: &str, cursor: Option<&str>, now: u64) -> Result<()> {
         self.database
             .batch(vec![
                 self.prepare(
                     &format!(
-                        "UPDATE segments
-                        SET source = 'backfill', stored_sha256 = found.value ->> 'stored',
+                        "UPDATE objects
+                        SET source = 'backfill', encoding = 'zstd',
+                            stored_sha256 = found.value ->> 'stored',
                             stored_bytes = found.value ->> 'bytes', available_at_ms = ?2,
                             failures = 0, next_try_at_ms = 0, last_error = NULL
                        FROM json_each(?1) AS found
-                      WHERE segments.source = 'absent'
-                        AND segments.uncompressed_sha256 = found.value ->> 'uncompressed'
-                        AND {}",
+                      WHERE objects.source = 'absent'
+                        AND objects.sha256 = found.value ->> 'sha256' AND {}",
                         self.held
                     ),
                     &[text(json), number(now)],
@@ -316,64 +456,67 @@ impl Store {
             .map(|_| ())
     }
 
-    /// Newest segments of a stream that are in no bundle yet.
+    /// Newest objects of a stream that are in no bundle yet. Raw objects count
+    /// only if their bucket is in the JSON list `bound`.
     pub async fn waiting(
         &self,
-        stream_id: &str,
+        stream: u64,
         source: &str,
+        bound: &str,
         limit: u64,
         now: u64,
-    ) -> Result<Vec<SegmentRow>> {
+    ) -> Result<Vec<ObjectRow>> {
         self.rows(
-            "SELECT receipt_key, segment_name, raw_key, uncompressed_sha256, uncompressed_bytes,
-                    available_at_ms, source, stored_sha256, stored_bytes
-               FROM segments
-              WHERE stream_id = ?1 AND source = ?2 AND bundle_sequence IS NULL
-                AND next_try_at_ms <= ?3
-              ORDER BY recorded_at_ms DESC LIMIT ?4",
-            &[text(stream_id), text(source), number(now), number(limit)],
+            &format!(
+                "{OBJECT}
+                  WHERE stream = ?1 AND source = ?2 AND bundle_sequence IS NULL
+                    AND next_try_at_ms <= ?3
+                    AND (source <> 'raw' OR bucket IN (SELECT value FROM json_each(?5)))
+                  ORDER BY discovered_at_ms DESC LIMIT ?4"
+            ),
+            &[
+                number(stream),
+                text(source),
+                number(now),
+                number(limit),
+                text(bound),
+            ],
         )
         .await
     }
 
-    pub async fn set_source(
-        &self,
-        stream_id: &str,
-        receipt_keys: &[&str],
-        source: &str,
-        error: &str,
-    ) -> Result<()> {
-        if receipt_keys.is_empty() {
+    pub async fn set_source(&self, objects: &[u64], source: &str, error: &str) -> Result<()> {
+        if objects.is_empty() {
             return Ok(());
         }
-        let json = serde_json::to_string(receipt_keys)?;
+        let json = serde_json::to_string(objects)?;
         self.change(
             &format!(
-                "UPDATE segments
-                    SET source = ?3, last_error = ?4, failures = 0, next_try_at_ms = 0
-                  WHERE stream_id = ?1 AND receipt_key IN (SELECT value FROM json_each(?2))
+                "UPDATE objects
+                    SET source = ?2, last_error = ?3, failures = 0, next_try_at_ms = 0
+                  WHERE object IN (SELECT value FROM json_each(?1))
                     AND source <> 'lost' AND {}",
                 self.held
             ),
-            &[text(stream_id), text(&json), text(source), text(error)],
+            &[text(&json), text(source), text(error)],
         )
         .await
         .map(|_| ())
     }
 
-    /// Counts a try before the segments are read, so a killed run is counted.
-    pub async fn claim_segments(&self, stream_id: &str, keys: &str, now: u64) -> Result<()> {
+    /// Counts a try before the objects are read, so a killed run is counted.
+    pub async fn claim_objects(&self, objects: &[u64], now: u64) -> Result<()> {
+        let json = serde_json::to_string(objects)?;
         let changed = self
             .change(
                 &format!(
-                    "UPDATE segments
+                    "UPDATE objects
                         SET failures = failures + 1, last_error = 'run_did_not_finish',
-                            next_try_at_ms = ?3 + min(60000 << min(failures, 9), 21600000)
-                      WHERE stream_id = ?1 AND receipt_key IN (SELECT value FROM json_each(?2))
-                        AND {}",
+                            next_try_at_ms = ?2 + min(60000 << min(failures, 9), 21600000)
+                      WHERE object IN (SELECT value FROM json_each(?1)) AND {}",
                     self.held
                 ),
-                &[text(stream_id), text(keys), number(now)],
+                &[text(&json), number(now)],
             )
             .await?;
         if changed == 0 {
@@ -382,96 +525,110 @@ impl Store {
         Ok(())
     }
 
-    /// Releases claimed segments; only `failed` keeps its failure.
-    pub async fn release_segments(
+    /// Releases claimed objects; only `failed` keeps its failure.
+    pub async fn release_objects(
         &self,
-        stream_id: &str,
-        keys: &str,
-        failed: Option<(&str, &str)>,
+        objects: &[u64],
+        failed: Option<(u64, &str)>,
     ) -> Result<()> {
-        let (failed, error) = failed.unwrap_or(("", ""));
+        let json = serde_json::to_string(objects)?;
+        let (failed, error) = failed.unwrap_or((0, ""));
         self.database
             .batch(vec![
                 self.prepare(
                     &format!(
-                        "UPDATE segments SET failures = 0, next_try_at_ms = 0, last_error = NULL
-                          WHERE stream_id = ?1 AND receipt_key <> ?3
-                            AND receipt_key IN (SELECT value FROM json_each(?2)) AND {}",
+                        "UPDATE objects SET failures = 0, next_try_at_ms = 0, last_error = NULL
+                          WHERE object <> ?2
+                            AND object IN (SELECT value FROM json_each(?1)) AND {}",
                         self.held
                     ),
-                    &[text(stream_id), text(keys), text(failed)],
+                    &[text(&json), number(failed)],
                 )?,
                 self.prepare(
                     &format!(
-                        "UPDATE segments SET last_error = ?3
-                          WHERE stream_id = ?1 AND receipt_key = ?2 AND {}",
+                        "UPDATE objects SET last_error = ?2 WHERE object = ?1 AND {}",
                         self.held
                     ),
-                    &[text(stream_id), text(failed), text(error)],
+                    &[number(failed), text(error)],
                 )?,
             ])
             .await
             .map(|_| ())
     }
 
-    /// Creates a bundle whose segments were all read and checked. The first
-    /// attempt is already counted as a failure until it is verified.
+    /// Creates a bundle whose objects were all read and checked, with one pending
+    /// copy for each sink. Retires the bundle it replaces.
     ///
-    /// The insert requires the lease, the next free number and every member
-    /// without a bundle. The other statements require the new row, which can only
-    /// exist together with the old `next_sequence` inside this transaction.
-    pub async fn create_bundle(
-        &self,
-        stream_id: &str,
-        sequence: u64,
-        keys: &str,
-        members: usize,
-        now: u64,
-    ) -> Result<()> {
-        const CREATED: &str = "EXISTS (SELECT 1 FROM bundles JOIN streams USING (stream_id)
-                                        WHERE stream_id = ?1 AND sequence = ?2
+    /// The insert requires the lease, the next free number and every member in no
+    /// bundle or in the replaced one. The other statements require the new row,
+    /// which can only exist together with the old `next_sequence` inside this
+    /// transaction.
+    pub async fn create_bundle(&self, bundle: &NewBundle<'_>, now: u64) -> Result<()> {
+        const CREATED: &str = "EXISTS (SELECT 1 FROM bundles JOIN streams USING (stream)
+                                        WHERE stream = ?1 AND sequence = ?2
                                           AND next_sequence = ?2)";
-        let key = [text(stream_id), number(sequence)];
+        let id = [number(bundle.stream), number(bundle.sequence)];
+        let with = |values: &[JsValue]| [id.as_slice(), values].concat();
+        let objects = text(&serde_json::to_string(bundle.objects)?);
+        let retired = bundle.replaces.map_or(JsValue::NULL, number);
         let results = self
             .database
             .batch(vec![
                 self.prepare(
                     &format!(
-                        "INSERT INTO bundles(stream_id, sequence, state, attempt, failures,
-                                             next_try_at_ms, last_error, created_at_ms)
-                         SELECT ?1, ?2, 'pending', 1, 1, ?3 + 60000, 'run_did_not_finish', ?3
+                        "INSERT INTO bundles(stream, sequence, replaces, created_at_ms, key_number,
+                                key_id, manifest_sha256, plaintext_sha256, plaintext_bytes)
+                         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
                           WHERE {}
-                            AND (SELECT next_sequence FROM streams WHERE stream_id = ?1) = ?2
-                            AND (SELECT COUNT(*) FROM segments
-                                  WHERE stream_id = ?1 AND bundle_sequence IS NULL
-                                    AND receipt_key IN (SELECT value FROM json_each(?4))) = ?5",
+                            AND (SELECT next_sequence FROM streams WHERE stream = ?1) = ?2
+                            AND (SELECT COUNT(*) FROM objects
+                                  WHERE stream = ?1 AND bundle_sequence IS ?10
+                                    AND object IN (SELECT value FROM json_each(?11))) = ?12",
                         self.held
                     ),
-                    &[
-                        key[0].clone(),
-                        key[1].clone(),
+                    &with(&[
+                        retired.clone(),
                         number(now),
-                        text(keys),
-                        number(members as u64),
-                    ],
+                        number(u64::from(bundle.key_number)),
+                        text(bundle.key_id),
+                        text(bundle.manifest_sha256),
+                        text(bundle.plaintext_sha256),
+                        number(bundle.plaintext_bytes),
+                        retired.clone(),
+                        objects.clone(),
+                        number(bundle.objects.len() as u64),
+                    ]),
                 )?,
                 self.prepare(
                     &format!(
-                        "UPDATE segments
+                        "UPDATE objects
                             SET bundle_sequence = ?2, bundle_position = member.key,
                                 failures = 0, next_try_at_ms = 0, last_error = NULL
                            FROM json_each(?3) AS member
-                          WHERE segments.stream_id = ?1
-                            AND segments.receipt_key = member.value AND {CREATED}"
+                          WHERE objects.object = member.value AND {CREATED}"
                     ),
-                    &[key[0].clone(), key[1].clone(), text(keys)],
+                    &with(&[objects]),
+                )?,
+                self.prepare(
+                    &format!(
+                        "INSERT INTO bundle_copies(stream, sequence, sink_id, state, created_at_ms)
+                         SELECT ?1, ?2, value, 'pending', ?4 FROM json_each(?3) WHERE {CREATED}"
+                    ),
+                    &with(&[text(&serde_json::to_string(bundle.sinks)?), number(now)]),
+                )?,
+                self.prepare(
+                    &format!(
+                        "UPDATE bundle_copies SET state = 'retired', failures = 0
+                          WHERE stream = ?1 AND sequence = ?3 AND {CREATED}"
+                    ),
+                    &with(&[retired]),
                 )?,
                 self.prepare(
                     &format!(
                         "UPDATE streams SET next_sequence = ?2 + 1, last_bundle_at_ms = ?3
-                          WHERE stream_id = ?1 AND {CREATED}"
+                          WHERE stream = ?1 AND {CREATED}"
                     ),
-                    &[key[0].clone(), key[1].clone(), number(now)],
+                    &with(&[number(now)]),
                 )?,
             ])
             .await?;
@@ -486,223 +643,234 @@ impl Store {
         }
     }
 
-    pub async fn members(&self, stream_id: &str, sequence: u64) -> Result<Vec<SegmentRow>> {
+    pub async fn members(&self, stream: u64, sequence: u64) -> Result<Vec<ObjectRow>> {
         self.rows(
-            "SELECT receipt_key, segment_name, raw_key, uncompressed_sha256, uncompressed_bytes,
-                    available_at_ms, source, stored_sha256, stored_bytes
-               FROM segments WHERE stream_id = ?1 AND bundle_sequence = ?2
-              ORDER BY bundle_position",
-            &[text(stream_id), number(sequence)],
+            &format!(
+                "{OBJECT} WHERE stream = ?1 AND bundle_sequence = ?2 ORDER BY bundle_position"
+            ),
+            &[number(stream), number(sequence)],
         )
         .await
     }
 
-    /// The next bundle in a state. `repairs` selects pending bundles that were
-    /// verified before.
-    pub async fn due_bundle(&self, repairs: bool, now: u64) -> Result<Option<BundleRow>> {
+    pub async fn copy(&self, stream: u64, sequence: u64, sink_id: &str) -> Result<CopyRow> {
+        self.rows(
+            &format!("{COPY} WHERE copy.stream = ?1 AND copy.sequence = ?2 AND copy.sink_id = ?3"),
+            &[number(stream), number(sequence), text(sink_id)],
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::RustError("copy_missing".to_owned()))
+    }
+
+    /// Sinks that hold or wait for a bundle.
+    pub async fn sinks_of_bundle(&self, stream: u64, sequence: u64) -> Result<Vec<String>> {
+        let rows: Vec<TextRow> = self
+            .rows(
+                "SELECT sink_id AS value FROM bundle_copies WHERE stream = ?1 AND sequence = ?2",
+                &[number(stream), number(sequence)],
+            )
+            .await?;
+        Ok(rows.into_iter().filter_map(|row| row.value).collect())
+    }
+
+    /// The next pending copy. `repairs` selects copies that were verified before.
+    /// `skip` is a JSON list of sinks that cannot be used now.
+    /// A bundle with an absent object waits until the object is found.
+    pub async fn due_copy(&self, repairs: bool, skip: &str, now: u64) -> Result<Option<CopyRow>> {
         let filter = if repairs { "IS NOT NULL" } else { "IS NULL" };
         let rows = self
             .rows(
                 &format!(
-                    "SELECT * FROM bundles WHERE state = 'pending' AND next_try_at_ms <= ?1
-                        AND verified_at_ms {filter} ORDER BY next_try_at_ms LIMIT 1"
+                    "{COPY}
+                      WHERE copy.state = 'pending' AND copy.next_try_at_ms <= ?1
+                        AND copy.verified_at_ms {filter} AND {WANTED}
+                        AND NOT EXISTS (SELECT 1 FROM objects
+                                         WHERE objects.stream = copy.stream
+                                           AND bundle_sequence = copy.sequence
+                                           AND source = 'absent')
+                      ORDER BY copy.next_try_at_ms LIMIT 1"
                 ),
-                &[number(now)],
+                &[number(now), text(skip)],
             )
             .await?;
         Ok(rows.into_iter().next())
     }
 
-    pub async fn due_check(&self, checked_before: u64, now: u64) -> Result<Option<BundleRow>> {
+    pub async fn due_check(
+        &self,
+        checked_before: u64,
+        skip: &str,
+        now: u64,
+    ) -> Result<Option<CopyRow>> {
         let rows = self
             .rows(
-                "SELECT * FROM bundles
-                  WHERE state = 'verified' AND checked_at_ms <= ?1 AND next_try_at_ms <= ?2
-                  ORDER BY checked_at_ms LIMIT 1",
-                &[number(checked_before), number(now)],
+                &format!(
+                    "{COPY}
+                      WHERE copy.state = 'verified' AND copy.checked_at_ms <= ?1
+                        AND copy.next_try_at_ms <= ?3 AND {WANTED}
+                      ORDER BY copy.checked_at_ms LIMIT 1"
+                ),
+                &[number(checked_before), text(skip), number(now)],
             )
             .await?;
         Ok(rows.into_iter().next())
+    }
+
+    /// Changes one copy if it still has the state and attempt of `copy`.
+    async fn change_copy(&self, copy: &CopyRow, set: &str, values: &[JsValue]) -> Result<()> {
+        let sql = format!(
+            "UPDATE bundle_copies SET {set}
+              WHERE stream = ?1 AND sequence = ?2 AND sink_id = ?3 AND attempt = ?4 AND {}",
+            self.held
+        );
+        let id = [
+            number(copy.stream),
+            number(copy.sequence),
+            text(&copy.sink_id),
+            number(copy.attempt),
+        ];
+        self.change_one(&sql, &[id.as_slice(), values].concat())
+            .await
     }
 
     /// Counts a try before the work starts, so a killed run is counted.
     /// `attempt` grows only when a new file will be uploaded.
-    pub async fn claim_bundle(
-        &self,
-        bundle: &BundleRow,
-        new_attempt: bool,
-        now: u64,
-    ) -> Result<()> {
-        let changed = self
-            .change(
-                &format!(
-                    "UPDATE bundles
-                        SET attempt = attempt + ?5, failures = failures + 1,
-                            next_try_at_ms = ?6, last_error = 'run_did_not_finish'
-                      WHERE stream_id = ?2 AND sequence = ?3 AND attempt = ?4 AND {LEASE_HELD}"
-                ),
-                &[
-                    text(&self.owner),
-                    text(&bundle.stream_id),
-                    number(bundle.sequence),
-                    number(bundle.attempt),
-                    number(u64::from(new_attempt)),
-                    number(now + backoff_ms(bundle.failures + 1)),
-                ],
-            )
-            .await?;
-        if changed == 1 {
-            Ok(())
-        } else {
-            Err(lease_lost())
-        }
+    pub async fn claim_copy(&self, copy: &mut CopyRow, new_attempt: bool, now: u64) -> Result<()> {
+        let attempt = copy.attempt + u64::from(new_attempt);
+        self.change_copy(
+            copy,
+            "attempt = ?5, failures = failures + 1, next_try_at_ms = ?6,
+             last_error = 'run_did_not_finish'",
+            &[number(attempt), number(now + backoff_ms(copy.failures + 1))],
+        )
+        .await?;
+        copy.attempt = attempt;
+        Ok(())
     }
 
-    pub async fn bundle_failed(
-        &self,
-        stream_id: &str,
-        sequence: u64,
-        error: &str,
-        wait_until: u64,
-    ) -> Result<()> {
-        self.change(
-            &format!(
-                "UPDATE bundles SET last_error = ?4, next_try_at_ms = max(next_try_at_ms, ?5)
-                  WHERE stream_id = ?2 AND sequence = ?3 AND {LEASE_HELD}"
-            ),
-            &[
-                text(&self.owner),
-                text(stream_id),
-                number(sequence),
-                text(error),
-                number(wait_until),
-            ],
+    /// Takes back the try of [`Self::claim_copy`]: the copy only has to wait.
+    pub async fn release_copy(&self, copy: &CopyRow, reason: &str) -> Result<()> {
+        self.change_copy(
+            copy,
+            "failures = ?5, next_try_at_ms = 0, last_error = ?6",
+            &[number(copy.failures), text(reason)],
         )
         .await
-        .map(|_| ())
     }
 
-    pub async fn bundle_verified(
+    pub async fn copy_failed(&self, copy: &CopyRow, error: &str) -> Result<()> {
+        self.change_copy(copy, "last_error = ?5", &[text(error)])
+            .await
+    }
+
+    pub async fn copy_verified(
         &self,
-        stream_id: &str,
-        sequence: u64,
-        attempt: u64,
+        copy: &CopyRow,
         upload: &VerifiedUpload,
         now: u64,
     ) -> Result<()> {
-        let changed = self
-            .change(
-                &format!(
-                    "UPDATE bundles
-                        SET state = 'verified', failures = 0, next_try_at_ms = 0,
-                            last_error = NULL, key_number = ?5, key_id = ?6,
-                            plaintext_sha256 = ?7, plaintext_bytes = ?8,
-                            ciphertext_sha256 = ?9, ciphertext_bytes = ?10,
-                            file_id = ?11, file_name = ?12,
-                            verified_at_ms = ?13, checked_at_ms = ?13
-                      WHERE stream_id = ?2 AND sequence = ?3 AND attempt = ?4
-                        AND state = 'pending' AND {LEASE_HELD}"
-                ),
-                &[
-                    text(&self.owner),
-                    text(stream_id),
-                    number(sequence),
-                    number(attempt),
-                    number(u64::from(upload.key_number)),
-                    text(&upload.key_id),
-                    text(&upload.plaintext_sha256),
-                    number(upload.plaintext_bytes),
-                    text(&upload.ciphertext_sha256),
-                    number(upload.ciphertext_bytes),
-                    text(&upload.file_id),
-                    text(&upload.file_name),
-                    number(now),
-                ],
-            )
-            .await?;
-        if changed == 1 {
-            Ok(())
-        } else {
-            Err(lease_lost())
-        }
+        self.change_one(
+            &format!(
+                "UPDATE bundles SET ciphertext_sha256 = ?3, ciphertext_bytes = ?4
+                  WHERE stream = ?1 AND sequence = ?2
+                    AND COALESCE(ciphertext_sha256, ?3) = ?3 AND {}",
+                self.held
+            ),
+            &[
+                number(copy.stream),
+                number(copy.sequence),
+                text(&upload.ciphertext_sha256),
+                number(upload.ciphertext_bytes),
+            ],
+        )
+        .await?;
+        self.change_copy(
+            copy,
+            "state = 'verified', failures = 0, next_try_at_ms = 0, last_error = NULL,
+             remote_id = ?5, remote_name = ?6, verified_at_ms = ?7, checked_at_ms = ?7",
+            &[
+                text(&upload.remote_id),
+                text(&upload.remote_name),
+                number(now),
+            ],
+        )
+        .await
     }
 
     /// Records a successful re-read.
-    pub async fn bundle_checked(&self, bundle: &BundleRow, now: u64) -> Result<()> {
-        self.change(
-            &format!(
-                "UPDATE bundles
-                    SET checked_at_ms = ?4, failures = 0, next_try_at_ms = 0, last_error = NULL
-                  WHERE stream_id = ?2 AND sequence = ?3 AND state = 'verified' AND {LEASE_HELD}"
-            ),
-            &[
-                text(&self.owner),
-                text(&bundle.stream_id),
-                number(bundle.sequence),
-                number(now),
-            ],
+    pub async fn copy_checked(&self, copy: &CopyRow, now: u64) -> Result<()> {
+        self.change_copy(
+            copy,
+            "checked_at_ms = ?5, failures = 0, next_try_at_ms = 0, last_error = NULL",
+            &[number(now)],
         )
         .await
-        .map(|_| ())
     }
 
-    /// The Google file is lost or damaged: build the bundle again.
-    pub async fn bundle_damaged(&self, bundle: &BundleRow, error: &str, now: u64) -> Result<()> {
-        self.change(
-            &format!(
-                "UPDATE bundles SET state = 'pending', last_error = ?4, next_try_at_ms = 0,
-                        damaged_at_ms = ?5, damage = ?4
-                  WHERE stream_id = ?2 AND sequence = ?3 AND state = 'verified' AND {LEASE_HELD}"
-            ),
-            &[
-                text(&self.owner),
-                text(&bundle.stream_id),
-                number(bundle.sequence),
-                text(error),
-                number(now),
-            ],
+    /// The stored file is lost or damaged: upload the bundle again.
+    pub async fn copy_damaged(&self, copy: &CopyRow, error: &str, now: u64) -> Result<()> {
+        self.change_copy(
+            copy,
+            "state = 'pending', last_error = ?5, next_try_at_ms = 0, damaged_at_ms = ?6,
+             damage = ?5",
+            &[text(error), number(now)],
         )
         .await
-        .map(|_| ())
     }
 
-    pub async fn google_checked_at(&self) -> Result<u64> {
+    /// Time of the last storage check for each known sink.
+    pub async fn sinks_checked_at(&self) -> Result<BTreeMap<String, u64>> {
         #[derive(Deserialize)]
         struct Row {
-            google_checked_at_ms: u64,
+            sink_id: String,
+            checked_at_ms: u64,
         }
         let rows: Vec<Row> = self
-            .rows("SELECT google_checked_at_ms FROM worker_state", &[])
+            .rows("SELECT sink_id, checked_at_ms FROM sinks", &[])
             .await?;
-        Ok(rows.first().map_or(0, |row| row.google_checked_at_ms))
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.sink_id, row.checked_at_ms))
+            .collect())
     }
 
-    pub async fn google_quota(&self, usage: u64, limit: Option<u64>, now: u64) -> Result<()> {
+    pub async fn sink_usage(
+        &self,
+        sink_id: &str,
+        usage: Option<(u64, Option<u64>)>,
+        now: u64,
+    ) -> Result<()> {
         self.change(
             &format!(
-                "UPDATE worker_state
-                    SET google_usage_bytes = ?1, google_limit_bytes = ?2,
-                        google_checked_at_ms = ?3
-                  WHERE {}",
+                "INSERT INTO sinks(sink_id, checked_at_ms, usage_bytes, limit_bytes)
+                 SELECT ?1, ?2, ?3, ?4 WHERE {}
+                 ON CONFLICT (sink_id) DO UPDATE
+                    SET checked_at_ms = ?2, usage_bytes = ?3, limit_bytes = ?4",
                 self.held
             ),
             &[
-                number(usage),
-                limit.map_or(JsValue::NULL, number),
+                text(sink_id),
                 number(now),
+                usage.map_or(JsValue::NULL, |(used, _)| number(used)),
+                usage
+                    .and_then(|(_, limit)| limit)
+                    .map_or(JsValue::NULL, number),
             ],
         )
         .await
         .map(|_| ())
     }
 
-    pub async fn google_error(&self, error: Option<&str>) -> Result<()> {
+    pub async fn sink_error(&self, sink_id: &str, error: Option<&str>) -> Result<()> {
         self.change(
             &format!(
-                "UPDATE worker_state SET google_error = ?1 WHERE google_error IS NOT ?1 AND {}",
+                "INSERT INTO sinks(sink_id, error) SELECT ?1, ?2 WHERE {}
+                 ON CONFLICT (sink_id) DO UPDATE SET error = ?2 WHERE error IS NOT ?2",
                 self.held
             ),
-            &[error.map_or(JsValue::NULL, text)],
+            &[text(sink_id), error.map_or(JsValue::NULL, text)],
         )
         .await
         .map(|_| ())

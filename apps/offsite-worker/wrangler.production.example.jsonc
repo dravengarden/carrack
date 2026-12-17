@@ -30,15 +30,26 @@
         },
     ],
     "r2_buckets": [
-        { "binding": "RAW_SEGMENTS", "bucket_name": "carrack-example-realtime-apac" },
-        { "binding": "BACKFILL_SEGMENTS", "bucket_name": "carrack-example-offsite-backfill" },
+        { "binding": "RAW_APAC", "bucket_name": "carrack-example-realtime-apac" },
+        { "binding": "BACKFILL_OBJECTS", "bucket_name": "carrack-example-offsite-backfill" },
     ],
     "vars": {
         "OFFSITE_ENABLED": "false",
-        "OFFSITE_GOOGLE_FOLDER_ID": "replace-with-google-folder-id",
-        "OFFSITE_BUNDLE_MIB": "32",
+        // Places that receive encrypted copies. The names are kept in the database.
+        "OFFSITE_SINKS": {
+            "google-main": { "kind": "google", "folder_id": "replace-with-google-folder-id" },
+        },
+        // One decision for every dataset: its sinks, or why it is not backed up.
+        // A dataset that is not listed is not backed up and raises an alert.
+        "OFFSITE_DATASETS": {
+            "example-realtime-dataset": { "sinks": ["google-main"] },
+            "example-archive-dataset": { "exclude": "The provider still serves this data." },
+        },
+        // Raw bucket name to the binding above.
+        "OFFSITE_BUCKETS": { "carrack-example-realtime-apac": "RAW_APAC" },
+        "OFFSITE_BUNDLE_MIB": "28",
         "OFFSITE_ACTIVE_KEY": "1",
         // Key number to fingerprint, as printed by `carrack offsite key check`.
-        "OFFSITE_KEY_FINGERPRINTS": "{\"1\":\"replace-with-fingerprint\"}",
+        "OFFSITE_KEY_FINGERPRINTS": { "1": "replace-with-fingerprint" },
     },
 }
