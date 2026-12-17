@@ -68,7 +68,7 @@ scope. Realtime data older than these streams is inventoried in step 4.
 | Control D1 | Read `segment_stream_receipts` only |
 | Raw realtime R2 bucket | Read only |
 | New backfill R2 bucket | Temporary files from Hawk (D6) |
-| Secrets | Encryption keys and its own Google refresh token |
+| Secrets | Encryption keys, the Google OAuth client and its own refresh token |
 
 D1 and R2 bindings cannot be made read-only, so the Control and raw bindings
 are wrapped in types that expose only reads, and a check fails if the Worker
@@ -108,12 +108,16 @@ A bundle is one CARRENC1 file whose plaintext is a tar:
   SHA-256;
 - then the compressed segment files.
 
-Plaintext is at most 32 MiB, normally about 10 segments. A bundle is made when
+Plaintext is at most 32 MiB, normally about 10 segments and never more than
+200. A segment too large for the limit is set aside with an alert. A bundle is made when
 a stream has enough pending bytes or its oldest pending segment is 24 h old.
 
 Each stream numbers its bundles 1, 2, 3 without gaps. The number and the set of
 segments are fixed when the bundle row is created, which happens only after all
-its segments were read and matched their SHA-256. The Google name is
+its segments were read and matched their SHA-256. They change in one case only: if
+a segment is lost everywhere before a rebuild, the operator may confirm the
+loss, and the bundle is rebuilt with that segment listed as missing in the
+manifest. The Google name is
 `<stream>-<sequence>-a<attempt>.tar.carrenc1`.
 
 ### D4. One step from pending to verified
@@ -132,26 +136,30 @@ starts again with a new attempt number. A leftover file in Google is harmless
 and is never deleted automatically. A run whose lease was replaced cannot
 change state.
 
-Failures back off from 1 minute to 6 hours, so one broken bundle does not hold
-up others. One bundle per minute is at most about 46 GB/day, so no parallelism
+The attempt and next try are saved **before** work starts, so a run killed by a
+memory or CPU limit also counts as a failure. Failures back off from 1 minute
+to 6 hours, for a bundle and for a segment that cannot be read, so neither
+holds up others. One bundle per minute is at most about 46 GB/day, so no parallelism
 is needed. Work order: live segments, repairs, overdue re-reads, backfill.
 
 ### D5. Tables
 
 | Table | Content |
 | --- | --- |
-| `segments` | stream, receipt key, name, sizes and hashes, recorded time, source (`raw`, `wanted`, `staged`, `missing`), staged object and its SHA-256, bundle sequence |
+| `segments` | stream, receipt key, name, sizes and hashes, raw object key, batch task, recorded time, source (`raw`, `wanted`, `staged`, `missing`, `too_large`), staged object with size and SHA-256, failures, next try, bundle sequence |
 | `bundles` | stream, sequence, state, attempt, failures, next try, key number, plaintext and ciphertext SHA-256, Google file ID, verified and last-checked times, last error |
 | `runs` | the lease, bytes uploaded per day, last import and backfill progress |
 
 Segments are imported from `segment_stream_receipts` when Control records them,
-before and independent of Hawk. Import is incremental by primary key, and a
-daily count comparison catches a missed row. Switches and limits are Worker
-configuration.
+before and independent of Hawk. Receipt keys do not arrive in order, so import
+is a repeating bounded scan of the whole table that adds any key not seen yet;
+it is never a one-way cursor. A full pass finishes at least daily and compares
+counts. Switches and limits are Worker configuration.
 
 ### D6. Backfill from Hawk
 
-A segment whose raw R2 object is gone becomes `wanted`. This covers the old
+A segment whose R2 object is gone or does not match its SHA-256 becomes
+`wanted`. This covers the old
 history and later repairs. The private backfill bucket is the only link between
 Hawk and the Worker:
 
@@ -165,7 +173,8 @@ Hawk and the Worker:
 Hawk gets a credential for this bucket only and never receives the key. An R2
 lifecycle rule deletes the bucket's objects after 14 days. If a staged object
 expired too early, its segment becomes `wanted` again and its bundle waits
-without blocking others. `missing` raises an alert; the operator decides.
+without blocking others. `missing` raises an alert; the operator decides,
+and nothing else in that bundle is requested until then.
 At 20 GB/day the backfill takes about two weeks.
 
 ### D7. Restore needs only the key and the files
@@ -204,9 +213,10 @@ its existing channel, so a dead Worker is noticed too. Alert conditions:
 - the Worker did not report or finish a run for 1 h;
 - a live segment is not verified 36 h after it was recorded, or after the
   stream was enabled if later;
-- one bundle failed 5 times in a row;
+- one bundle or segment failed 5 times in a row;
+- a full import pass is overdue or its counts disagree;
 - a re-read failed or is more than 7 days overdue;
-- a segment is missing on Hawk, or enabled backfill made no progress for 24 h;
+- a segment is missing on Hawk or too large, or enabled backfill made no progress for 24 h;
 - Google storage is above 90 percent or authorization failed.
 
 The limits are an enable switch, a backfill switch and a daily upload byte
@@ -242,7 +252,8 @@ for freeing raw space needs a separate approved change.
 The Offsite Worker must mark a bundle verified only after it read the complete
 file back from Google, decrypted every frame and matched the plaintext SHA-256.
 Each recorded segment belongs to at most one bundle, and a segment without a
-verified bundle is reported as not backed up. A run that lost its lease must
+verified bundle is reported as not backed up. Import must find receipts in any
+key order. A run that lost its lease must
 not change state.
 
 - Verified-by: `manual:S3 local tests cover retry, lost lease, ambiguous upload, trashed file and damaged content.`
@@ -251,8 +262,9 @@ not change state.
 
 Each bundle is one CARRENC1 file holding a tar whose manifest comes first and
 lists every segment's identity and hashes. Plaintext is at most 32 MiB.
-Sequence numbers are gapless per stream, and a bundle's segments never change
-after it is created.
+Sequence numbers are gapless per stream. A bundle's segments never change after
+it is created, except that an operator-confirmed lost segment is replaced by a
+missing entry in the manifest.
 
 - Verified-by: `manual:S1 golden format test and a production-size bundle within Worker limits.`
 
@@ -279,7 +291,8 @@ backfill bucket expire, by lifecycle rule.
 ### ADDED req-fck563: Offsite stalls are visible and not self-inflicted
 
 Hawk availability, drills, audits, custody receipts, old-lane state and source
-holds must never gate live backup. A failing bundle must not block others.
+holds must never gate live backup. A failing bundle or segment must not
+block others, including when the run is killed.
 Control must alert on every condition in the alert list, including a Worker
 that stopped reporting.
 
