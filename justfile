@@ -33,7 +33,7 @@ control-check: web-install
     cargo check -p carrack-control-worker --target wasm32-unknown-unknown --locked
     cargo check -p carrack-crypto-worker --target wasm32-unknown-unknown --locked
     cargo check -p carrack-byte-mover-worker --target wasm32-unknown-unknown --locked
-    cargo check -p carrack-offsite-worker --target wasm32-unknown-unknown --locked
+    cargo clippy -p carrack-offsite-worker --target wasm32-unknown-unknown --locked
     ops/check-offsite-worker
     ops/check-control-lifecycle-sqlite
     python3 ops/check-control-hot-queries.py
