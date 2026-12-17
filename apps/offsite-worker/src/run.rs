@@ -15,7 +15,7 @@ use carrack_cf_data_plane::carrenc1_webcrypto::{
 use carrack_offsite::{
     BACKFILL_PREFIX, BundleBuilder, BundleManifest, MAX_BUNDLE_SEGMENTS, ManifestSegment,
     backfill_object_key, bundle_file_name, parse_backfill_object_key, planned_bundle_bytes,
-    valid_stream_id,
+    valid_segment_name, valid_stream_id,
 };
 use futures_util::future::{Either, select};
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
@@ -27,16 +27,18 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 /// A segment waits at most this long for a full bundle.
 pub const MAX_WAIT_MS: u64 = 24 * HOUR_MS;
-/// Every verified bundle is read again after this time.
-pub const CHECK_INTERVAL_MS: u64 = 90 * 24 * HOUR_MS;
+/// Every verified bundle is read again after this time. The alert follows a week
+/// later, at 90 days.
+pub const CHECK_INTERVAL_MS: u64 = 83 * 24 * HOUR_MS;
 /// Work stops here; the lease ends a minute later.
 const RUN_MS: u64 = 4 * MINUTE_MS;
 const LEASE_MS: u64 = 5 * MINUTE_MS;
 const IMPORT_PAGE: u32 = 1_000;
 const SCAN_INTERVAL_MS: u64 = HOUR_MS;
 const CANDIDATES: u64 = 300;
-/// Stop adding bundles while this many new ones are already failing.
-const MAX_FAILING_BUNDLES: u64 = 20;
+/// Segments that Hawk compressed again may be larger than before, so a rebuilt
+/// bundle may grow this much over the configured size.
+const REBUILD_GROWTH_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The time at which a run must have stopped.
 #[derive(Clone, Copy)]
@@ -273,25 +275,26 @@ impl Run<'_> {
             .google()
             .await
             .map_err(|error| error.code().to_owned())?;
-        let (usage, limit) = google
-            .quota(self.deadline)
-            .await
-            .map_err(|error| error.code().to_owned())?;
+        let (usage, limit) = match google.quota(self.deadline).await {
+            Ok(quota) => quota,
+            Err(error) => {
+                self.note_google(Some(&error)).await;
+                return Err(error.code().to_owned());
+            }
+        };
         self.store
             .google_quota(usage, limit, now())
             .await
             .map_err(fail)
     }
 
-    /// Work order: new bundles, repairs, re-reads, backfill.
+    /// Work order: new bundles, repairs, re-reads, backfill, confirmed losses.
     async fn one_bundle(&self) -> Result<(), String> {
         let started = now();
         if let Some(bundle) = self.store.due_bundle(false, started).await.map_err(fail)? {
             return self.retry(&bundle).await;
         }
-        let accept_new =
-            self.store.failing_new_bundles().await.map_err(fail)? < MAX_FAILING_BUNDLES;
-        if accept_new && self.new_bundle("raw").await? {
+        if self.new_bundle("raw").await? {
             return Ok(());
         }
         if let Some(bundle) = self.store.due_bundle(true, started).await.map_err(fail)? {
@@ -306,8 +309,10 @@ impl Run<'_> {
         {
             return self.check(&bundle).await;
         }
-        if accept_new {
-            self.new_bundle("backfill").await?;
+        if !self.new_bundle("backfill").await? {
+            // Losses confirmed before they had a bundle are recorded as missing,
+            // so a restore can report them.
+            self.new_bundle("lost").await?;
         }
         Ok(())
     }
@@ -324,6 +329,10 @@ impl Run<'_> {
             if chosen.is_empty() {
                 continue;
             }
+            // Without Google a new bundle could only wait.
+            self.google()
+                .await
+                .map_err(|error| error.code().to_owned())?;
             let keys: Vec<&str> = chosen.iter().map(|row| row.receipt_key.as_str()).collect();
             let keys = serde_json::to_string(&keys).map_err(fail)?;
             self.store
@@ -379,19 +388,38 @@ impl Run<'_> {
         }
         let mut chosen: Vec<SegmentRow> = Vec::new();
         let mut entries: Vec<ManifestSegment> = Vec::new();
-        let (mut absent, mut too_large) = (Vec::new(), Vec::new());
+        let (mut absent, mut unusable) = (Vec::new(), Vec::new());
         let mut full = false;
         // Look at sizes first, so the bundle buffer gets its exact length.
         let mut sizes = stream::iter(candidates)
             .map(|row| async move {
+                if row.source == "lost" {
+                    let size = Some(row.stored_bytes);
+                    return (row, Ok(size));
+                }
                 let key = object_key(&row);
-                let size = self.segments.size(row.source == "backfill", &key).await;
+                let size = self
+                    .deadline
+                    .wait(self.segments.size(row.source == "backfill", &key))
+                    .await;
                 (row, size)
             })
             .buffered(6);
         while let Some((row, size)) = sizes.next().await {
-            if size.map_err(fail)? != Some(row.stored_bytes) {
-                absent.push(row);
+            match size {
+                Ok(Some(size)) if size == row.stored_bytes => {}
+                Ok(_) => {
+                    absent.push(row);
+                    continue;
+                }
+                Err(error) => {
+                    // One unreadable object must not stop the others.
+                    worker::console_error!("offsite: {}: {error}", row.segment_name);
+                    continue;
+                }
+            }
+            if !valid_segment_name(&row.segment_name) {
+                unusable.push(row);
                 continue;
             }
             entries.push(manifest_segment(&row));
@@ -411,7 +439,7 @@ impl Run<'_> {
             }
             entries.pop();
             if entries.is_empty() {
-                too_large.push(row);
+                unusable.push(row);
                 continue;
             }
             full = true;
@@ -420,7 +448,7 @@ impl Run<'_> {
         drop(sizes);
         for (rows, source, error) in [
             (absent, "absent", "object_not_found"),
-            (too_large, "too_large", "segment_too_large"),
+            (unusable, "unusable", "segment_too_large_or_badly_named"),
         ] {
             let keys: Vec<&str> = rows.iter().map(|row| row.receipt_key.as_str()).collect();
             self.store
@@ -447,6 +475,10 @@ impl Run<'_> {
             sequence,
             rows.iter().map(manifest_segment).collect(),
         );
+        let planned = planned_bundle_bytes(&manifest).map_err(BuildFailure::whole)?;
+        if planned > self.config.bundle_bytes + REBUILD_GROWTH_BYTES {
+            return Err(BuildFailure::whole("bundle_too_large"));
+        }
         let mut builder = BundleBuilder::new(manifest).map_err(BuildFailure::whole)?;
         for row in rows.iter().filter(|row| row.source != "lost") {
             let failure = |error: String| BuildFailure {
@@ -739,7 +771,10 @@ impl Run<'_> {
                     bundle.stream_id,
                     bundle.sequence
                 );
-                self.store.bundle_damaged(bundle, &code).await.map_err(fail)
+                self.store
+                    .bundle_damaged(bundle, &code, now())
+                    .await
+                    .map_err(fail)
             }
             Err(error) => {
                 self.note_google(Some(&error)).await;

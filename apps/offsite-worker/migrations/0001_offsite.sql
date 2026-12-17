@@ -22,10 +22,10 @@ CREATE TABLE segments (
     recorded_at_ms INTEGER NOT NULL,
     available_at_ms INTEGER NOT NULL,
     -- raw: in the raw bucket. backfill: uploaded again by Hawk. absent: in
-    -- neither. too_large: does not fit a bundle. lost: the operator confirmed
+    -- neither. unusable: too large or badly named for a bundle. lost: the operator confirmed
     -- that no copy exists.
     source TEXT NOT NULL DEFAULT 'raw'
-        CHECK (source IN ('raw', 'backfill', 'absent', 'too_large', 'lost')),
+        CHECK (source IN ('raw', 'backfill', 'absent', 'unusable', 'lost')),
     stored_sha256 TEXT NOT NULL CHECK (length(stored_sha256) = 64),
     stored_bytes INTEGER NOT NULL CHECK (stored_bytes > 0),
     failures INTEGER NOT NULL DEFAULT 0,
@@ -66,6 +66,9 @@ CREATE TABLE bundles (
     file_name TEXT,
     verified_at_ms INTEGER,
     checked_at_ms INTEGER,
+    -- Last time a re-read found the Google file lost or damaged.
+    damaged_at_ms INTEGER,
+    damage TEXT,
     PRIMARY KEY (stream_id, sequence),
     CHECK (state <> 'verified' OR (
         key_number IS NOT NULL AND key_id IS NOT NULL AND
@@ -78,6 +81,7 @@ CREATE TABLE bundles (
 
 CREATE INDEX bundles_pending ON bundles(next_try_at_ms) WHERE state = 'pending';
 CREATE INDEX bundles_check ON bundles(checked_at_ms) WHERE state = 'verified';
+CREATE INDEX bundles_damaged ON bundles(damaged_at_ms) WHERE damaged_at_ms IS NOT NULL;
 CREATE INDEX bundles_failing ON bundles(failures) WHERE failures >= 5;
 
 -- One row: the run lease and facts for the status report.

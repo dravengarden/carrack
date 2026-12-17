@@ -64,6 +64,10 @@ pub(super) struct GoogleLoginOptions {
     /// Name of the Google Drive folder to create.
     #[arg(long, default_value = "Carrack offsite backup")]
     folder_name: String,
+    /// Keep using this existing folder instead of creating one. Always use it
+    /// when the authorization is renewed.
+    #[arg(long)]
+    folder_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -204,6 +208,7 @@ async fn google_login(options: &GoogleLoginOptions) -> Result<()> {
         &client_id,
         &client_secret,
         &options.folder_name,
+        options.folder_id.as_deref(),
     )
     .await?;
     println!("\nOFFSITE_GOOGLE_FOLDER_ID: {folder}");
@@ -248,14 +253,12 @@ struct StreamReport {
 }
 
 impl RestoreReport {
-    fn complete(&self) -> bool {
-        self.damaged_files.is_empty()
-            && self.unknown_key_files.is_empty()
-            && self.conflicts.is_empty()
-            && self
-                .streams
-                .values()
-                .all(|stream| stream.missing_bundles.is_empty() && stream.lost_segments.is_empty())
+    /// Data that is known to be missing from the output.
+    fn has_gaps(&self) -> bool {
+        !self.conflicts.is_empty()
+            || self.streams.values().any(|stream| {
+                !stream.missing_bundles.is_empty() || !stream.lost_segments.is_empty()
+            })
     }
 }
 
@@ -298,8 +301,12 @@ fn restore_command(options: &RestoreOptions) -> Result<()> {
     );
     println!("{}", report.note);
     println!("Details: {}", options.output.join("REPORT.json").display());
-    if !report.complete() {
+    if report.has_gaps() {
         println!("Some data is missing. See the report.");
+    } else if !report.damaged_files.is_empty() || !report.unknown_key_files.is_empty() {
+        println!(
+            "No gap was found. The unusable files are leftovers of failed uploads, or bundles newer than the highest number."
+        );
     }
     ensure!(
         report
@@ -771,11 +778,17 @@ mod tests {
         );
         assert_eq!(report.conflicts, ["z.carrenc1: a"]);
         assert_eq!(report.other_files, ["notes.txt"]);
-        assert!(!report.complete());
+        assert!(report.has_gaps());
         for (name, text) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
             let restored = fs::read_to_string(output.join(STREAM).join(name)).expect("segment");
             assert_eq!(restored, text);
         }
+        // A damaged leftover next to a valid copy is not a gap.
+        for name in ["part-2/download (3)", "z.carrenc1"] {
+            fs::remove_file(files.join(name)).expect("remove");
+        }
+        let report = restore(&files, &temporary.path().join("out-2"), &keys(&[1])).expect("again");
+        assert!(!report.has_gaps() && !report.damaged_files.is_empty());
         // An existing output folder is never written to.
         assert!(restore(&files, &output, &keys(&[1])).is_err());
     }

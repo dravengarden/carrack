@@ -611,14 +611,15 @@ async fn create_folder(
         .to_owned())
 }
 
-/// Asks for offline access, creates one folder with it and returns the folder ID
-/// and the refresh token.
+/// Asks for offline access and returns the folder ID and the refresh token.
+/// Creates the folder unless `folder_id` names one this app created before.
 pub(super) async fn offline_folder_grant(
     client: &Client,
     redirect: &Url,
     client_id: &str,
     client_secret: &str,
     folder_name: &str,
+    folder_id: Option<&str>,
 ) -> Result<(String, Zeroizing<String>)> {
     let tokens = google_consent(client, redirect, client_id, client_secret, true, None).await?;
     let refresh = tokens
@@ -626,7 +627,33 @@ pub(super) async fn offline_folder_grant(
         .clone()
         .map(Zeroizing::new)
         .context("offline consent omitted refresh token")?;
-    let folder = create_folder(client, &tokens.access_token, folder_name, None).await?;
+    let folder = match folder_id {
+        Some(folder) => {
+            // Fails for another Google account or another OAuth client.
+            let response = client
+                .get(format!(
+                    "https://www.googleapis.com/drive/v3/files/{folder}"
+                ))
+                .query(&[("fields", "id,trashed")])
+                .bearer_auth(&tokens.access_token)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("Google folder check failed"))?;
+            ensure!(
+                response.status().is_success(),
+                "this authorization cannot open the folder: {}",
+                response.status()
+            );
+            let result: Value =
+                serde_json::from_slice(&bounded_response(response, 64 * 1024).await?)?;
+            ensure!(
+                result["id"] == folder && result["trashed"] == false,
+                "the folder is in the trash"
+            );
+            folder.to_owned()
+        }
+        None => create_folder(client, &tokens.access_token, folder_name, None).await?,
+    };
     Ok((folder, refresh))
 }
 

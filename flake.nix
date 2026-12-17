@@ -270,6 +270,7 @@
               ./apps/control-worker
               ./apps/crypto-worker
               ./apps/byte-mover-worker
+              ./apps/offsite-worker
               ./crates
               ./providers/hyperliquid
               ./providers/pumpfun

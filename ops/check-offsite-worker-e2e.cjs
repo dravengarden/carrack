@@ -505,7 +505,7 @@ const tests = {
     assert.ok(peak <= PEAK_LIMIT, "peak isolate memory is above 100 MiB");
     assert.equal((await lab.bundle(1)).state, "verified");
     const left = await lab.one("SELECT source FROM segments WHERE segment_name = 'too-large.jsonl'");
-    assert.equal(left.source, "too_large");
+    assert.equal(left.source, "unusable");
     assert.deepEqual(await lab.alerts(), ["offsite_backup_overdue"]);
     lab.assertRestores(["large.jsonl"]);
   },
@@ -715,6 +715,9 @@ const tests = {
       const after = await lab.bundle(1);
       assert.equal(after.state, "verified");
       assert.notEqual(after.file_id, before.file_id);
+      // Control asks only every five minutes, so the alert outlives the repair.
+      assert.deepEqual(await lab.alerts(), ["offsite_verification_failed"]);
+      await lab.run("UPDATE bundles SET damaged_at_ms = 1 WHERE damaged_at_ms IS NOT NULL");
       assert.deepEqual(await lab.alerts(), []);
     }
     // A healthy re-read only renews the check time.
@@ -764,6 +767,16 @@ const tests = {
     await lab.tick();
     await lab.later();
     await lab.tick();
+    // Exists nowhere and never had a bundle: the restore must still report it.
+    await lab.record("gone", 1000, { inRaw: false, age: 60 * DAY });
+    await lab.rescan();
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    await lab.run("UPDATE segments SET source = 'lost' WHERE segment_name = 'gone.jsonl' AND source = 'absent'");
+    await lab.tick();
+    const { report } = lab.restore();
+    assert.deepEqual(report.streams[STREAM].lost_segments, ["gone.jsonl"]);
     lab.assertRestores(["new.jsonl", "old.jsonl", "wrong.jsonl"]);
     assert.deepEqual(await lab.alerts(), []);
   },
@@ -842,6 +855,39 @@ const tests = {
     assert.deepEqual(await lab.alerts(), []);
     await lab.run(`UPDATE worker_state SET enabled_at_ms = enabled_at_ms - ${2 * HOUR}`);
     assert.deepEqual(await lab.alerts(), ["offsite_worker_stalled"]);
+  },
+
+  async "one unusable segment or many failing bundles do not stop others"(lab) {
+    await lab.record("bad name", 1000);
+    await lab.record("good", 1000, { age: HOUR });
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(1)).state, "verified");
+    assert.deepEqual(await lab.alerts(), ["offsite_backup_overdue"]);
+    const failing = Array.from({ length: 25 }, (_, index) =>
+      `('${STREAM}', ${index + 100}, 'pending', 1, 1, 9e12, 'x', ${Date.now()})`);
+    await lab.run(`INSERT INTO bundles(stream_id, sequence, state, attempt, failures,
+      next_try_at_ms, last_error, created_at_ms) VALUES ${failing.join(",")}`);
+    await lab.record("next", 1000);
+    await lab.rescan();
+    await lab.tick();
+    await lab.run("UPDATE segments SET available_at_ms = 1");
+    await lab.tick();
+    assert.equal((await lab.bundle(2)).state, "verified");
+  },
+
+  async "a rebuilt bundle cannot outgrow the limit"(lab) {
+    for (let index = 0; index < 4; index += 1) await lab.record(`s${index}`, 2 * MIB);
+    lab.variables.OFFSITE_BUNDLE_MIB = "8";
+    await lab.restart();
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(1)).state, "verified");
+    await lab.run("UPDATE segments SET stored_bytes = 5000000 WHERE bundle_sequence = 1");
+    await lab.run("UPDATE bundles SET state = 'pending' WHERE sequence = 1");
+    assert.equal((await lab.tick()).last_error, "bundle_too_large");
   },
 
   async "a new key is used for new bundles and old ones stay readable"(lab) {

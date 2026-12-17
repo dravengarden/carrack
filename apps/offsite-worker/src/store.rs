@@ -525,19 +525,6 @@ impl Store {
         Ok(rows.into_iter().next())
     }
 
-    /// Pending bundles that failed for a reason other than an absent segment.
-    pub async fn failing_new_bundles(&self) -> Result<u64> {
-        let rows: Vec<CountRow> = self
-            .rows(
-                "SELECT COUNT(*) AS count FROM bundles
-                  WHERE state = 'pending' AND verified_at_ms IS NULL
-                    AND last_error <> 'segment_absent'",
-                &[],
-            )
-            .await?;
-        Ok(rows.first().map_or(0, |row| row.count))
-    }
-
     /// Counts a try before the work starts, so a killed run is counted.
     /// `attempt` grows only when a new file will be uploaded.
     pub async fn claim_bundle(
@@ -660,10 +647,11 @@ impl Store {
     }
 
     /// The Google file is lost or damaged: build the bundle again.
-    pub async fn bundle_damaged(&self, bundle: &BundleRow, error: &str) -> Result<()> {
+    pub async fn bundle_damaged(&self, bundle: &BundleRow, error: &str, now: u64) -> Result<()> {
         self.change(
             &format!(
-                "UPDATE bundles SET state = 'pending', last_error = ?4, next_try_at_ms = 0
+                "UPDATE bundles SET state = 'pending', last_error = ?4, next_try_at_ms = 0,
+                        damaged_at_ms = ?5, damage = ?4
                   WHERE stream_id = ?2 AND sequence = ?3 AND state = 'verified' AND {LEASE_HELD}"
             ),
             &[
@@ -671,6 +659,7 @@ impl Store {
                 text(&bundle.stream_id),
                 number(bundle.sequence),
                 text(error),
+                number(now),
             ],
         )
         .await

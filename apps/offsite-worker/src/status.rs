@@ -52,6 +52,7 @@ const FAILED: &str = "offsite_verification_failed";
 fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
     let day_ago = now.saturating_sub(DAY_MS);
     let overdue = now.saturating_sub(36 * HOUR_MS);
+    let long_ago = now.saturating_sub(14 * DAY_MS);
     let unchecked = now.saturating_sub(CHECK_INTERVAL_MS + 7 * DAY_MS);
     vec![
         (
@@ -78,9 +79,10 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
         ),
         (
             OVERDUE,
-            "SELECT 'segment ' || stream_id || '/' || segment_name || ' is too large' AS detail
+            "SELECT 'segment ' || stream_id || '/' || segment_name || ' cannot be bundled: '
+                    || last_error AS detail
                FROM segments
-              WHERE source = 'too_large' AND bundle_sequence IS NULL LIMIT 1"
+              WHERE source = 'unusable' AND bundle_sequence IS NULL LIMIT 1"
                 .to_owned(),
         ),
         (
@@ -96,18 +98,18 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
         (
             OVERDUE,
             format!(
-                "SELECT 'backfill is waiting but no backfilled segment was verified for a day' AS detail
+                "SELECT 'backfilled segments wait for two weeks, or none was verified for a day' AS detail
                    FROM segments
                   WHERE source = 'backfill' AND bundle_sequence IS NULL
                     AND available_at_ms < {day_ago}
-                    AND NOT EXISTS (
+                    AND (available_at_ms < {long_ago} OR NOT EXISTS (
                             SELECT 1 FROM bundles CROSS JOIN segments AS member
                                 ON member.stream_id = bundles.stream_id
                                AND member.bundle_sequence = bundles.sequence
                              WHERE bundles.state = 'verified'
                                AND bundles.checked_at_ms > {day_ago}
                                AND bundles.verified_at_ms > {day_ago}
-                               AND member.source = 'backfill')
+                               AND member.source = 'backfill'))
                   LIMIT 1"
             ),
         ),
@@ -122,12 +124,17 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
         ),
         (
             FAILED,
-            "SELECT 'bundle ' || stream_id || '/' || sequence
-                    || ' was lost or damaged and is not rebuilt: '
-                    || COALESCE(last_error, 'waiting') AS detail
-               FROM bundles
-              WHERE state = 'pending' AND verified_at_ms IS NOT NULL LIMIT 1"
-                .to_owned(),
+            // Kept for an hour after the repair, so that Control sees it.
+            format!(
+                "SELECT 'Google file of bundle ' || stream_id || '/' || sequence
+                        || ' was lost or damaged: ' || damage
+                        || CASE state WHEN 'verified' THEN '; rebuilt' ELSE '; not rebuilt' END
+                        AS detail
+                   FROM bundles
+                  WHERE damaged_at_ms IS NOT NULL
+                    AND (damaged_at_ms > {} OR state = 'pending') LIMIT 1",
+                now.saturating_sub(HOUR_MS)
+            ),
         ),
         (
             FAILED,

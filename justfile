@@ -194,6 +194,6 @@ build:
     cargo build --workspace --all-features --locked
 
 release-package-check:
-    nix build .#carrack-agent .#carrack-hawk-catalog-sync .#carrack-realtime-recorder --no-link
+    nix build .#carrack-agent .#carrack-hawk-catalog-sync .#carrack-realtime-recorder .#carrack-v2-backup-runner --no-link
 
 verify: toolchain-check identity-check backup-contract-check check-format go-check machines-check docs-index-check vasco-check leaf-check ops-check infra-check lint dependencies test build control-check v2-dual-run-check web-check release-package-check

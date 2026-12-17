@@ -33,7 +33,10 @@ Do all of this with `OFFSITE_ENABLED` set to `"false"`.
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`.
 6. Deploy Control with the `OFFSITE` service binding. Deploy the Offsite Worker
    first: Control cannot bind a Worker that does not exist.
-7. Set `OFFSITE_ENABLED` to `"true"` and deploy the Worker again. Segments that
+7. Check that the old V2 lane admits nothing:
+   `CARRACK_V2_SHADOW_ADMISSION_ENABLED` must be `"false"` in the deployed
+   Control, Crypto Worker and Byte Mover Worker.
+8. Set `OFFSITE_ENABLED` to `"true"` and deploy the Worker again. Segments that
    are still in R2 are backed up first.
 
 The first bundles must be restored once with the operator's own copy of the key
@@ -41,8 +44,9 @@ before the backup is trusted (see [Restore](#restore)).
 
 ## Backfill old segments
 
-Segments that are no longer in R2 have `source = 'absent'`. Wait until the first
-import scan is complete, then write the list:
+Start only after a manual restore matched and 7 days passed without a stall.
+
+Segments that are no longer in R2 have `source = 'absent'`. Write the list:
 
 ```bash
 wrangler d1 execute carrack-offsite --remote --json --command \
@@ -76,7 +80,8 @@ Download the Google folder and run this on a machine that may hold the key:
 carrack offsite restore <downloaded folder> <new output folder>
 ```
 
-Enter every key number that was ever used, then an empty line. The decoded
+Paste every key that was ever used, one complete `carrack-key-...` text per line,
+then an empty line. The decoded
 segments are in `<output>/<stream>/`, and `REPORT.json` lists missing bundle
 numbers, damaged files, files with an unknown key and lost segments. Leftover
 files of failed uploads are harmless. Bundles newer than the highest number in
@@ -89,13 +94,23 @@ Repeat a sample restore once a year.
 | Alert | Meaning and first step |
 | --- | --- |
 | `offsite_worker_stalled` | No run finished for an hour, or the Worker does not answer. Read `last_error` in `worker_state`. `key_fingerprint_mismatch` means that the secret is not the confirmed key. |
-| `offsite_backup_overdue` | A segment or bundle is not verified in time, a new segment is in no bucket or too large, or the import differs from Control. |
-| `offsite_verification_failed` | A bundle or segment failed 5 times, or a Google file was lost or damaged. Rebuilding is automatic. |
-| `offsite_google_unavailable` | Google refused the authorization: repeat `google-login`. Or storage is above 90 percent. |
+| `offsite_backup_overdue` | A segment or bundle is not verified in time, a new segment is in no bucket or cannot be bundled, or the import differs from Control. |
+| `offsite_verification_failed` | A bundle or segment failed 5 times, or a Google file was lost or damaged. Rebuilding is automatic; the alert stays for an hour after it. |
+| `offsite_google_unavailable` | Google refused the authorization: renew it as described below. Or storage is above 90 percent. |
+
+**Renew the Google authorization.** Run `carrack offsite google-login
+--folder-id <current folder ID>` with the same Google account and OAuth client,
+and replace `GOOGLE_REFRESH_TOKEN`. Without `--folder-id` the command creates a
+new folder and splits the backup.
 
 **A segment exists nowhere.** If a bundle waits with `segment_absent`, upload
-the named segment from Hawk. Only if Hawk has no copy either, the operator
-confirms the loss. The bundle is then rebuilt without it:
+the named segment from Hawk. If the backfill bucket was already deleted, create
+it again, restore the `BACKFILL_SEGMENTS` binding, deploy, and issue a new
+credential for it. Remove them again after the repair is verified.
+
+Only if Hawk has no copy either, the operator confirms the loss. The manifest
+then lists the segment as missing. The second statement is only needed if the
+segment already has a bundle:
 
 ```sql
 UPDATE segments SET source = 'lost'
