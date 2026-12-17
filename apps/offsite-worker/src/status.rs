@@ -1,9 +1,11 @@
 //! Status report read by Control.
 
 use crate::config::Config;
+use crate::readonly::ObjectReader;
 use crate::run::{CHECK_INTERVAL_MS, now};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use worker::Env;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -23,6 +25,8 @@ pub struct Status {
     pub last_finished_at_ms: Option<u64>,
     pub last_error: Option<String>,
     pub sinks: Vec<SinkRow>,
+    /// Objects of chosen datasets that are in no bundle yet, by where they are.
+    pub waiting: BTreeMap<String, u64>,
     pub alerts: Vec<Alert>,
 }
 
@@ -45,6 +49,12 @@ struct StateRow {
 }
 
 #[derive(Deserialize)]
+struct WaitingRow {
+    source: String,
+    count: u64,
+}
+
+#[derive(Deserialize)]
 struct Detail {
     detail: String,
 }
@@ -59,12 +69,14 @@ const SINK: &str = "offsite_google_unavailable";
 /// looks only at datasets and sinks that are chosen now. D1 allows few terms in a
 /// compound query, so they are separate.
 #[expect(clippy::too_many_lines, reason = "a flat list of SQL conditions")]
-fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
+fn conditions(now: u64, enabled_at: u64, backfill_open: bool) -> Vec<(&'static str, String)> {
     const OWNER: &str = "dataset_id || rtrim('/' || stream_id, '/')";
     // `CROSS JOIN` makes `SQLite` start with the few matching rows.
     const OBJECTS: &str = "objects CROSS JOIN streams USING (stream)";
     const COPIES: &str = "bundle_copies AS copy CROSS JOIN streams USING (stream)";
     const CHOSEN: &str = "sink_id IN (SELECT value FROM json_each(streams.sinks))";
+    // Old objects may wait for Hawk only while there is a backfill bucket.
+    let expected_since = if backfill_open { enabled_at } else { 0 };
     let day_ago = now.saturating_sub(DAY_MS);
     let overdue = now.saturating_sub(36 * HOUR_MS);
     let long_ago = now.saturating_sub(14 * DAY_MS);
@@ -105,10 +117,11 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
         (
             OVERDUE,
             format!(
-                "SELECT 'new ' || {object} || ' is in no bucket' AS detail
+                "SELECT {object} || ' is in no bucket: ' || COALESCE(last_error, 'unknown') AS detail
                    FROM {OBJECTS}
                   WHERE source = 'absent' AND bundle_sequence IS NULL AND sinks <> '[]'
-                    AND discovered_at_ms >= {enabled_at} LIMIT 1"
+                    AND (discovered_at_ms >= {expected_since} OR last_error = 'object_damaged')
+                  LIMIT 1"
             ),
         ),
         (
@@ -181,10 +194,13 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
 }
 
 /// Datasets and buckets that need the operator.
-async fn decisions(store: &Store, config: &Config, state: &StateRow) -> Result<Vec<Alert>, String> {
+async fn decisions(
+    store: &Store,
+    objects: &ObjectReader,
+    state: &StateRow,
+) -> Result<Vec<Alert>, String> {
     let mut details: Vec<String> = serde_json::from_str(&state.problems).unwrap_or_default();
-    let bound: Vec<&String> = config.buckets.keys().collect();
-    let bound = serde_json::to_string(&bound).map_err(|error| error.to_string())?;
+    let bound = serde_json::to_string(&objects.bound()).map_err(|error| error.to_string())?;
     let unbound = store
         .unbound_buckets(&bound)
         .await
@@ -228,6 +244,14 @@ pub async fn status(env: &Env) -> Result<Status, String> {
         .rows::<SinkRow>("SELECT * FROM sinks ORDER BY sink_id", &[])
         .await
         .map_err(|error| error.to_string())?;
+    let waiting = store
+        .rows::<WaitingRow>(
+            "SELECT source, COUNT(*) AS count FROM objects JOIN streams USING (stream)
+              WHERE bundle_sequence IS NULL AND sinks <> '[]' GROUP BY source",
+            &[],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
     let now = now();
     let mut alerts = Vec::new();
     if let Err(error) = &config {
@@ -255,9 +279,10 @@ pub async fn status(env: &Env) -> Result<Status, String> {
                 ),
             });
         }
+        let objects = ObjectReader::open(env, &config.buckets);
         alerts.extend(sinks.iter().filter_map(sink_alert));
-        alerts.extend(decisions(&store, config, &state).await?);
-        for (kind, query) in conditions(now, since) {
+        alerts.extend(decisions(&store, &objects, &state).await?);
+        for (kind, query) in conditions(now, since, objects.has_backfill()) {
             let rows: Vec<Detail> = store
                 .rows(&query, &[])
                 .await
@@ -274,6 +299,10 @@ pub async fn status(env: &Env) -> Result<Status, String> {
         last_finished_at_ms: state.last_finished_at_ms,
         last_error: state.last_error,
         sinks,
+        waiting: waiting
+            .into_iter()
+            .map(|row| (row.source, row.count))
+            .collect(),
         alerts,
     })
 }

@@ -307,6 +307,20 @@ impl RestoreReport {
     }
 }
 
+impl RestoreReport {
+    fn conclusion(&self) -> &'static str {
+        if !self.unknown_key_files.is_empty() {
+            "The restore is incomplete: some files need a key that was not given. Restore again with every key."
+        } else if self.has_gaps() {
+            "Some data is missing. See the report."
+        } else if !self.damaged_files.is_empty() {
+            "No gap was found in the datasets above. The damaged files may be leftovers of failed uploads, but also newer bundles or a dataset that is not listed."
+        } else {
+            "No gap was found in the datasets above."
+        }
+    }
+}
+
 fn restore_command(options: &RestoreOptions) -> Result<()> {
     let mut keys = BTreeMap::new();
     loop {
@@ -357,13 +371,7 @@ fn restore_command(options: &RestoreOptions) -> Result<()> {
     );
     println!("{}", report.note);
     println!("Details: {}", options.output.join("REPORT.json").display());
-    if report.has_gaps() {
-        println!("Some data is missing. See the report.");
-    } else if !report.damaged_files.is_empty() || !report.unknown_key_files.is_empty() {
-        println!(
-            "No gap was found. The unusable files are leftovers of failed uploads, or bundles newer than the highest number."
-        );
-    }
+    println!("{}", report.conclusion());
     ensure!(!report.datasets.is_empty(), "no bundle was restored");
     Ok(())
 }
@@ -1043,6 +1051,8 @@ mod tests {
         }
         let report = restore(&files, &temporary.path().join("out-2"), &keys(&[1])).expect("again");
         assert!(!report.has_gaps() && !report.damaged_files.is_empty());
+        // A file with an unknown key may belong to a dataset that is not listed.
+        assert!(report.conclusion().contains("incomplete"));
         // An existing output folder is never written to.
         assert!(restore(&files, &output, &keys(&[1])).is_err());
     }

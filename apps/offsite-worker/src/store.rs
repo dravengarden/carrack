@@ -107,6 +107,17 @@ pub struct VerifiedUpload {
     pub remote_name: String,
 }
 
+/// Which pending copies to look for.
+#[derive(Clone, Copy, Debug)]
+pub enum Pending {
+    /// Not verified yet.
+    Live,
+    /// Verified before, then lost or damaged.
+    Repair,
+    /// For a sink that was chosen after the bundle was made.
+    CatchUp,
+}
+
 #[derive(Deserialize)]
 struct CountRow {
     count: u64,
@@ -426,7 +437,8 @@ impl Store {
     }
 
     /// Marks absent objects that Hawk has uploaded. `json` holds entries with
-    /// `sha256`, `stored` and `bytes`. Hawk always stores zstd.
+    /// `sha256`, `stored`, `bytes` and `etag`. Hawk always stores zstd. An upload
+    /// whose content was wrong is not used again.
     pub async fn mark_backfilled(&self, json: &str, cursor: Option<&str>, now: u64) -> Result<()> {
         self.database
             .batch(vec![
@@ -436,9 +448,11 @@ impl Store {
                         SET source = 'backfill', encoding = 'zstd',
                             stored_sha256 = found.value ->> 'stored',
                             stored_bytes = found.value ->> 'bytes', available_at_ms = ?2,
+                            backfill_etag = found.value ->> 'etag',
                             failures = 0, next_try_at_ms = 0, last_error = NULL
                        FROM json_each(?1) AS found
                       WHERE objects.source = 'absent'
+                        AND objects.backfill_etag IS NOT found.value ->> 'etag'
                         AND objects.sha256 = found.value ->> 'sha256' AND {}",
                         self.held
                     ),
@@ -485,7 +499,14 @@ impl Store {
         .await
     }
 
-    pub async fn set_source(&self, objects: &[u64], source: &str, error: &str) -> Result<()> {
+    /// `damaged` means that the content was read and is wrong.
+    pub async fn set_source(
+        &self,
+        objects: &[u64],
+        source: &str,
+        error: &str,
+        damaged: bool,
+    ) -> Result<()> {
         if objects.is_empty() {
             return Ok(());
         }
@@ -493,12 +514,18 @@ impl Store {
         self.change(
             &format!(
                 "UPDATE objects
-                    SET source = ?2, last_error = ?3, failures = 0, next_try_at_ms = 0
+                    SET source = ?2, last_error = ?3, failures = 0, next_try_at_ms = 0,
+                        backfill_etag = CASE ?4 WHEN 1 THEN backfill_etag END
                   WHERE object IN (SELECT value FROM json_each(?1))
                     AND source <> 'lost' AND {}",
                 self.held
             ),
-            &[text(&json), text(source), text(error)],
+            &[
+                text(&json),
+                text(source),
+                text(error),
+                number(u64::from(damaged)),
+            ],
         )
         .await
         .map(|_| ())
@@ -525,7 +552,8 @@ impl Store {
         Ok(())
     }
 
-    /// Releases claimed objects; only `failed` keeps its failure.
+    /// Releases claimed objects. Only `failed` keeps its failure, and an object
+    /// that is now absent keeps its reason.
     pub async fn release_objects(
         &self,
         objects: &[u64],
@@ -538,7 +566,7 @@ impl Store {
                 self.prepare(
                     &format!(
                         "UPDATE objects SET failures = 0, next_try_at_ms = 0, last_error = NULL
-                          WHERE object <> ?2
+                          WHERE object <> ?2 AND source <> 'absent'
                             AND object IN (SELECT value FROM json_each(?1)) AND {}",
                         self.held
                     ),
@@ -675,27 +703,56 @@ impl Store {
         Ok(rows.into_iter().filter_map(|row| row.value).collect())
     }
 
-    /// The next pending copy. `repairs` selects copies that were verified before.
-    /// `skip` is a JSON list of sinks that cannot be used now.
-    /// A bundle with an absent object waits until the object is found.
-    pub async fn due_copy(&self, repairs: bool, skip: &str, now: u64) -> Result<Option<CopyRow>> {
-        let filter = if repairs { "IS NOT NULL" } else { "IS NULL" };
+    /// The next pending copy. `skip` is a JSON list of sinks that cannot be used now.
+    /// A bundle with an absent object waits until the object is found, unless
+    /// another sink has a verified copy.
+    pub async fn due_copy(&self, kind: Pending, skip: &str, now: u64) -> Result<Option<CopyRow>> {
+        let filter = match kind {
+            Pending::Live => {
+                "copy.verified_at_ms IS NULL AND copy.created_at_ms = bundle.created_at_ms"
+            }
+            Pending::Repair => "copy.verified_at_ms IS NOT NULL",
+            Pending::CatchUp => {
+                "copy.verified_at_ms IS NULL AND copy.created_at_ms <> bundle.created_at_ms"
+            }
+        };
         let rows = self
             .rows(
                 &format!(
                     "{COPY}
                       WHERE copy.state = 'pending' AND copy.next_try_at_ms <= ?1
-                        AND copy.verified_at_ms {filter} AND {WANTED}
-                        AND NOT EXISTS (SELECT 1 FROM objects
-                                         WHERE objects.stream = copy.stream
-                                           AND bundle_sequence = copy.sequence
-                                           AND source = 'absent')
+                        AND {filter} AND {WANTED}
+                        AND (NOT EXISTS (SELECT 1 FROM objects
+                                          WHERE objects.stream = copy.stream
+                                            AND bundle_sequence = copy.sequence
+                                            AND source = 'absent')
+                             OR EXISTS (SELECT 1 FROM bundle_copies AS other
+                                         WHERE other.stream = copy.stream
+                                           AND other.sequence = copy.sequence
+                                           AND other.state = 'verified'))
                       ORDER BY copy.next_try_at_ms LIMIT 1"
                 ),
                 &[number(now), text(skip)],
             )
             .await?;
         Ok(rows.into_iter().next())
+    }
+
+    /// Verified copies of the same bundle in other sinks.
+    pub async fn verified_copies(&self, copy: &CopyRow) -> Result<Vec<CopyRow>> {
+        self.rows(
+            &format!(
+                "{COPY}
+                  WHERE copy.stream = ?1 AND copy.sequence = ?2 AND copy.sink_id <> ?3
+                    AND copy.state = 'verified'"
+            ),
+            &[
+                number(copy.stream),
+                number(copy.sequence),
+                text(&copy.sink_id),
+            ],
+        )
+        .await
     }
 
     pub async fn due_check(

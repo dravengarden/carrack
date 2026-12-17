@@ -105,6 +105,32 @@ pub async fn read_back(
     stored: &StoredBundle<'_>,
     deadline: Deadline,
 ) -> SinkResult<()> {
+    read(sink, key, stored, deadline, |_| {}).await
+}
+
+/// Reads a verified copy to make another one from it.
+pub async fn fetch(
+    sink: &Sink,
+    key: &ArchiveMasterKey,
+    stored: &StoredBundle<'_>,
+    deadline: Deadline,
+) -> SinkResult<Plaintext> {
+    let mut bytes = Vec::with_capacity(usize::try_from(stored.plaintext_bytes).map_err(local)?);
+    read(sink, key, stored, deadline, |frame| {
+        bytes.extend_from_slice(frame);
+    })
+    .await?;
+    let seal = VerifiedSourceSeal::from_in_memory_bytes(&bytes).map_err(local)?;
+    Ok(Plaintext { bytes, seal })
+}
+
+async fn read(
+    sink: &Sink,
+    key: &ArchiveMasterKey,
+    stored: &StoredBundle<'_>,
+    deadline: Deadline,
+    mut consume: impl FnMut(&[u8]),
+) -> SinkResult<()> {
     let file = &stored.file;
     let expected_header = key
         .build_header(stored.plaintext_sha256, stored.plaintext_bytes)
@@ -163,6 +189,7 @@ pub async fn read_back(
                 .await
                 .map_err(|_| damaged("bundle_does_not_decrypt"))?;
             hash.update(&plain);
+            consume(&plain);
             pending.drain(..length);
             frame_index += 1;
         }

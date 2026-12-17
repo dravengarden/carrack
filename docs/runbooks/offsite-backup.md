@@ -131,6 +131,18 @@ Repeat a sample restore once a year.
 and replace `GOOGLE_REFRESH_TOKEN`. Without `--folder-id` the command creates a
 new folder and splits the backup.
 
+**Objects were marked absent by mistake**, for example because a bucket had the
+wrong binding. Correct the binding, then let the Worker look again:
+
+```sql
+UPDATE objects SET source = 'raw'
+ WHERE source = 'absent' AND last_error = 'object_not_found' AND bucket = '<bucket>';
+```
+
+`waiting` in the Worker's status counts the objects that are in no bundle yet.
+Before the backfill bucket is removed, old absent objects are only counted there.
+Afterwards each one raises an alert until it is found or confirmed as lost.
+
 **An object exists nowhere.** If a bundle waits with
 `object_missing_or_damaged`, upload the object from Hawk. If the backfill bucket
 was already deleted, create it again, restore the `BACKFILL_OBJECTS` binding,

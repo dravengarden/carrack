@@ -40,6 +40,9 @@ CREATE TABLE objects (
     source TEXT NOT NULL DEFAULT 'raw'
         CHECK (source IN ('raw', 'backfill', 'absent', 'unusable', 'lost')),
     available_at_ms INTEGER NOT NULL,
+    -- The last object used from the backfill bucket. It is not tried again
+    -- after its content was wrong.
+    backfill_etag TEXT,
     failures INTEGER NOT NULL DEFAULT 0,
     next_try_at_ms INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,

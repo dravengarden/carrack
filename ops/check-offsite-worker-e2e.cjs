@@ -829,8 +829,19 @@ const tests = {
       .prepare("SELECT name, source FROM objects ORDER BY 1").all()
       .then(({ results }) => results.map(({ source }) => source));
     assert.deepEqual(await sources(), ["raw", "absent", "absent"]);
-    // Old data that waits for Hawk is expected and not an alert.
-    assert.deepEqual(await lab.alerts(), []);
+    // Old data that waits for Hawk is counted but not an alert. Damage is one.
+    const status = await lab.status();
+    assert.deepEqual(status.waiting, { absent: 2 });
+    assert.equal(status.alerts.length, 1);
+    assert.match(status.alerts[0].detail, /wrong.jsonl is in no bucket: object_damaged/);
+    // A damaged upload from Hawk is tried once, until Hawk uploads good bytes.
+    const bad = `objects/${sha256(wrong.plain)}/${sha256("bad")}`;
+    await lab.backfill.put(bad, randomBytes(500));
+    await lab.tick();
+    await lab.later();
+    for (let run = 0; run < 3; run += 1) await lab.tick();
+    assert.deepEqual(await sources(), ["raw", "absent", "absent"]);
+    await lab.backfill.delete(bad);
     await lab.hawkUpload(old);
     // Backfill that does not progress is reported even while live data does.
     await lab.tick();
@@ -1108,6 +1119,28 @@ const tests = {
     assert.deepEqual([files.length, new Set(files.map(({ bytes }) => sha256(bytes))).size], [4, 2]);
     assert.deepEqual(new Set(files.map(({ parents }) => parents[0])), new Set([FOLDER, FOLDER_2]));
     assert.deepEqual(await lab.alerts(), []);
+    // A lost copy comes from the other sink, even if the object is gone from R2.
+    await lab.raw.delete(lab.objects.get("a.jsonl").key);
+    const lost = await lab.bundle(1, "second");
+    lab.google.files.delete(lost.remote_id);
+    await lab.run("UPDATE bundle_copies SET checked_at_ms = 1 WHERE sequence = 1 AND sink_id = 'second'");
+    for (let run = 0; run < 2; run += 1) assert.equal((await lab.tick()).last_error, null);
+    const repaired = await lab.bundle(1, "second");
+    assert.deepEqual([repaired.state, repaired.ciphertext_sha256], ["verified", lost.ciphertext_sha256]);
+    assert.notEqual(repaired.remote_id, lost.remote_id);
+    // Many due copies of a sink that refuses them do not stop the other sink.
+    lab.google.fault = (call, { json, body }) => {
+      if (call.kind !== "session" || !body.includes(FOLDER_2)) return false;
+      json(403, {});
+      return true;
+    };
+    await lab.run("UPDATE bundle_copies SET state = 'pending', verified_at_ms = NULL WHERE sink_id = 'second'");
+    await lab.record("c", 1000);
+    await lab.rescan();
+    await lab.tick();
+    await lab.later();
+    await lab.tick();
+    assert.equal((await lab.bundle(3)).state, "verified");
   },
 
   async "a Worker that never runs is reported"(lab) {

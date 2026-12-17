@@ -3,7 +3,7 @@
 use crate::config::{Config, DatasetBackup, Keys, MAX_BUNDLE_BYTES};
 use crate::readonly::{ControlReader, ObjectReader, Place, RegisteredStream};
 use crate::sink::{RemoteFile, Sink, SinkError, SinkResult};
-use crate::store::{CopyRow, NewBundle, ObjectRow, Store, StreamRow};
+use crate::store::{CopyRow, NewBundle, ObjectRow, Pending, Store, StreamRow};
 use crate::transfer::{self, Plaintext, StoredBundle};
 use carrack_backup_pack::{ArchiveMasterKey, VerifiedSourceSeal, WorkerSha256};
 use carrack_offsite::{
@@ -308,6 +308,7 @@ impl Run<'_> {
                 let (sha256, stored) = parse_backfill_object_key(&object.key)?;
                 Some(serde_json::json!({
                     "sha256": sha256, "stored": stored, "bytes": object.size,
+                    "etag": object.etag,
                 }))
             })
             .collect();
@@ -318,8 +319,7 @@ impl Run<'_> {
             .map_err(fail)
     }
 
-    /// Connects to a sink. A sink that fails is left out for the rest of the run,
-    /// so the work for other sinks continues.
+    /// Connects to a sink, unless it failed before in this run.
     async fn connect(&self, sink_id: &str) -> Option<Sink> {
         if self.down.borrow().contains(sink_id) {
             return None;
@@ -329,11 +329,17 @@ impl Run<'_> {
         match result {
             Ok(sink) => Some(sink),
             Err(error) => {
-                self.note(Err(error.code().to_owned()));
-                self.down.borrow_mut().insert(sink_id.to_owned());
+                self.leave_out(sink_id, &error);
                 None
             }
         }
+    }
+
+    /// Leaves out a failed sink for the rest of the run, so the work for other
+    /// sinks continues.
+    fn leave_out(&self, sink_id: &str, error: &SinkError) {
+        self.note(Err(error.code().to_owned()));
+        self.down.borrow_mut().insert(sink_id.to_owned());
     }
 
     /// JSON list of the sinks to leave out.
@@ -390,30 +396,32 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Work order: live objects, repairs, re-reads, backfill, confirmed losses.
-    /// Every step returns whether it used this run.
+    /// Work order: live objects, repairs, re-reads, copies for a new sink,
+    /// backfill, confirmed losses. Every step returns whether it completed work.
+    /// After a failure the next step still gets its chance, so nothing that keeps
+    /// failing can use up every run.
     async fn one_bundle(&self) -> Result<(), String> {
         // Losses confirmed before they had a bundle are recorded as missing, so a
         // restore can report them.
-        let _ = self.pending_copy(false).await?
+        let _ = self.pending_copy(Pending::Live).await?
             || self.new_bundle("raw").await?
-            || self.pending_copy(true).await?
+            || self.pending_copy(Pending::Repair).await?
             || self.old_copy().await?
+            || self.pending_copy(Pending::CatchUp).await?
             || self.new_bundle("backfill").await?
             || self.new_bundle("lost").await?;
         Ok(())
     }
 
-    async fn pending_copy(&self, repairs: bool) -> Result<bool, String> {
+    async fn pending_copy(&self, kind: Pending) -> Result<bool, String> {
         while let Some(mut copy) = self
             .store
-            .due_copy(repairs, &self.skip()?, now())
+            .due_copy(kind, &self.skip()?, now())
             .await
             .map_err(fail)?
         {
             if let Some(sink) = self.connect(&copy.sink_id).await {
-                self.retry(&mut copy, &sink).await?;
-                return Ok(true);
+                return self.retry(&mut copy, &sink).await;
             }
         }
         Ok(false)
@@ -478,8 +486,9 @@ impl Run<'_> {
                     sink_id,
                 )
                 .await?;
-            self.upload(&copy, &stream, &sink, plaintext).await?;
-            return Ok(true);
+            if self.upload(&copy, &stream, &sink, plaintext).await? {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -597,7 +606,7 @@ impl Run<'_> {
             (unusable, "unusable", "object_too_large_or_badly_named"),
         ] {
             self.store
-                .set_source(&objects, source, error)
+                .set_source(&objects, source, error, false)
                 .await
                 .map_err(fail)?;
         }
@@ -643,14 +652,20 @@ impl Run<'_> {
                 .wait(self.objects.read(place, &key, row.stored_bytes))
                 .await
                 .map_err(|_| BuildFailure::Object(row.object, "object_read_failed".to_owned()))?;
+            let found = body.is_some();
             let usable = body.is_some_and(|bytes| {
                 let sha256 = WorkerSha256::digest(&bytes);
                 builder.push(&bytes, sha256).is_ok()
             });
             if !usable {
                 // Look for another copy from Hawk.
+                let error = if found {
+                    "object_damaged"
+                } else {
+                    "object_not_found"
+                };
                 self.store
-                    .set_source(&[row.object], "absent", "object_missing_or_damaged")
+                    .set_source(&[row.object], "absent", error, found)
                     .await
                     .map_err(BuildFailure::whole)?;
                 return Err(BuildFailure::Absent);
@@ -661,9 +676,40 @@ impl Run<'_> {
         Ok(Plaintext { bytes, seal })
     }
 
-    /// Uploads a pending bundle as a new file. If its exact bytes cannot be made
-    /// again, a new bundle replaces it.
-    async fn retry(&self, copy: &mut CopyRow, sink: &Sink) -> Result<(), String> {
+    /// Reads the bundle from another sink. `None` means that no other sink has it.
+    async fn fetch(&self, copy: &CopyRow) -> Result<Option<Plaintext>, String> {
+        let others = self.store.verified_copies(copy).await.map_err(fail)?;
+        if others.is_empty() {
+            return Ok(None);
+        }
+        for other in &others {
+            let Some(sink) = self.connect(&other.sink_id).await else {
+                continue;
+            };
+            let result = match (stored_bundle(other), self.key(other.key_number)) {
+                (Ok(stored), Ok(key)) => transfer::fetch(&sink, key, &stored, self.deadline).await,
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            };
+            match result {
+                Ok(plaintext) => return Ok(Some(plaintext)),
+                Err(SinkError::Damaged(code)) => {
+                    self.store
+                        .copy_damaged(other, &code, now())
+                        .await
+                        .map_err(fail)?;
+                }
+                Err(error) => {
+                    self.note_sink(&other.sink_id, Some(&error)).await;
+                    self.leave_out(&other.sink_id, &error);
+                }
+            }
+        }
+        Err("no_other_copy_readable".to_owned())
+    }
+
+    /// Uploads a pending bundle as a new file, from another sink if one has it.
+    /// If its exact bytes cannot be made again, a new bundle replaces it.
+    async fn retry(&self, copy: &mut CopyRow, sink: &Sink) -> Result<bool, String> {
         self.store
             .claim_copy(copy, true, now())
             .await
@@ -676,6 +722,16 @@ impl Run<'_> {
             .into_iter()
             .find(|stream| stream.stream == copy.stream)
             .ok_or("stream_missing")?;
+        match self.fetch(copy).await {
+            Ok(Some(plaintext)) => return self.upload(copy, &stream, sink, plaintext).await,
+            Ok(None) => {}
+            // Never replace a bundle that another sink may still have.
+            Err(error) => {
+                self.store.copy_failed(copy, &error).await.map_err(fail)?;
+                self.note(Err(error));
+                return Ok(false);
+            }
+        }
         let rows = self
             .store
             .members(copy.stream, copy.sequence)
@@ -691,15 +747,16 @@ impl Run<'_> {
             Ok(plaintext) => plaintext,
             // Only Hawk can help. Wait without counting a failure.
             Err(BuildFailure::Absent) => {
-                return self
-                    .store
+                self.store
                     .release_copy(copy, "object_missing_or_damaged")
                     .await
-                    .map_err(fail);
+                    .map_err(fail)?;
+                return Ok(false);
             }
             Err(BuildFailure::Object(_, error) | BuildFailure::Whole(error)) => {
                 self.store.copy_failed(copy, &error).await.map_err(fail)?;
-                return Err(error);
+                self.note(Err(error));
+                return Ok(false);
             }
         };
         if same {
@@ -730,14 +787,14 @@ impl Run<'_> {
             .ok_or_else(|| SinkError::Transient(format!("key_missing:{number}")))
     }
 
-    /// Uploads a claimed copy and records the result.
+    /// Uploads a claimed copy and records whether it is verified.
     async fn upload(
         &self,
         copy: &CopyRow,
         stream: &StreamRow,
         sink: &Sink,
         plaintext: Plaintext,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let name = bundle_file_name(
             &stream.dataset_id,
             stream_id(stream),
@@ -760,8 +817,12 @@ impl Run<'_> {
                 .store
                 .copy_verified(copy, &upload, now())
                 .await
+                .map(|()| true)
                 .map_err(fail),
-            Err(error) => self.copy_failed(copy, &error).await,
+            Err(error) => {
+                self.copy_failed(copy, &error).await?;
+                Ok(false)
+            }
         }
     }
 
@@ -771,7 +832,8 @@ impl Run<'_> {
             .copy_failed(copy, error.code())
             .await
             .map_err(fail)?;
-        Err(error.code().to_owned())
+        self.leave_out(&copy.sink_id, error);
+        Ok(())
     }
 
     /// Reads the copy again that was checked longest ago, if it is time.
@@ -807,7 +869,10 @@ impl Run<'_> {
                         .await
                         .map_err(fail)?;
                 }
-                Err(error) => self.copy_failed(&copy, &error).await?,
+                Err(error) => {
+                    self.copy_failed(&copy, &error).await?;
+                    return Ok(false);
+                }
             }
             return Ok(true);
         }
@@ -815,25 +880,29 @@ impl Run<'_> {
     }
 
     async fn check_file(&self, copy: &CopyRow, sink: &Sink) -> SinkResult<()> {
-        let incomplete = || SinkError::Transient("copy_row_incomplete".to_owned());
-        let mut sha256 = [0_u8; 32];
-        copy.ciphertext_sha256
-            .as_deref()
-            .and_then(|text| hex::decode_to_slice(text, &mut sha256).ok())
-            .ok_or_else(incomplete)?;
-        let stored = StoredBundle {
-            file: RemoteFile {
-                id: copy.remote_id.as_deref().ok_or_else(incomplete)?,
-                name: copy.remote_name.as_deref().ok_or_else(incomplete)?,
-                bytes: copy.ciphertext_bytes.ok_or_else(incomplete)?,
-                sha256,
-            },
-            plaintext_sha256: &copy.plaintext_sha256,
-            plaintext_bytes: copy.plaintext_bytes,
-        };
         let key = self.key(copy.key_number)?;
-        transfer::read_back(sink, key, &stored, self.deadline).await
+        transfer::read_back(sink, key, &stored_bundle(copy)?, self.deadline).await
     }
+}
+
+/// The file of a verified copy.
+fn stored_bundle(copy: &CopyRow) -> SinkResult<StoredBundle<'_>> {
+    let incomplete = || SinkError::Transient("copy_row_incomplete".to_owned());
+    let mut sha256 = [0_u8; 32];
+    copy.ciphertext_sha256
+        .as_deref()
+        .and_then(|text| hex::decode_to_slice(text, &mut sha256).ok())
+        .ok_or_else(incomplete)?;
+    Ok(StoredBundle {
+        file: RemoteFile {
+            id: copy.remote_id.as_deref().ok_or_else(incomplete)?,
+            name: copy.remote_name.as_deref().ok_or_else(incomplete)?,
+            bytes: copy.ciphertext_bytes.ok_or_else(incomplete)?,
+            sha256,
+        },
+        plaintext_sha256: &copy.plaintext_sha256,
+        plaintext_bytes: copy.plaintext_bytes,
+    })
 }
 
 enum BuildFailure {

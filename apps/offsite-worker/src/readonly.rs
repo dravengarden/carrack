@@ -131,6 +131,7 @@ pub enum Place<'a> {
 pub struct ListedObject {
     pub key: String,
     pub size: u64,
+    pub etag: String,
 }
 
 /// Reads stored bytes from the raw buckets and the backfill bucket.
@@ -156,6 +157,10 @@ impl ObjectReader {
     /// Names of the raw buckets that can be read.
     pub fn bound(&self) -> Vec<&str> {
         self.raw.keys().map(String::as_str).collect()
+    }
+
+    pub fn has_backfill(&self) -> bool {
+        self.backfill.is_some()
     }
 
     fn bucket(&self, place: Place<'_>) -> Result<Option<&Bucket>> {
@@ -221,6 +226,7 @@ impl ObjectReader {
             .map(|object| ListedObject {
                 key: object.key(),
                 size: object.size(),
+                etag: object.etag(),
             })
             .collect();
         Ok((objects, page.cursor().filter(|_| page.truncated())))
