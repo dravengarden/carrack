@@ -46,7 +46,8 @@ const OVERDUE: &str = "offsite_backup_overdue";
 const FAILED: &str = "offsite_verification_failed";
 
 /// Conditions that depend on stored rows. Each query returns at most one row.
-/// D1 allows few terms in a compound query, so they are separate.
+/// D1 allows few terms in a compound query, so they are separate. `CROSS JOIN`
+/// makes SQLite start with the few recent bundles.
 #[expect(clippy::too_many_lines, reason = "a flat list of SQL conditions")]
 fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
     let day_ago = now.saturating_sub(DAY_MS);
@@ -100,7 +101,7 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
                   WHERE source = 'backfill' AND bundle_sequence IS NULL
                     AND available_at_ms < {day_ago}
                     AND NOT EXISTS (
-                            SELECT 1 FROM bundles JOIN segments AS member
+                            SELECT 1 FROM bundles CROSS JOIN segments AS member
                                 ON member.stream_id = bundles.stream_id
                                AND member.bundle_sequence = bundles.sequence
                              WHERE bundles.state = 'verified'
