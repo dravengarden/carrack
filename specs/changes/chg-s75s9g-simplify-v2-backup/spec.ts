@@ -6,13 +6,18 @@ export default defineSpecChange({
   title: "General transfer model and offsite backup",
   kind: "architecture",
   areas: ["architecture", "backup", "control-plane", "transfer"],
-  targets: ["specs/domains/backup/offsite.md", "specs/architecture/releases.md", "specs/architecture/system.md", "specs/domains/transfer/raw-transfer.md"],
+  targets: [
+    "specs/domains/backup/offsite.md",
+    "specs/architecture/releases.md",
+    "specs/architecture/system.md",
+    "specs/domains/transfer/raw-transfer.md",
+  ],
   created: "2026-12-17T00:31:10.997Z",
   approved: {
-    digest: "sha256:894eee870f4206a7f99be397d8616b84ae19e6554f46274fb617cc4bbe526e62",
-    blob: "5469937b841c6db58d17adb1f0780b7db12bbfa0",
-    at: "2026-12-17T02:50:09.564Z",
-    by: "draven",
+    digest: "sha256:479ece9b254b2c0fbed91a6f6777c8f5b10c1c1c1f39c89cec4f64dfc58a628e",
+    blob: "4752e7a2804a035dd14aa8e6bdd240e2ed02c805",
+    at: "2026-12-17T06:43:13.103Z",
+    by: "draven <dravengarden@gmail.com>",
   },
   amendments: [
     {
