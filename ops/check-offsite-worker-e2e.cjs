@@ -290,7 +290,7 @@ class Lab {
   }
 
   /** Records one segment like Control does. */
-  async record(name, size, { inRaw = true, age = 0, key = name } = {}) {
+  async record(name, size, { inRaw = true, age = 0, key = name, stream = STREAM } = {}) {
     // Random data does not compress, so the stored size is about `size`.
     const plain = randomBytes(size);
     const stored = zlib.zstdCompressSync(plain);
@@ -299,7 +299,7 @@ class Lab {
     if (inRaw) await this.raw.put(segment.key, stored);
     await this.control
       .prepare("INSERT INTO segment_stream_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .bind(STREAM, `receipts/${key}.json`, sha256(key), segment.name, segment.key,
+      .bind(stream, `receipts/${key}.json`, sha256(key), segment.name, segment.key,
         sha256(plain), plain.length, sha256(stored), stored.length, `batch-${name}`, Date.now() - age)
       .run();
     return segment;
@@ -633,6 +633,18 @@ const tests = {
     await lab.tick();
     assert.equal(await lab.bundle(1), null);
     await lab.run("UPDATE worker_state SET lease_expires_at_ms = 1");
+    // The lease is lost before the bundle is built.
+    lab.google.fault = async (call) => {
+      if (call.kind === "quota") await lab.run("UPDATE worker_state SET lease_owner = 'other'");
+      return false;
+    };
+    await lab.run("UPDATE worker_state SET google_checked_at_ms = 0");
+    await lab.tick();
+    assert.equal(await lab.bundle(1), null);
+    const untouched = await lab.one("SELECT failures, last_error FROM segments");
+    assert.deepEqual(untouched, { failures: 0, last_error: null });
+    assert.equal((await lab.one("SELECT google_checked_at_ms AS at FROM worker_state")).at, 0);
+    await lab.run("UPDATE worker_state SET lease_expires_at_ms = 1, google_checked_at_ms = 9e12");
     // The lease is lost during the read-back.
     lab.google.fault = async (call) => {
       if (call.kind === "download") await lab.run("UPDATE worker_state SET lease_owner = 'other'");
@@ -685,6 +697,7 @@ const tests = {
       (file) => { file.trashed = true; },
       (file) => { file.parents = ["somewhere-else-0001"]; },
       (file) => { file.bytes[200] ^= 1; },
+      (file) => { file.bytes = file.bytes.subarray(0, 500); },
       (file) => lab.google.files.delete(file.id),
     ];
     for (const [index, action] of damage.entries()) {
@@ -737,6 +750,10 @@ const tests = {
       await lab.backfill.put(`segments/${sha256(plain)}/${sha256(stored)}`, stored);
     };
     await upload(old);
+    // Backfill that does not progress is reported even while live data does.
+    await lab.tick();
+    await lab.run("UPDATE segments SET available_at_ms = 1, next_try_at_ms = 9e12 WHERE source = 'backfill'");
+    assert.ok((await lab.alerts()).includes("offsite_backup_overdue"));
     await lab.backfill.put("notes.txt", "ignored");
     await lab.tick();
     await lab.later();
@@ -804,6 +821,27 @@ const tests = {
     assert.ok((await lab.one(complete)).since > 0);
     await lab.run("UPDATE streams SET count_mismatch_since_ms = 1");
     assert.ok((await lab.alerts()).includes("offsite_backup_overdue"));
+  },
+
+  async "all streams are scanned in turn"(lab) {
+    const streams = ["a-idle", "b-busy", "c-busy"];
+    for (const stream of streams) await lab.record(stream, 10, { stream, inRaw: false, age: 2 * HOUR });
+    for (let round = 0; round < 2; round += 1) {
+      for (let run = 0; run < 4; run += 1) await lab.tick();
+      const { results } = await lab.db.prepare("SELECT scan_completed_at_ms AS at FROM streams").all();
+      assert.equal(results.length, 3);
+      assert.ok(results.every(({ at }) => at > Date.now() - HOUR), JSON.stringify(results));
+      // Every scan took longer than an hour.
+      await lab.run("UPDATE streams SET scan_started_at_ms = 1, scan_completed_at_ms = 2 + rowid");
+    }
+    const count = await lab.one("SELECT COUNT(*) AS count FROM segments");
+    assert.equal(count.count, 3);
+  },
+
+  async "a Worker that never runs is reported"(lab) {
+    assert.deepEqual(await lab.alerts(), []);
+    await lab.run(`UPDATE worker_state SET enabled_at_ms = enabled_at_ms - ${2 * HOUR}`);
+    assert.deepEqual(await lab.alerts(), ["offsite_worker_stalled"]);
   },
 
   async "a new key is used for new bundles and old ones stay readable"(lab) {

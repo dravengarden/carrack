@@ -32,7 +32,7 @@ pub const CHECK_INTERVAL_MS: u64 = 90 * 24 * HOUR_MS;
 /// Work stops here; the lease ends a minute later.
 const RUN_MS: u64 = 4 * MINUTE_MS;
 const LEASE_MS: u64 = 5 * MINUTE_MS;
-const IMPORT_PAGE: u32 = 500;
+const IMPORT_PAGE: u32 = 1_000;
 const SCAN_INTERVAL_MS: u64 = HOUR_MS;
 const CANDIDATES: u64 = 300;
 /// Stop adding bundles while this many new ones are already failing.
@@ -134,37 +134,48 @@ impl Run<'_> {
             return Err("invalid_stream_id".to_owned());
         }
         self.store.add_streams(&found).await.map_err(fail)?;
-        for stream in self.store.streams().await.map_err(fail)? {
-            let started = now();
-            let scanning = stream.scan_started_at_ms > stream.scan_completed_at_ms;
-            if !scanning {
-                if stream
-                    .scan_started_at_ms
-                    .is_some_and(|last| started < last + SCAN_INTERVAL_MS)
-                {
-                    continue;
-                }
-                self.store
-                    .start_scan(&stream.stream_id, started)
-                    .await
-                    .map_err(fail)?;
+        // Finish a started scan first, then take the stream that waited longest.
+        let Some(stream) = self
+            .store
+            .streams()
+            .await
+            .map_err(fail)?
+            .into_iter()
+            .min_by_key(|stream| {
+                let scanning = stream.scan_started_at_ms > stream.scan_completed_at_ms;
+                (!scanning, stream.scan_completed_at_ms)
+            })
+        else {
+            return Ok(());
+        };
+        let started = now();
+        let scanning = stream.scan_started_at_ms > stream.scan_completed_at_ms;
+        if !scanning {
+            if stream
+                .scan_completed_at_ms
+                .is_some_and(|last| started < last + SCAN_INTERVAL_MS)
+            {
+                return Ok(());
             }
-            let cursor = if scanning { &stream.scan_cursor } else { "" };
-            let page = control
-                .page(&stream.stream_id, cursor, IMPORT_PAGE)
+            self.store
+                .start_scan(&stream.stream_id, started)
                 .await
                 .map_err(fail)?;
-            if let Some(last) = page.last() {
-                self.store
-                    .import(&stream.stream_id, &page, &last.receipt_key, started)
-                    .await
-                    .map_err(fail)?;
-            }
-            if page.len() < IMPORT_PAGE as usize {
-                self.compare_counts(&control, &stream.stream_id).await?;
-            }
-            // One page per run keeps the load on the Control database small.
-            return Ok(());
+        }
+        let cursor = if scanning { &stream.scan_cursor } else { "" };
+        // One page per run keeps the load on the Control database small.
+        let page = control
+            .page(&stream.stream_id, cursor, IMPORT_PAGE)
+            .await
+            .map_err(fail)?;
+        if let Some(last) = page.last() {
+            self.store
+                .import(&stream.stream_id, &page, &last.receipt_key, started)
+                .await
+                .map_err(fail)?;
+        }
+        if page.len() < IMPORT_PAGE as usize {
+            self.compare_counts(&control, &stream.stream_id).await?;
         }
         Ok(())
     }
@@ -645,6 +656,16 @@ impl Run<'_> {
                 }
                 pending.extend_from_slice(&bytes);
             } else if received < file.ciphertext_bytes {
+                // Either the connection broke or the file itself is shorter.
+                google
+                    .inspect(
+                        &file.file_id,
+                        &file.file_name,
+                        file.ciphertext_bytes,
+                        ciphertext_sha256,
+                        self.deadline,
+                    )
+                    .await?;
                 return Err(local("google_download_interrupted".to_owned()));
             }
             if decryptor.is_none() && pending.len() >= CARRENC1_HEADER_BYTES_USIZE {

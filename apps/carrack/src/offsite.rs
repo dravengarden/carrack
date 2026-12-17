@@ -301,7 +301,13 @@ fn restore_command(options: &RestoreOptions) -> Result<()> {
     if !report.complete() {
         println!("Some data is missing. See the report.");
     }
-    ensure!(!report.streams.is_empty(), "no bundle was restored");
+    ensure!(
+        report
+            .streams
+            .values()
+            .any(|stream| stream.restored_segments > 0 || !stream.bundles.is_empty()),
+        "no bundle was restored"
+    );
     Ok(())
 }
 
@@ -426,10 +432,12 @@ fn restore_file(
         .entry(manifest.stream_id.clone())
         .or_default();
     let mut bad = Vec::new();
+    let mut conflict = false;
     for (segment, stored) in bundle.segments() {
         match stream.written.get(&segment.segment_name) {
             Some(sha256) if *sha256 == segment.uncompressed_sha256 => continue,
             Some(_) => {
+                conflict = true;
                 report
                     .conflicts
                     .push(format!("{name}: {}", segment.segment_name));
@@ -450,17 +458,17 @@ fn restore_file(
             Err(error) => bad.push(format!("{}: {error}", segment.segment_name)),
         }
     }
-    stream.lost_segments.extend(
-        manifest
-            .segments
-            .iter()
-            .filter(|segment| segment.missing)
-            .map(|segment| segment.segment_name.clone()),
-    );
-    if bad.is_empty() {
-        stream.bundles.insert(manifest.sequence);
-    } else {
+    if !bad.is_empty() {
         report.damaged_files.insert(name, bad.join("; "));
+    } else if !conflict {
+        stream.bundles.insert(manifest.sequence);
+        stream.lost_segments.extend(
+            manifest
+                .segments
+                .iter()
+                .filter(|segment| segment.missing)
+                .map(|segment| segment.segment_name.clone()),
+        );
     }
     Ok(())
 }

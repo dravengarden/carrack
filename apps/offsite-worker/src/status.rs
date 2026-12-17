@@ -47,6 +47,7 @@ const FAILED: &str = "offsite_verification_failed";
 
 /// Conditions that depend on stored rows. Each query returns at most one row.
 /// D1 allows few terms in a compound query, so they are separate.
+#[expect(clippy::too_many_lines, reason = "a flat list of SQL conditions")]
 fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
     let day_ago = now.saturating_sub(DAY_MS);
     let overdue = now.saturating_sub(36 * HOUR_MS);
@@ -94,12 +95,18 @@ fn conditions(now: u64, enabled_at: u64) -> Vec<(&'static str, String)> {
         (
             OVERDUE,
             format!(
-                "SELECT 'backfill is waiting but no bundle was verified for a day' AS detail
+                "SELECT 'backfill is waiting but no backfilled segment was verified for a day' AS detail
                    FROM segments
                   WHERE source = 'backfill' AND bundle_sequence IS NULL
                     AND available_at_ms < {day_ago}
-                    AND NOT EXISTS (SELECT 1 FROM bundles
-                                     WHERE state = 'verified' AND checked_at_ms > {day_ago})
+                    AND NOT EXISTS (
+                            SELECT 1 FROM bundles JOIN segments AS member
+                                ON member.stream_id = bundles.stream_id
+                               AND member.bundle_sequence = bundles.sequence
+                             WHERE bundles.state = 'verified'
+                               AND bundles.checked_at_ms > {day_ago}
+                               AND bundles.verified_at_ms > {day_ago}
+                               AND member.source = 'backfill')
                   LIMIT 1"
             ),
         ),
@@ -167,6 +174,12 @@ pub async fn status(env: &Env) -> Result<Status, String> {
         });
     }
     if enabled {
+        if state.enabled_at_ms.is_none() {
+            store
+                .note_enabled(now)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         let since = state.enabled_at_ms.unwrap_or(now);
         if state.last_finished_at_ms.unwrap_or(since) + HOUR_MS < now {
             alerts.push(Alert {
